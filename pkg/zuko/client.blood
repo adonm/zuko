@@ -449,6 +449,7 @@ priv fn run_single_connection(
                 }
             },
             .Ok(.None) => (),
+            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
             .Err(_) => return SessionOutcome.Disconnected,
         }
     }

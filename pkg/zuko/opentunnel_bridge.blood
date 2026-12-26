@@ -401,6 +401,7 @@ pub fn run_bridge_session(
                 }
             },
             .Ok(.None) => (),
+            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
             .Err(_) => break,
         }
 

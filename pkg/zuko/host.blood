@@ -776,12 +776,17 @@ pub fn run_host(cfg: HostConfig)
             let backoff_ms: u64 = 250u64
             while !stop.is_cancelled() {
                 match try zuko.opentunnel.run_bridge_session(bridge_id, bridge_route, actual_port, bridge_api, stop) {
+                    .Ok(()) => {
+                        if stop.is_cancelled() { break }
+                        std.sys.Stdio.eprintln("opentunnel bridge ended; reconnecting...")
+                    },
                     .Err(zuko.opentunnel.TunnelError.FatalAttach { code }) => {
                         std.sys.Stdio.eprintln("opentunnel fatal attach error: $code")
                         break
                     },
-                    _ => {
+                    .Err(err) => {
                         if stop.is_cancelled() { break }
+                        std.sys.Stdio.eprintln("opentunnel bridge error: ${std.text.show(err)}; retrying in ${backoff_ms}ms")
                         std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
                         backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
                     },
