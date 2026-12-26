@@ -14,6 +14,8 @@ Usage:
   zuko connect <name>          Connect to a saved host by name
   zuko share [options]         Generate one-time pairing code, URL & QR code
   zuko claim <url|code> [opts] Pair with a host and save it
+  zuko capture <name> [opts]   Capture plain terminal screen from host VT mirror
+  zuko send <name> [opts] <t>  Send sanitized text into active remote PTY
   zuko ls [--saved-only]       List saved hosts and authorized clients
   zuko rm <name>               Remove a saved host and/or authorized client
   zuko reset [--yes]           Rotate host key and clear authorized clients
@@ -79,13 +81,88 @@ zuko — private remote shells over OpenTunnel.
 }
 
 priv fn connect_by_name(name: str)
-    needs { zuko.client.PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup }
+    needs { zuko.client.PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
     fails { zuko.client.ClientError } {
     let host = zuko.store.lookup_host(zuko.store.hosts_path(), name) catch {
         _ => fail zuko.client.ClientError.Store { msg: "unknown host '$name' (run `zuko ls` to view saved hosts)" },
     }
     let _ = try zuko.store.touch_host(zuko.store.hosts_path(), name)
     zuko.client.connect_host(host)?
+}
+
+priv fn cmd_capture(args: Vec<str>)
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { zuko.client.ClientError } {
+    if args.len() < 2u64 {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko capture <host> [--lines N]" }
+    }
+    let name: str = ""
+    let lines: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lines" || a == "-n" {
+            lines = parse_u64_arg(flag_val(args, i, a)?, "lines")?
+            i += 2u64
+        } else if name.is_empty() {
+            name = a.clone()
+            i += 1u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unexpected argument for `zuko capture`: $a" }
+        }
+    }
+    if name.is_empty() {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko capture <host> [--lines N]" }
+    }
+    let host = zuko.store.lookup_host(zuko.store.hosts_path(), name) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "unknown host '$name' (run `zuko ls` to view saved hosts)" },
+    }
+    zuko.client.run_capture(host, lines)?
+}
+
+priv fn cmd_send(args: Vec<str>)
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { zuko.client.ClientError } {
+    if args.len() < 3u64 {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko send <host> [--raw] [--enter] <text...>" }
+    }
+    let name: str = ""
+    let sanitize: bool = true
+    let add_enter: bool = false
+    let parts: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if name.is_empty() && !a.starts_with("-") {
+            name = a.clone()
+            i += 1u64
+        } else if parts.is_empty() && a == "--raw" {
+            sanitize = false
+            i += 1u64
+        } else if parts.is_empty() && (a == "--enter" || a == "-e") {
+            add_enter = true
+            i += 1u64
+        } else {
+            parts.push(a.clone())
+            i += 1u64
+        }
+    }
+    if name.is_empty() || parts.is_empty() {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko send <host> [--raw] [--enter] <text...>" }
+    }
+    let joined = std.bytes.Bytes.new()
+    for pi in 0u64..parts.len() {
+        if pi > 0u64 { joined.push_byte(' ') }
+        joined.push_str(parts[pi])
+    }
+    if add_enter {
+        joined.push_byte('\r')
+    }
+    let payload = joined.to_str() catch { std.Malformed { .. } => "" }
+    let host = zuko.store.lookup_host(zuko.store.hosts_path(), name) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "unknown host '$name' (run `zuko ls` to view saved hosts)" },
+    }
+    zuko.client.run_send(host, payload, sanitize)?
 }
 
 priv fn cmd_host(args: Vec<str>)
@@ -359,6 +436,10 @@ priv fn dispatch(args: Vec<str>)
         cmd_share(args)?
     } else if cmd == "claim" {
         cmd_claim(args, 1u64)?
+    } else if cmd == "capture" {
+        cmd_capture(args)?
+    } else if cmd == "send" {
+        cmd_send(args)?
     } else if cmd == "ls" {
         cmd_ls(args)?
     } else if cmd == "rm" {

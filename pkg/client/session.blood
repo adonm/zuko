@@ -58,13 +58,17 @@ priv enum SessionOutcome {
 priv fn run_single_connection(
     host: zuko.store.SavedHost,
     token: [u8; 16],
+    mut last_rx_offset: u64,
+    passive: bool,
 ) -> SessionOutcome
-    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
-    let ws_url = zuko.wire.ws_url_from_base(host.url, "/ws") catch {
-        _ => return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" },
+    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client } {
+    let ticket = match try mint_ws_ticket(host.url, token, "terminal") {
+        .Ok(t) => t,
+        .Err(ClientError.Auth { msg }) => return SessionOutcome.FatalError { msg },
+        .Err(_) => return SessionOutcome.Disconnected,
     }
-    let tunnel_ws_url = zuko.wire.ws_url_from_base(host.url, "/ws/tunnel") catch {
-        _ => "",
+    let ws_url = zuko.wire.ws_url_from_base(host.url, "/ws?ticket=${ticket}") catch {
+        _ => return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" },
     }
     let allow_insecure = ws_url.starts_with("ws://")
     let dial_cfg = http.WsDialConfig {
@@ -78,22 +82,25 @@ priv fn run_single_connection(
     defer ws.abort()
 
     let init_size = query_tty_size()
-    let attach_bytes = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Attach {
+    let resume_bytes = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Resume {
         token,
+        last_offset: last_rx_offset,
         cols: init_size.ws_col,
         rows: init_size.ws_row,
         pixel_width: init_size.ws_xpixel,
         pixel_height: init_size.ws_ypixel,
+        passive,
     }) catch {
-        _ => return SessionOutcome.FatalError { msg: "failed to encode ATTACH" },
+        _ => return SessionOutcome.FatalError { msg: "failed to encode RESUME" },
     }
     let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
-    ws.send_binary(attach_bytes.view_of(), dl) catch {
+    ws.send_binary(resume_bytes.view_of(), dl) catch {
         _ => return SessionOutcome.Disconnected,
     }
 
     let zuko_rx = std.bytes.Bytes.new()
     let attached: bool = false
+    let is_owner: bool = true
     while !attached {
         let ev_opt = ws.next_event(dl) catch {
             _ => return SessionOutcome.Disconnected,
@@ -109,7 +116,15 @@ priv fn run_single_connection(
                         .Ok((f, used)) => {
                             consume_bytes(mut zuko_rx, used)
                             match move f {
-                                zuko.wire.Frame.Attached { .. } => { attached = true },
+                                zuko.wire.Frame.Resumed { base_offset, is_owner: own, .. } => {
+                                    attached = true
+                                    last_rx_offset = base_offset
+                                    is_owner = own
+                                },
+                                zuko.wire.Frame.Attached { .. } => {
+                                    attached = true
+                                    is_owner = true
+                                },
                                 zuko.wire.Frame.Error { message, .. } => {
                                     return SessionOutcome.FatalError { msg: message }
                                 },
@@ -160,6 +175,22 @@ priv fn run_single_connection(
                     }
                 }
             }
+            if !is_owner {
+                let cur_sz = query_tty_size()
+                last_size = cur_sz
+                let tk = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Takeover {
+                    cols: cur_sz.ws_col,
+                    rows: cur_sz.ws_row,
+                    pixel_width: cur_sz.ws_xpixel,
+                    pixel_height: cur_sz.ws_ypixel,
+                }) catch { _ => [] }
+                if !tk.is_empty() {
+                    ws.send_binary(tk.view_of(), send_dl) catch {
+                        _ => return SessionOutcome.Disconnected,
+                    }
+                }
+                is_owner = true
+            }
             let chunk: Vec<u8> = Vec.with_capacity<u8>(view.len)
             for i in 0u64..view.len { chunk.push(view[i]) }
             let framed = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Data { bytes: move chunk }) catch { _ => [] }
@@ -170,8 +201,8 @@ priv fn run_single_connection(
             }
         }
 
-        // 2. Check terminal resize every ~150ms.
-        if cur_ms >= last_resize_check_ms + 150u64 {
+        // 2. Check terminal resize every ~150ms (only when we own resize).
+        if is_owner && cur_ms >= last_resize_check_ms + 150u64 {
             last_resize_check_ms = cur_ms
             let cur_sz = query_tty_size()
             if cur_sz.ws_col != last_size.ws_col || cur_sz.ws_row != last_size.ws_row {
@@ -204,9 +235,22 @@ priv fn run_single_connection(
                                 .Ok((frame, used)) => {
                                     consume_bytes(mut zuko_rx, used)
                                     match move frame {
+                                        zuko.wire.Frame.DataChunk { offset, bytes } => {
+                                            ctrl_c_count = 0u64
+                                            last_rx_offset = offset + bytes.len()
+                                            write_stdout_all(bytes.view_of())
+                                        },
                                         zuko.wire.Frame.Data { bytes } => {
                                             ctrl_c_count = 0u64
                                             write_stdout_all(bytes.view_of())
+                                        },
+                                        zuko.wire.Frame.Ownership { is_owner: own } => {
+                                            if own != is_owner {
+                                                is_owner = own
+                                                if !is_owner {
+                                                    write_stdout_all(std.bytes.of_str("\r\n[zuko] read-only (another client took ownership; press any key to take over)\r\n").view_of())
+                                                }
+                                            }
                                         },
                                         zuko.wire.Frame.Ping { nonce } => {
                                             let pf = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Pong { nonce }) catch { _ => [] }
@@ -271,12 +315,20 @@ priv fn run_single_connection(
             .Err(_) => return SessionOutcome.Disconnected,
         }
 
-        // 4. Accept connections on offered local tunnel listeners and open `/ws/tunnel`.
-        if !tunnel_ws_url.is_empty() {
-            for ti in 0u64..tunnels.len() {
-                match try std.sys.Net.accept_nonblocking(tunnels[ti].listener) {
-                    .Ok(cfd) => {
-                        let tws_res = try http.WsConn.connect(tunnel_ws_url, [], .None, dial_cfg)
+        // 4. Accept connections on offered local tunnel listeners and open `/ws/tunnel?ticket=...`.
+        for ti in 0u64..tunnels.len() {
+            match try std.sys.Net.accept_nonblocking(tunnels[ti].listener) {
+                .Ok(cfd) => {
+                    let tticket = mint_ws_ticket(host.url, token, "tunnel") catch { _ => "" }
+                    let turl = if !tticket.is_empty() {
+                        zuko.wire.ws_url_from_base(host.url, "/ws/tunnel?ticket=${tticket}") catch { _ => "" }
+                    } else {
+                        ""
+                    }
+                    if turl.is_empty() {
+                        let _ = try std.sys.Net.close(move cfd)
+                    } else {
+                        let tws_res = try http.WsConn.connect(turl, [], .None, dial_cfg)
                         match move tws_res {
                             .Ok(tws) => {
                                 let att = zuko.wire.encode_frame_bytes(zuko.wire.Frame.TunnelAttach {
@@ -295,9 +347,9 @@ priv fn run_single_connection(
                                 let _ = try std.sys.Net.close(move cfd)
                             },
                         }
-                    },
-                    .Err(_) => (),
-                }
+                    }
+                },
+                .Err(_) => (),
             }
         }
 
@@ -358,7 +410,7 @@ priv fn run_single_connection(
 
 /// Connects to `host` with automatic exponential-backoff reconnect on transient disconnects.
 pub fn connect_host(host: zuko.store.SavedHost)
-    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup }
+    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
     fails { ClientError } {
     let key_path = zuko.store.client_key_path()
     let client_key = zuko.store.load_or_create_key(key_path) catch {
@@ -367,12 +419,15 @@ pub fn connect_host(host: zuko.store.SavedHost)
     let token = zuko.wire.derive_session_token(client_key, host.host_id)
 
     let backoff_ms: u64 = 1000u64
+    let last_rx_offset: u64 = 0u64
+    let passive: bool = false
     loop {
-        match run_single_connection(host, token) {
+        match run_single_connection(host, token, mut last_rx_offset, passive) {
             SessionOutcome.CleanExit => return,
             SessionOutcome.ForceExit => fail ClientError.ForceExit,
             SessionOutcome.FatalError { msg } => fail ClientError.Auth { msg },
             SessionOutcome.Disconnected => {
+                passive = true
                 std.sys.Stdio.eprintln("\r\n[zuko] connection lost; reconnecting in ${backoff_ms / 1000u64}s...")
                 std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
                 backoff_ms = if backoff_ms * 2u64 > 15_000u64 { 15_000u64 } else { backoff_ms * 2u64 }
