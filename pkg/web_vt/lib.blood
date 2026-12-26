@@ -1,0 +1,268 @@
+/// Pure-Blood `pkg/vt` terminal emulator exported for `wasm32-unknown-unknown`
+/// (`--emit cdylib`, zero imports, zero unsafe) to power the mobile-first Zuko Web PWA.
+namespace zuko.web_vt
+
+priv struct WebTerm {
+    term: vt.Terminal,
+    replies: std.bytes.Bytes,
+    title: str,
+}
+
+priv fn push_u32_le(mut out: [u8], at: u64, val: u32) {
+    out[at] = (val & 0xFFu32).to_u8()
+    out[at + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    out[at + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    out[at + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    0xFF00_0000u32 | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+/// Resolves a 256-color index using a crisp dark-first terminal palette matching Zuko's theme.
+priv fn palette_256(idx: u8) -> u32 {
+    let ansi: [u32; 16] = [
+        0xFF15_1922u32, // 0 black
+        0xFFEF_5350u32, // 1 red
+        0xFF66_BB6Au32, // 2 green
+        0xFFFF_CA28u32, // 3 yellow
+        0xFF5C_9CE6u32, // 4 blue
+        0xFFAB_7DF6u32, // 5 magenta
+        0xFF4D_D0E1u32, // 6 cyan
+        0xFFD8_DEE9u32, // 7 white
+        0xFF4C_566Au32, // 8 bright black
+        0xFFFF_7A7Au32, // 9 bright red
+        0xFF8C_E99Au32, // 10 bright green
+        0xFFFF_E066u32, // 11 bright yellow
+        0xFF82_B1FFu32, // 12 bright blue
+        0xFFD0_A8FFu32, // 13 bright magenta
+        0xFF7F_EAFFu32, // 14 bright cyan
+        0xFFF8_FAFCu32, // 15 bright white
+    ]
+    if idx < 16u8 {
+        return ansi[idx.to_u64()]
+    }
+    if idx < 232u8 {
+        let n = (idx - 16u8).to_u64()
+        let ri = n / 36u64
+        let gi = (n / 6u64) % 6u64
+        let bi = n % 6u64
+        let levels: [u8; 6] = [0u8, 95u8, 135u8, 175u8, 215u8, 255u8]
+        return pack_rgb(levels[ri], levels[gi], levels[bi])
+    }
+    let gray: u8 = ((idx - 232u8).to_u64() * 10u64 + 8u64).to_u8()
+    pack_rgb(gray, gray, gray)
+}
+
+priv fn resolve_color(c: vt.Color, default_argb: u32) -> u32 {
+    match c {
+        vt.Color.Default => default_argb,
+        vt.Color.Indexed(idx) => palette_256(idx),
+        vt.Color.Rgb { r, g, b } => pack_rgb(r, g, b),
+    }
+}
+
+priv const DEFAULT_FG: u32 = 0xFFE6_EDF3u32
+priv const DEFAULT_BG: u32 = 0xFF08_0B10u32
+
+/// Allocates a new terminal emulator instance and returns its opaque handle.
+@export("zuko_vt_new")
+pub fn zuko_vt_new(rows: u32, cols: u32) -> u64 {
+    let r: u64 = if rows == 0u32 { 24u64 } else { rows.to_u64() }
+    let c: u64 = if cols == 0u32 { 80u64 } else { cols.to_u64() }
+    let wt = WebTerm {
+        term: vt.Terminal.new(r, c),
+        replies: std.bytes.Bytes.new(),
+        title: "",
+    }
+    std.hot.box_new<WebTerm>(move wt)
+}
+
+/// Frees a terminal instance allocated by `zuko_vt_new`.
+@export("zuko_vt_free")
+pub fn zuko_vt_free(handle: u64) {
+    if handle == 0u64 { return }
+    std.hot.box_drop<WebTerm>(handle)
+}
+
+/// Feeds raw PTY output bytes into the VT500/xterm emulator.
+/// Returns `1` when display cells changed, `0` otherwise.
+@export("zuko_vt_feed")
+pub fn zuko_vt_feed(handle: u64, data: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    wt.term.feed(data)
+    let events: Vec<vt.Event> = Vec.new()
+    wt.term.drain_events(mut events)
+    for i in 0u64..events.len() {
+        match events[i] {
+            vt.Event.Reply(bytes) => wt.replies.push_bytes(bytes.view_of()),
+            vt.Event.Title(t) => { wt.title = t.clone() },
+            _ => (),
+        }
+    }
+    let dirty: u32 = if wt.term.has_dirty() { 1u32 } else { 0u32 }
+    std.hot.box_put<WebTerm>(handle, move wt)
+    dirty
+}
+
+/// Resizes the terminal grid with soft-wrap reflow.
+@export("zuko_vt_resize")
+pub fn zuko_vt_resize(handle: u64, rows: u32, cols: u32) {
+    if handle == 0u64 || rows == 0u32 || cols == 0u32 { return }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    wt.term.resize(rows.to_u64(), cols.to_u64())
+    std.hot.box_put<WebTerm>(handle, move wt)
+}
+
+/// Scrolls the viewport by `delta` lines (positive = up into history, negative = down, 0 = bottom).
+@export("zuko_vt_scroll")
+pub fn zuko_vt_scroll(handle: u64, delta: i32) {
+    if handle == 0u64 { return }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    if delta == 0i32 {
+        wt.term.scroll(vt.ScrollTarget.Bottom)
+    } else {
+        wt.term.scroll(vt.ScrollTarget.Delta(delta.to_i64()))
+    }
+    std.hot.box_put<WebTerm>(handle, move wt)
+}
+
+/// Writes an 8-word (32-byte) little-endian terminal state header into `out`:
+/// `[rows, cols, cursor_row, cursor_col, cursor_visible, scrollback_len, viewport_offset, alt_screen]`.
+@export("zuko_vt_header")
+pub fn zuko_vt_header(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 || out.len < 32u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    let cur = wt.term.cursor()
+    push_u32_le(mut out, 0u64, wt.term.rows().to_u32())
+    push_u32_le(mut out, 4u64, wt.term.cols().to_u32())
+    push_u32_le(mut out, 8u64, cur.row.to_u32())
+    push_u32_le(mut out, 12u64, cur.col.to_u32())
+    push_u32_le(mut out, 16u64, if cur.visible { 1u32 } else { 0u32 })
+    push_u32_le(mut out, 20u64, wt.term.scrollback_len().to_u32())
+    push_u32_le(mut out, 24u64, wt.term.viewport_offset().to_u32())
+    push_u32_le(mut out, 28u64, if wt.term.is_alt_screen() { 1u32 } else { 0u32 })
+    std.hot.box_put<WebTerm>(handle, move wt)
+    32u32
+}
+
+/// Writes the visible viewport grid into `out`, 16 bytes per cell:
+/// `[codepoint: u32 LE, fg_argb: u32 LE, bg_argb: u32 LE, flags: u32 LE]`.
+/// `flags` low 16 bits = `vt.Style.attrs` (`BOLD=1, DIM=2, ITALIC=4, REVERSE=32, STRIKE=128`),
+/// bit 16 = underline present, bits 18..19 = cell width (`0=narrow, 1=wide, 2=tail, 3=head`).
+/// Returns bytes written (`rows * cols * 16`), or `0` if `out` is too small.
+@export("zuko_vt_render_cells")
+pub fn zuko_vt_render_cells(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    let rows = wt.term.rows()
+    let cols = wt.term.cols()
+    let needed = rows * cols * 16u64
+    if out.len < needed {
+        std.hot.box_put<WebTerm>(handle, move wt)
+        return 0u32
+    }
+    let sb_len = wt.term.scrollback_len()
+    let vp_off = wt.term.viewport_offset()
+    let off: u64 = 0u64
+    for r in 0u64..rows {
+        let from_sb: bool = vp_off > 0u64 && r < vp_off && vp_off <= sb_len
+        for c in 0u64..cols {
+            let cell: vt.Cell = if from_sb {
+                wt.term.scrollback_cell(sb_len - vp_off + r, c)
+            } else {
+                let grid_row = if vp_off > 0u64 { r - vp_off } else { r }
+                wt.term.cell(grid_row, c)
+            }
+            let st: vt.Style = if from_sb {
+                vt.Style.default()
+            } else {
+                let grid_row = if vp_off > 0u64 { r - vp_off } else { r }
+                wt.term.style_at(grid_row, c)
+            }
+            let cp: u32 = match cell.content() {
+                vt.CellContent.Empty => 0x20u32,
+                vt.CellContent.Scalar(s) => s,
+                vt.CellContent.Grapheme(_) => 0x20u32,
+                vt.CellContent.BgPalette(_) => 0x20u32,
+                vt.CellContent.BgRgb { .. } => 0x20u32,
+            }
+            let fg_raw = resolve_color(st.fg(), DEFAULT_FG)
+            let bg_raw = match cell.content() {
+                vt.CellContent.BgPalette(idx) => palette_256(idx),
+                vt.CellContent.BgRgb { r: cr, g: cg, b: cb } => pack_rgb(cr, cg, cb),
+                _ => resolve_color(st.bg(), DEFAULT_BG),
+            }
+            let reversed = st.has_attr(vt.ATTR_REVERSE)
+            let fg = if reversed { bg_raw } else { fg_raw }
+            let bg = if reversed { fg_raw } else { bg_raw }
+            let ul_bit: u32 = if st.underline() is vt.Underline.None { 0u32 } else { 1u32 << 16u32 }
+            let w_bits: u32 = (cell.width_bits().to_u32() & 3u32) << 18u32
+            let flags: u32 = st.attrs.to_u32() | ul_bit | w_bits
+            push_u32_le(mut out, off, cp)
+            push_u32_le(mut out, off + 4u64, fg)
+            push_u32_le(mut out, off + 8u64, bg)
+            push_u32_le(mut out, off + 12u64, flags)
+            off += 16u64
+        }
+    }
+    wt.term.clear_dirty()
+    std.hot.box_put<WebTerm>(handle, move wt)
+    needed.to_u32()
+}
+
+/// Copies and clears pending VT reply bytes (e.g. DSR/DA1) into `out`, returning bytes written.
+@export("zuko_vt_take_replies")
+pub fn zuko_vt_take_replies(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    let avail = wt.replies.len()
+    let take = if avail < out.len { avail } else { out.len }
+    let src = wt.replies.view_of()
+    for i in 0u64..take {
+        out[i] = src[i]
+    }
+    if take == avail {
+        wt.replies.clear()
+    } else if take > 0u64 {
+        let next = std.bytes.Bytes.with_capacity(avail - take)
+        next.push_bytes(src[take..avail])
+        wt.replies = move next
+    }
+    std.hot.box_put<WebTerm>(handle, move wt)
+    take.to_u32()
+}
+
+/// Copies the current terminal title (UTF-8) into `out`, returning bytes written.
+@export("zuko_vt_title")
+pub fn zuko_vt_title(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    let src = std.bytes.of_str(wt.title)
+    let take = if src.len() < out.len { src.len() } else { out.len }
+    for i in 0u64..take {
+        out[i] = src[i]
+    }
+    std.hot.box_put<WebTerm>(handle, move wt)
+    take.to_u32()
+}
+
+/// Copies UTF-8 text of visible grid `row` into `out` (for selection/copy), returning bytes written.
+@export("zuko_vt_row_text")
+pub fn zuko_vt_row_text(handle: u64, row: u32, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let wt = std.hot.box_take<WebTerm>(handle)
+    let text = if row.to_u64() < wt.term.rows() {
+        wt.term.row_text(row.to_u64())
+    } else {
+        ""
+    }
+    let src = std.bytes.of_str(text)
+    let take = if src.len() < out.len { src.len() } else { out.len }
+    for i in 0u64..take {
+        out[i] = src[i]
+    }
+    std.hot.box_put<WebTerm>(handle, move wt)
+    take.to_u32()
+}

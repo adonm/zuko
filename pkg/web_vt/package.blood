@@ -1,0 +1,13 @@
+/// `zuko.web_vt`: pure-Blood `pkg/vt` terminal emulator exported for `wasm32-unknown-unknown`
+/// (zero imports, zero unsafe) to power the mobile-first Zuko Web PWA.
+Package {
+    name: "zuko.web_vt"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["zuko_vt_*"] }
+}
