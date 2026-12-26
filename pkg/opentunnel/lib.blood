@@ -1,0 +1,26 @@
+/// Pure-Blood OpenTunnel client (`anomalyco/opentunnel` wire protocol v1).
+///
+/// Implements:
+/// - P-256 key generation + PKCS#8 PEM + RFC 2986 PKCS#10 CSR with SANs (`<host>`, `*.<host>`)
+/// - `$XDG_DATA_HOME/opentunnel/<profile>/` compatible identity storage
+/// - HTTP provisioning & certificate renewal API (`POST /api/tunnel`, `/certificate`)
+/// - `opentunnel` WebSocket bridge + sans-I/O local TLS 1.3 termination (`pkg/tls`) -> loopback TCP
+namespace zuko.opentunnel
+
+pub const DEFAULT_API_BASE: str = "https://opentunnel.xyz"
+pub const BRIDGE_SUBPROTOCOL: str = "opentunnel"
+pub const MAX_DATA_CHUNK: u64 = 32768u64
+
+@derive(Eq, Show)
+pub enum TunnelError {
+    InvalidName { why: str },
+    Crypto { why: str },
+    Io { why: str },
+    Http { status: u16, why: str },
+    Json { why: str },
+    Tls { why: str },
+    Protocol { why: str },
+    FatalAttach { code: str },
+    CertFailed { reason: str },
+    CertTimeout,
+}

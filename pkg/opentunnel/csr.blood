@@ -1,0 +1,237 @@
+/// P-256 key generation, RFC 2986 PKCS#10 CSR builder (with CN + DNS SANs),
+/// route/profile validation, and SNI route resolution for OpenTunnel.
+namespace zuko.opentunnel
+
+priv fn is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Validates a DNS label matching `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`.
+pub fn is_valid_dns_label(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 63u64 { return false }
+    if !is_lower_alnum(name.byte(0u64)) { return false }
+    if !is_lower_alnum(name.byte(n - 1u64)) { return false }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if !is_lower_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// OpenTunnel profile names match `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`.
+pub fn validate_profile_name(name: str) -> bool {
+    is_valid_dns_label(name)
+}
+
+/// OpenTunnel route names are `@` (apex) or a valid lowercase DNS label.
+pub fn validate_route_name(name: str) -> bool {
+    name == "@" || is_valid_dns_label(name)
+}
+
+/// Resolves an incoming TLS SNI against the tunnel's base `hostname` (`<id>.opentunnel.xyz`).
+/// Returns `.Some("@")` for `<hostname>`, `.Some("<label>")` for `<label>.<hostname>`,
+/// and `.None` for deeper or unrelated names.
+pub fn resolve_route_for_sni(sni: str, hostname: str) -> Option<str> {
+    let lower_sni = ascii_lower(sni.trim())
+    let lower_host = ascii_lower(hostname.trim())
+    if lower_sni == lower_host {
+        return .Some("@")
+    }
+    let suffix = ".${lower_host}"
+    if !lower_sni.ends_with(suffix) {
+        return .None
+    }
+    let label_len = lower_sni.len() - suffix.len()
+    let label = lower_sni[0u64..label_len]
+    if is_valid_dns_label(label) {
+        .Some(label.clone())
+    } else {
+        .None
+    }
+}
+
+/// Builds the public HTTPS URL for a route on `hostname`.
+pub fn route_public_url(route: str, hostname: str) -> str {
+    if route == "@" {
+        "https://${hostname}"
+    } else {
+        "https://${route}.${hostname}"
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Generates a random valid P-256 private scalar using `std.sys.Random`.
+pub fn generate_p256_key() -> [u8; 32] needs { std.sys.Random } fails { TunnelError } {
+    for _ in 0u64..64u64 {
+        let raw = std.sys.Random.bytes(32u64) catch {
+            std.os.Errno { .. } => fail TunnelError.Crypto { why: "random entropy failed" },
+        }
+        if raw.len() != 32u64 {
+            fail TunnelError.Crypto { why: "short random read" }
+        }
+        let d: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { d[i] = raw[i] }
+        if tls.p256_scalar_valid(d) {
+            return d
+        }
+    }
+    fail TunnelError.Crypto { why: "failed to sample valid P-256 scalar" }
+}
+
+/// Encodes a P-256 scalar as a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`).
+pub fn p256_key_to_pem(key: [u8; 32]) -> str fails { TunnelError } {
+    let bytes = tls.p256_pkcs8_pem(key) catch {
+        _ => fail TunnelError.Crypto { why: "failed to encode PKCS#8 private key PEM" },
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail TunnelError.Crypto { why: "invalid UTF-8 in PKCS#8 PEM" },
+    }
+}
+
+// --- Minimal strict DER builder for RFC 2986 PKCS#10 CertificationRequest ---
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 6u64)
+    out.push_byte(tag)
+    if body.len < 128u64 {
+        out.push_byte(body.len.to_u8())
+    } else if body.len <= 0xFFu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(body.len.to_u8())
+    } else if body.len <= 0xFFFFu64 {
+        out.push_byte(0x82u8)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        out.push_byte(0x83u8)
+        out.push_byte(((body.len >> 16u64) & 0xFFu64).to_u8())
+        out.push_byte(((body.len >> 8u64) & 0xFFu64).to_u8())
+        out.push_byte((body.len & 0xFFu64).to_u8())
+    }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn der_bit_string(raw: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(raw.len + 1u64)
+    body.push_byte(0u8) // 0 unused bits
+    body.push_bytes(raw)
+    der_wrap(0x03u8, body.view_of())
+}
+
+/// Builds the DER-encoded `CertificationRequestInfo` for `hostname` with SANs
+/// `<hostname>` and `*.<hostname>`.
+pub fn build_csr_info_der(key: [u8; 32], hostname: str) -> Vec<u8> fails { TunnelError } {
+    if hostname.is_empty() || hostname.len() > 253u64 {
+        fail TunnelError.InvalidName { why: "invalid CSR hostname" }
+    }
+    if !tls.p256_scalar_valid(key) {
+        fail TunnelError.Crypto { why: "invalid P-256 private scalar" }
+    }
+    let pub_buf = std.bytes.Bytes.with_capacity(65u64)
+    tls.p256_public(key, mut pub_buf)
+
+    // version INTEGER 0
+    let version = der_wrap(0x02u8, [0u8])
+
+    // subject: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String hostname } } }
+    let oid_cn: [u8; 5] = [0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8]
+    let host_bytes = std.bytes.of_str(hostname)
+    let cn_val = der_wrap(0x0Cu8, host_bytes.view_of())
+    let atv_body = std.bytes.Bytes.new()
+    atv_body.push_bytes(oid_cn)
+    atv_body.push_bytes(cn_val.view_of())
+    let atv = der_wrap(0x30u8, atv_body.view_of())
+    let rdn = der_wrap(0x31u8, atv.view_of())
+    let subject = der_wrap(0x30u8, rdn.view_of())
+
+    // subjectPKInfo: SEQUENCE { SEQUENCE { OID id-ecPublicKey, OID prime256v1 }, BIT STRING pubkey }
+    let spki_alg: [u8; 21] = [
+        0x30u8, 0x13u8,
+        0x06u8, 0x07u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8,
+        0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x03u8, 0x01u8, 0x07u8,
+    ]
+    let pub_bits = der_bit_string(pub_buf.view_of())
+    let spki_body = std.bytes.Bytes.new()
+    spki_body.push_bytes(spki_alg)
+    spki_body.push_bytes(pub_bits.view_of())
+    let spki = der_wrap(0x30u8, spki_body.view_of())
+
+    // attributes [0] IMPLICIT SET OF Attribute {
+    //   Attribute { OID 1.2.840.113549.1.9.14 (extensionRequest), SET { Extensions { SAN } } }
+    // }
+    let wild_str = "*.${hostname}"
+    let wild_bytes = std.bytes.of_str(wild_str)
+    let san1 = der_wrap(0x82u8, host_bytes.view_of()) // [2] dNSName
+    let san2 = der_wrap(0x82u8, wild_bytes.view_of()) // [2] dNSName
+    let san_seq_body = std.bytes.Bytes.new()
+    san_seq_body.push_bytes(san1.view_of())
+    san_seq_body.push_bytes(san2.view_of())
+    let san_seq = der_wrap(0x30u8, san_seq_body.view_of())
+    let san_octets = der_wrap(0x04u8, san_seq.view_of())
+
+    // Extension { OID 2.5.29.17 (subjectAltName), OCTET STRING san_seq }
+    let oid_san: [u8; 5] = [0x06u8, 0x03u8, 0x55u8, 0x1Du8, 0x11u8]
+    let ext_body = std.bytes.Bytes.new()
+    ext_body.push_bytes(oid_san)
+    ext_body.push_bytes(san_octets.view_of())
+    let ext = der_wrap(0x30u8, ext_body.view_of())
+    let exts = der_wrap(0x30u8, ext.view_of())
+    let exts_set = der_wrap(0x31u8, exts.view_of())
+
+    // OID 1.2.840.113549.1.9.14 (pkcs-9-at-extensionRequest)
+    let oid_ext_req: [u8; 11] = [
+        0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x09u8, 0x0Eu8,
+    ]
+    let attr_body = std.bytes.Bytes.new()
+    attr_body.push_bytes(oid_ext_req)
+    attr_body.push_bytes(exts_set.view_of())
+    let attr = der_wrap(0x30u8, attr_body.view_of())
+    let attrs = der_wrap(0xA0u8, attr.view_of())
+
+    let cri_body = std.bytes.Bytes.new()
+    cri_body.push_bytes(version.view_of())
+    cri_body.push_bytes(subject.view_of())
+    cri_body.push_bytes(spki.view_of())
+    cri_body.push_bytes(attrs.view_of())
+    der_wrap(0x30u8, cri_body.view_of())
+}
+
+/// Builds a signed RFC 2986 PKCS#10 CSR in PEM format (`-----BEGIN CERTIFICATE REQUEST-----`)
+/// with `CN=<hostname>` and SANs `<hostname>` and `*.<hostname>`, signed with ECDSA P-256 SHA-256.
+pub fn build_pkcs10_csr_pem(key: [u8; 32], hostname: str) -> str fails { TunnelError } {
+    let cri = build_csr_info_der(key, hostname)?
+    let digest: [u8; 32] = std.crypto.sha256(cri.view_of())
+    let sig_der: Vec<u8> = tls.ecdsa_p256_sign(key, digest)
+    let sig_bits = der_bit_string(sig_der.view_of())
+    // signatureAlgorithm: SEQUENCE { OID ecdsa-with-SHA256 (1.2.840.10045.4.3.2) }
+    let sig_alg: [u8; 12] = [
+        0x30u8, 0x0Au8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x04u8, 0x03u8, 0x02u8,
+    ]
+    let csr_body = std.bytes.Bytes.new()
+    csr_body.push_bytes(cri.view_of())
+    csr_body.push_bytes(sig_alg)
+    csr_body.push_bytes(sig_bits.view_of())
+    let csr_der = der_wrap(0x30u8, csr_body.view_of())
+
+    let b64 = std.enc.base64_str(csr_der.view_of(), std.enc.Base64.Standard)
+    let pem = std.bytes.Bytes.new()
+    pem.push_str("-----BEGIN CERTIFICATE REQUEST-----\n")
+    let pos: u64 = 0u64
+    while pos < b64.len() {
+        let end = if pos + 64u64 < b64.len() { pos + 64u64 } else { b64.len() }
+        pem.push_str(b64[pos..end])
+        pem.push_byte('\n')
+        pos = end
+    }
+    pem.push_str("-----END CERTIFICATE REQUEST-----\n")
+    pem.to_str() catch { std.Malformed { .. } => fail TunnelError.Crypto { why: "CSR PEM UTF-8 error" } }
+}

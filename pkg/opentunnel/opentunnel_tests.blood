@@ -1,0 +1,78 @@
+namespace zuko.opentunnel
+
+test "route and profile validation and SNI resolution match OpenTunnel spec" {
+    assert validate_profile_name("default")
+    assert validate_profile_name("zuko-host-1")
+    assert !validate_profile_name("-bad")
+    assert !validate_profile_name("BadUpper")
+
+    assert validate_route_name("@")
+    assert validate_route_name("zuko")
+    assert !validate_route_name("a.b")
+
+    assert resolve_route_for_sni("abc123.opentunnel.xyz", "abc123.opentunnel.xyz") == .Some("@")
+    assert resolve_route_for_sni("zuko.abc123.opentunnel.xyz", "abc123.opentunnel.xyz") == .Some("zuko")
+    assert resolve_route_for_sni("deep.zuko.abc123.opentunnel.xyz", "abc123.opentunnel.xyz") == .None
+    assert resolve_route_for_sni("other.example.com", "abc123.opentunnel.xyz") == .None
+    assert route_public_url("zuko", "abc123.opentunnel.xyz") == "https://zuko.abc123.opentunnel.xyz"
+    assert route_public_url("@", "abc123.opentunnel.xyz") == "https://abc123.opentunnel.xyz"
+}
+
+test "P-256 key generation and PKCS#10 CSR builds valid PEM and verifies ECDSA signature" {
+    provide { std.sys.Random.Live } {
+        let key = generate_p256_key()?
+        let key_pem = p256_key_to_pem(key)?
+        assert key_pem.starts_with("-----BEGIN PRIVATE KEY-----")
+        assert key_pem.contains("-----END PRIVATE KEY-----")
+
+        let cri = build_csr_info_der(key, "abc123def456.opentunnel.xyz")?
+        let digest: [u8; 32] = std.crypto.sha256(cri.view_of())
+        let sig = tls.ecdsa_p256_sign(key, digest)
+        let pub_pt = std.bytes.Bytes.with_capacity(65u64)
+        tls.p256_public(key, mut pub_pt)
+        tls.ecdsa_verify(tls.Curve.P256, pub_pt.view_of(), digest, sig.view_of())?
+
+        let csr_pem = build_pkcs10_csr_pem(key, "abc123def456.opentunnel.xyz")?
+        assert csr_pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n")
+        assert csr_pem.ends_with("-----END CERTIFICATE REQUEST-----\n")
+    }
+}
+
+test "bridge control messages and binary frame codec round-trip" {
+    let attach = encode_attach("tok-123", "zuko", 64u32)
+    assert attach.contains("\"type\":\"attach\"")
+    assert attach.contains("\"transport\":\"ws\"")
+    assert attach.contains("\"zuko\"")
+
+    let c1 = decode_server_control(r#"{"type":"attached","session":"s1","heartbeat_ms":10000,"idle_timeout_ms":30000}"#)?
+    assert c1 == ServerControl.Attached { session: "s1", heartbeat_ms: 10000u64, idle_timeout_ms: 30000u64 }
+
+    let c2 = decode_server_control(r#"{"type":"open","conn":7,"peer":"1.2.3.4:5555","sni":"zuko.abc.opentunnel.xyz","alpn":"http/1.1"}"#)?
+    assert c2 == ServerControl.Open { conn: 7u32, peer: "1.2.3.4:5555", sni: "zuko.abc.opentunnel.xyz", alpn: "http/1.1" }
+
+    let c3 = decode_server_control(r#"{"type":"future_event","extra":123}"#)?
+    assert c3 == ServerControl.Unknown { kind: "future_event" }
+
+    let frame = encode_data_frame(0x01020304u32, [0xAAu8, 0xBBu8])?
+    assert frame.len() == 6u64
+    assert decode_data_frame_id(frame.view_of())? == 0x01020304u32
+    assert bridge_ws_url("https://opentunnel.xyz/", "abc123")? == "wss://opentunnel.xyz/api/tunnel/abc123/connect"
+}
+
+test "HTTP provisioning flow creates tunnel, submits CSR, polls certificate, and persists identity" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/tunnel", 201u16, r#"{"tunnel":{"id":"abc123def456","hostname":"abc123def456.opentunnel.xyz","state":"offline"},"token":"secret-tok"}"#)
+        http.ClientStubCtrl.on_post("/api/tunnel/abc123def456/certificate", 202u16, r#"{"id":"cert1","state":{"type":"issuing"}}"#)
+        http.ClientStubCtrl.on_get("/api/tunnel/abc123def456/certificate", 200u16, r#"{"id":"cert1","state":{"type":"ready","certificate":"CERT-PEM","chain":"CHAIN-PEM","expiry":"2027-01-01T00:00:00Z"}}"#)
+
+        let id = ensure_provisioned("/data/opentunnel/zuko", "https://opentunnel.xyz", 3u64, 0u64)?
+        assert id.id == "abc123def456"
+        assert id.hostname == "abc123def456.opentunnel.xyz"
+        assert id.token == "secret-tok"
+        assert id.certificate_pem == "CERT-PEM"
+        assert id.chain_pem == "CHAIN-PEM"
+
+        let loaded = load_identity("/data/opentunnel/zuko")?
+        assert loaded == .Some(id)
+    }
+}
