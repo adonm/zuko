@@ -1,0 +1,888 @@
+/// Live Wayland & X11 desktop sharing session manager for `zuko/3`.
+///
+/// Supported backends (`--desktop-backend auto|portal|x11|test`):
+/// - `portal`: Universal Wayland (`xdg-desktop-portal` `RemoteDesktop` + `ScreenCast` over D-Bus
+///   with persistent `restore_token`, PipeWire capture via `gst-launch-1.0 pipewiresrc`, and
+///   direct Wayland pointer/scroll/keyboard injection via `RemoteDesktop.Notify*`).
+/// - `x11`: Xwayland / X11 / Bazzite Game Mode (`ffmpeg -f x11grab` MJPEG stream + `libXtst`
+///   pointer/scroll/keyboard injection).
+/// - `test`: Pure-Blood animated desktop canvas encoded with `pkg/image` (`jpeg_encode_420`)
+///   for deterministic testing and headless fallback.
+namespace zuko
+
+priv const DESKTOP_HELPER_PY: str = """
+import array, ctypes, fcntl, os, select, shutil, signal, socket, struct, subprocess, sys, threading, time
+
+BACKEND = os.environ.get("ZUKO_DESKTOP_BACKEND", "auto")
+MAX_W = max(320, min(1920, int(os.environ.get("ZUKO_DESKTOP_MAX_W", "1280"))))
+MAX_H = max(240, min(1080, int(os.environ.get("ZUKO_DESKTOP_MAX_H", "720"))))
+FPS = max(1, min(30, int(os.environ.get("ZUKO_DESKTOP_FPS", "15"))))
+RESTORE_PATH = os.environ.get("ZUKO_DESKTOP_RESTORE_PATH", "")
+
+stdout_lock = threading.Lock()
+
+def emit_frame(w, h, payload):
+    hdr = struct.pack(">HHI", w & 0xFFFF, h & 0xFFFF, len(payload))
+    with stdout_lock:
+        os.write(1, hdr + payload)
+
+def emit_status(code, msg):
+    emit_frame(0, code, msg.encode("utf-8", "replace"))
+
+def parse_jpeg_size(jpg):
+    i = 2
+    n = len(jpg)
+    while i + 9 < n:
+        if jpg[i] != 0xFF:
+            break
+        marker = jpg[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", jpg[i + 5:i + 9])
+            return w, h
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            i += 2
+            continue
+        if i + 4 > n:
+            break
+        seglen = struct.unpack(">H", jpg[i + 2:i + 4])[0]
+        if seglen < 2:
+            break
+        i += 2 + seglen
+    return MAX_W, MAX_H
+
+def stream_mjpeg_pipe(proc):
+    buf = bytearray()
+    fd = proc.stdout.fileno()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while True:
+            soi = buf.find(b"\\xff\\xd8")
+            if soi < 0:
+                buf.clear()
+                break
+            if soi > 0:
+                del buf[:soi]
+            eoi = buf.find(b"\\xff\\xd9", 2)
+            if eoi < 0:
+                if len(buf) > 4 * 1024 * 1024:
+                    buf.clear()
+                break
+            jpg = bytes(buf[:eoi + 2])
+            del buf[:eoi + 2]
+            w, h = parse_jpeg_size(jpg)
+            emit_frame(w, h, jpg)
+
+# --- Minimal stdlib D-Bus client (AF_UNIX + SCM_RIGHTS) for xdg-desktop-portal ---
+class DBusConn:
+    def __init__(self):
+        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        path = None
+        for part in addr.split(";"):
+            if part.startswith("unix:"):
+                for kv in part[5:].split(","):
+                    if kv.startswith("path="):
+                        path = kv[5:]
+        if not path:
+            path = f"/run/user/{os.getuid()}/bus"
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        uid_hex = str(os.getuid()).encode().hex().encode()
+        self.sock.sendall(b"\\0AUTH EXTERNAL " + uid_hex + b"\\r\\n")
+        resp = self._readline()
+        if not resp.startswith(b"OK "):
+            raise RuntimeError(f"dbus auth failed: {resp!r}")
+        self.sock.sendall(b"NEGOTIATE_UNIX_FD\\r\\n")
+        self.unix_fd = self._readline().startswith(b"AGREE_UNIX_FD")
+        self.sock.sendall(b"BEGIN\\r\\n")
+        self.serial = 0
+        self.buf = bytearray()
+        self.fds = []
+        self.lock = threading.Lock()
+        self.unique_name = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", b"")[0][0]
+
+    def _readline(self):
+        out = bytearray()
+        while not out.endswith(b"\\r\\n"):
+            b = self.sock.recv(1)
+            if not b:
+                break
+            out.extend(b)
+        return bytes(out)
+
+    @staticmethod
+    def _pad(buf, align):
+        rem = len(buf) % align
+        if rem:
+            buf.extend(b"\\0" * (align - rem))
+
+    @classmethod
+    def _enc_str(cls, buf, s):
+        cls._pad(buf, 4)
+        b = s.encode("utf-8")
+        buf.extend(struct.pack("<I", len(b)) + b + b"\\0")
+
+    @classmethod
+    def _enc_sig(cls, buf, s):
+        b = s.encode("ascii")
+        buf.extend(bytes([len(b)]) + b + b"\\0")
+
+    @classmethod
+    def _enc_variant(cls, buf, sig, val):
+        cls._enc_sig(buf, sig)
+        if sig == "s":
+            cls._enc_str(buf, val)
+        elif sig == "u":
+            cls._pad(buf, 4)
+            buf.extend(struct.pack("<I", val))
+        elif sig == "b":
+            cls._pad(buf, 4)
+            buf.extend(struct.pack("<I", 1 if val else 0))
+
+    @classmethod
+    def enc_dict_sv(cls, buf, items):
+        cls._pad(buf, 4)
+        arr = bytearray()
+        for k, (sig, val) in items.items():
+            cls._pad(arr, 8)
+            cls._enc_str(arr, k)
+            cls._enc_variant(arr, sig, val)
+        buf.extend(struct.pack("<I", len(arr)))
+        cls._pad(buf, 8)
+        buf.extend(arr)
+
+    def _send(self, msg_type, dest, path, iface, member, sig, body):
+        self.serial += 1
+        ser = self.serial
+        hdrs = bytearray()
+        def add_hdr(code, vsig, val):
+            self._pad(hdrs, 8)
+            hdrs.append(code)
+            self._enc_sig(hdrs, vsig)
+            if vsig in ("o", "s"):
+                self._enc_str(hdrs, val)
+            elif vsig == "g":
+                self._enc_sig(hdrs, val)
+        add_hdr(1, "o", path)
+        if iface: add_hdr(2, "s", iface)
+        add_hdr(3, "s", member)
+        if dest: add_hdr(6, "s", dest)
+        if sig: add_hdr(8, "g", sig)
+        msg = bytearray(struct.pack("<BBBBIII", ord("l"), msg_type, 0, 1, len(body), ser, len(hdrs)))
+        msg.extend(hdrs)
+        self._pad(msg, 8)
+        msg.extend(body)
+        self.sock.sendall(bytes(msg))
+        return ser
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            data, anc, _, _ = self.sock.recvmsg(65536, socket.CMSG_SPACE(16 * 4))
+            if not data:
+                raise EOFError("dbus EOF")
+            self.buf.extend(data)
+            for lvl, typ, cdata in anc:
+                if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    arr = array.array("i")
+                    arr.frombytes(cdata[:len(cdata) - (len(cdata) % arr.itemsize)])
+                    self.fds.extend(arr)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    @staticmethod
+    def _dec_val(data, pos, sig):
+        def align(p, a):
+            r = p % a
+            return p + (a - r) if r else p
+        t = sig[0]
+        if t in ("s", "o"):
+            pos = align(pos, 4)
+            n = struct.unpack_from("<I", data, pos)[0]
+            return data[pos + 4:pos + 4 + n].decode("utf-8", "replace"), pos + 4 + n + 1
+        if t == "g":
+            n = data[pos]
+            return data[pos + 1:pos + 1 + n].decode("ascii"), pos + 1 + n + 1
+        if t in ("u", "i", "h", "b"):
+            pos = align(pos, 4)
+            fmt = "<I" if t in ("u", "h", "b") else "<i"
+            v = struct.unpack_from(fmt, data, pos)[0]
+            return (bool(v) if t == "b" else v), pos + 4
+        if t == "d":
+            pos = align(pos, 8)
+            return struct.unpack_from("<d", data, pos)[0], pos + 8
+        if t == "y":
+            return data[pos], pos + 1
+        if t == "v":
+            vsig, pos = DBusConn._dec_val(data, pos, "g")
+            return DBusConn._dec_val(data, pos, vsig)
+        if t == "a":
+            pos = align(pos, 4)
+            alen = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            elem_sig = sig[1:]
+            aalign = 8 if elem_sig[0] in ("{", "(", "d", "t", "x") else (4 if elem_sig[0] in ("s", "o", "u", "i", "h", "b", "a") else 1)
+            pos = align(pos, aalign)
+            end = pos + alen
+            if elem_sig.startswith("{"):
+                # dict entry {ks...}
+                inner = elem_sig[1:-1]
+                ksig, vsig = inner[0], inner[1:]
+                d = {}
+                while pos < end:
+                    pos = align(pos, 8)
+                    k, pos = DBusConn._dec_val(data, pos, ksig)
+                    v, pos = DBusConn._dec_val(data, pos, vsig)
+                    d[k] = v
+                return d, end
+            arr = []
+            while pos < end:
+                v, pos = DBusConn._dec_val(data, pos, elem_sig)
+                arr.append(v)
+            return arr, end
+        if t == "(":
+            pos = align(pos, 8)
+            inner = sig[1:-1]
+            vals = []
+            for s in DBusConn._split_sigs(inner):
+                v, pos = DBusConn._dec_val(data, pos, s)
+                vals.append(v)
+            return tuple(vals), pos
+        raise ValueError(f"unsupported dbus sig {sig}")
+
+    @staticmethod
+    def _split_sigs(sig):
+        out, i = [], 0
+        while i < len(sig):
+            start = i
+            while sig[i] == "a":
+                i += 1
+            if sig[i] in ("(", "{"):
+                close = ")" if sig[i] == "(" else "}"
+                depth = 1
+                i += 1
+                while depth > 0:
+                    if sig[i] in ("(", "{"): depth += 1
+                    elif sig[i] in (")", "}"): depth -= 1
+                    i += 1
+            else:
+                i += 1
+            out.append(sig[start:i])
+        return out
+
+    def recv_msg(self):
+        fixed = self._read_exact(16)
+        _, mtype, _, _, blen, ser, hlen = struct.unpack("<BBBBIII", fixed)
+        pad = (8 - (hlen % 8)) % 8
+        hraw = self._read_exact(hlen + pad)
+        body = self._read_exact(blen)
+        # Parse header fields
+        pos = 0
+        fields = {}
+        while pos < hlen:
+            r = pos % 8
+            if r: pos += 8 - r
+            code = hraw[pos]
+            val, pos = self._dec_val(hraw, pos + 1, "v")
+            fields[code] = val
+        sig = fields.get(8, "")
+        args = []
+        if sig and body:
+            bpos = 0
+            for s in self._split_sigs(sig):
+                v, bpos = self._dec_val(body, bpos, s)
+                args.append(v)
+        fds = list(self.fds)
+        self.fds.clear()
+        return mtype, fields, args, fds
+
+    def call(self, dest, path, iface, member, sig, body):
+        with self.lock:
+            ser = self._send(1, dest, path, iface, member, sig, body)
+            while True:
+                mtype, fields, args, fds = self.recv_msg()
+                if mtype == 2 and fields.get(5) == ser:
+                    return args, fds
+                if mtype == 3 and fields.get(5) == ser:
+                    raise RuntimeError(f"dbus error {fields.get(4)}: {args}")
+
+    def call_portal_request(self, iface, member, sig, body, token):
+        sender = self.unique_name.lstrip(":").replace(".", "_")
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+        # Subscribe to Response signal
+        rule = f"type='signal',interface='org.freedesktop.portal.Request',path='{req_path}'"
+        mb = bytearray()
+        self._enc_str(mb, rule)
+        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", bytes(mb))
+        with self.lock:
+            ser = self._send(1, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", iface, member, sig, body)
+            while True:
+                mtype, fields, args, _ = self.recv_msg()
+                if mtype == 3 and fields.get(5) == ser:
+                    raise RuntimeError(f"portal error {fields.get(4)}: {args}")
+                if mtype == 4 and fields.get(1) == req_path and fields.get(3) == "Response":
+                    code = args[0]
+                    res = args[1] if len(args) > 1 else {}
+                    if code != 0:
+                        raise RuntimeError(f"portal request declined (code={code})")
+                    return res
+
+def find_gst_launch():
+    if shutil.which("gst-launch-1.0"):
+        return ["gst-launch-1.0"]
+    if os.path.exists("/run/.containerenv") and shutil.which("host-spawn"):
+        r = subprocess.run(["host-spawn", "which", "gst-launch-1.0"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return ["host-spawn", r.stdout.strip()]
+    return None
+
+def portal_has_screencast():
+    try:
+        r = subprocess.run(["busctl", "--user", "introspect", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"], capture_output=True, text=True, timeout=3)
+        return "org.freedesktop.portal.ScreenCast" in r.stdout
+    except Exception:
+        return False
+
+def run_portal():
+    gst = find_gst_launch()
+    if not gst:
+        raise RuntimeError("gst-launch-1.0 not available")
+    db = DBusConn()
+    tok_prefix = f"zuko_{os.getpid()}_{int(time.time())}"
+    restore_tok = ""
+    if RESTORE_PATH and os.path.exists(RESTORE_PATH):
+        try:
+            restore_tok = open(RESTORE_PATH, "r").read().strip()
+        except Exception:
+            pass
+
+    # 1. CreateSession on RemoteDesktop (falls back to ScreenCast-only if RemoteDesktop unavailable)
+    has_rd = True
+    try:
+        b = bytearray()
+        db.enc_dict_sv(b, {"handle_token": ("s", tok_prefix + "_c"), "session_handle_token": ("s", tok_prefix + "_s")})
+        res = db.call_portal_request("org.freedesktop.portal.RemoteDesktop", "CreateSession", "a{sv}", bytes(b), tok_prefix + "_c")
+        sess = res["session_handle"]
+    except Exception:
+        has_rd = False
+        b = bytearray()
+        db.enc_dict_sv(b, {"handle_token": ("s", tok_prefix + "_c"), "session_handle_token": ("s", tok_prefix + "_s")})
+        res = db.call_portal_request("org.freedesktop.portal.ScreenCast", "CreateSession", "a{sv}", bytes(b), tok_prefix + "_c")
+        sess = res["session_handle"]
+
+    # 2. SelectDevices (if RemoteDesktop)
+    if has_rd:
+        b = bytearray()
+        db._enc_str(b, sess)
+        opts = {"handle_token": ("s", tok_prefix + "_d"), "types": ("u", 3), "persist_mode": ("u", 2)}
+        if restore_tok:
+            opts["restore_token"] = ("s", restore_tok)
+        db.enc_dict_sv(b, opts)
+        db.call_portal_request("org.freedesktop.portal.RemoteDesktop", "SelectDevices", "oa{sv}", bytes(b), tok_prefix + "_d")
+
+    # 3. SelectSources (ScreenCast)
+    b = bytearray()
+    db._enc_str(b, sess)
+    sopts = {"handle_token": ("s", tok_prefix + "_src"), "types": ("u", 1), "multiple": ("b", False), "cursor_mode": ("u", 2)}
+    if not has_rd:
+        sopts["persist_mode"] = ("u", 2)
+        if restore_tok:
+            sopts["restore_token"] = ("s", restore_tok)
+    db.enc_dict_sv(b, sopts)
+    db.call_portal_request("org.freedesktop.portal.ScreenCast", "SelectSources", "oa{sv}", bytes(b), tok_prefix + "_src")
+
+    # 4. Start
+    b = bytearray()
+    db._enc_str(b, sess)
+    db._enc_str(b, "")
+    db.enc_dict_sv(b, {"handle_token": ("s", tok_prefix + "_st")})
+    iface = "org.freedesktop.portal.RemoteDesktop" if has_rd else "org.freedesktop.portal.ScreenCast"
+    res = db.call_portal_request(iface, "Start", "osa{sv}", bytes(b), tok_prefix + "_st")
+    if "restore_token" in res and RESTORE_PATH:
+        try:
+            os.makedirs(os.path.dirname(RESTORE_PATH), exist_ok=True)
+            with open(RESTORE_PATH, "w") as f:
+                f.write(str(res["restore_token"]))
+        except Exception:
+            pass
+    streams = res.get("streams", [])
+    if not streams:
+        raise RuntimeError("portal returned no PipeWire streams")
+    node_id = streams[0][0]
+    sprops = streams[0][1] if len(streams[0]) > 1 else {}
+    sw, sh = sprops.get("size", (MAX_W, MAX_H))
+
+    # 5. OpenPipeWireRemote -> FD via SCM_RIGHTS
+    b = bytearray()
+    db._enc_str(b, sess)
+    db.enc_dict_sv(b, {})
+    _, fds = db.call("org.freedesktop.portal.ScreenCast", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote", "oa{sv}", bytes(b))
+    pw_fd = fds[0] if fds else -1
+
+    emit_status(0, f"wayland-portal:{sw}x{sh}")
+
+    # Input reader thread -> RemoteDesktop.Notify*
+    def portal_input_loop():
+        if not has_rd:
+            return
+        BTN_MAP = {0: 272, 1: 274, 2: 273}  # BTN_LEFT, BTN_MIDDLE, BTN_RIGHT
+        for raw_line in sys.stdin:
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            try:
+                if cmd == "M" and len(parts) >= 3:
+                    x = float(int(parts[1])) * float(sw) / 65535.0
+                    y = float(int(parts[2])) * float(sh) / 65535.0
+                    b = bytearray()
+                    db._enc_str(b, sess); db.enc_dict_sv(b, {})
+                    db._pad(b, 4); b.extend(struct.pack("<I", node_id))
+                    db._pad(b, 8); b.extend(struct.pack("<dd", x, y))
+                    db.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop", "NotifyPointerMotionAbsolute", "oa{sv}udd", bytes(b))
+                elif cmd == "B" and len(parts) >= 5:
+                    x = float(int(parts[1])) * float(sw) / 65535.0
+                    y = float(int(parts[2])) * float(sh) / 65535.0
+                    btn = BTN_MAP.get(int(parts[3]), 272)
+                    st = 1 if int(parts[4]) else 0
+                    b = bytearray()
+                    db._enc_str(b, sess); db.enc_dict_sv(b, {})
+                    db._pad(b, 4); b.extend(struct.pack("<I", node_id))
+                    db._pad(b, 8); b.extend(struct.pack("<dd", x, y))
+                    db.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop", "NotifyPointerMotionAbsolute", "oa{sv}udd", bytes(b))
+                    b2 = bytearray()
+                    db._enc_str(b2, sess); db.enc_dict_sv(b2, {})
+                    db._pad(b2, 4); b2.extend(struct.pack("<iI", btn, st))
+                    db.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop", "NotifyPointerButton", "oa{sv}iu", bytes(b2))
+                elif cmd == "S" and len(parts) >= 3:
+                    dy = int(parts[2])
+                    if dy != 0:
+                        b = bytearray()
+                        db._enc_str(b, sess); db.enc_dict_sv(b, {})
+                        db._pad(b, 4); b.extend(struct.pack("<Ii", 0, 1 if dy > 0 else -1))
+                        db.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop", "NotifyPointerAxisDiscrete", "oa{sv}ui", bytes(b))
+                elif cmd == "K" and len(parts) >= 3:
+                    ks = int(parts[1])
+                    st = 1 if int(parts[2]) else 0
+                    b = bytearray()
+                    db._enc_str(b, sess); db.enc_dict_sv(b, {})
+                    db._pad(b, 4); b.extend(struct.pack("<iI", ks, st))
+                    db.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop", "NotifyKeyboardKeysym", "oa{sv}iu", bytes(b))
+            except Exception:
+                pass
+
+    threading.Thread(target=portal_input_loop, daemon=True).start()
+
+    # Launch GStreamer PipeWire -> JPEG stream
+    pw_arg = f"pipewiresrc path={node_id} do-timestamp=true"
+    if pw_fd >= 0 and gst[0] != "host-spawn":
+        os.set_inheritable(pw_fd, True)
+        pw_arg = f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true"
+    args = gst + [
+        "-q",
+        *pw_arg.split(), "!",
+        "videorate", "!", f"video/x-raw,framerate={FPS}/1", "!",
+        "videoconvert", "!", "videoscale", "!",
+        f"video/x-raw,width=[1,{MAX_W}],height=[1,{MAX_H}]", "!",
+        "jpegenc", "quality=75", "!", "fdsink", "fd=1",
+    ]
+    pass_fds = (pw_fd,) if (pw_fd >= 0 and gst[0] != "host-spawn") else ()
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=pass_fds)
+    try:
+        stream_mjpeg_pipe(proc)
+    finally:
+        proc.terminate()
+
+def run_x11():
+    dpy_name = os.environ.get("DISPLAY") or ":0"
+    x11 = ctypes.CDLL("libX11.so.6")
+    xtst = ctypes.CDLL("libXtst.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+    x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XKeysymToKeycode.restype = ctypes.c_uint8
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+    dpy = x11.XOpenDisplay(dpy_name.encode())
+    if not dpy:
+        raise RuntimeError(f"cannot open X11 display {dpy_name}")
+    scr = x11.XDefaultScreen(dpy)
+    w, h = x11.XDisplayWidth(dpy, scr), x11.XDisplayHeight(dpy, scr)
+    ffmpeg_bin = shutil.which("ffmpeg") or os.path.expanduser("~/.local/bin/ffmpeg")
+    if not os.path.exists(ffmpeg_bin):
+        raise RuntimeError("ffmpeg not found")
+
+    emit_status(0, f"x11-live:{w}x{h}")
+
+    def x11_input_loop():
+        BTN_MAP = {0: 1, 1: 2, 2: 3}
+        for raw_line in sys.stdin:
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            try:
+                if cmd == "M" and len(parts) >= 3:
+                    x = int(int(parts[1]) * (w - 1) / 65535)
+                    y = int(int(parts[2]) * (h - 1) / 65535)
+                    xtst.XTestFakeMotionEvent(dpy, scr, x, y, 0)
+                    x11.XFlush(dpy)
+                elif cmd == "B" and len(parts) >= 5:
+                    x = int(int(parts[1]) * (w - 1) / 65535)
+                    y = int(int(parts[2]) * (h - 1) / 65535)
+                    btn = BTN_MAP.get(int(parts[3]), 1)
+                    st = 1 if int(parts[4]) else 0
+                    xtst.XTestFakeMotionEvent(dpy, scr, x, y, 0)
+                    xtst.XTestFakeButtonEvent(dpy, btn, st, 0)
+                    x11.XFlush(dpy)
+                elif cmd == "S" and len(parts) >= 3:
+                    dy = int(parts[2])
+                    if dy != 0:
+                        b = 4 if dy < 0 else 5
+                        xtst.XTestFakeButtonEvent(dpy, b, 1, 0)
+                        xtst.XTestFakeButtonEvent(dpy, b, 0, 0)
+                        x11.XFlush(dpy)
+                elif cmd == "K" and len(parts) >= 3:
+                    ks = int(parts[1])
+                    st = 1 if int(parts[2]) else 0
+                    kc = x11.XKeysymToKeycode(dpy, ks)
+                    if kc:
+                        xtst.XTestFakeKeyEvent(dpy, kc, st, 0)
+                        x11.XFlush(dpy)
+            except Exception:
+                pass
+
+    threading.Thread(target=x11_input_loop, daemon=True).start()
+
+    env = os.environ.copy()
+    env["DISPLAY"] = dpy_name
+    scale = f"scale='min({MAX_W},iw)':'min({MAX_H},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+        "-f", "x11grab", "-framerate", str(FPS),
+        "-video_size", f"{w}x{h}", "-i", dpy_name,
+        "-vf", scale, "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "6", "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    try:
+        stream_mjpeg_pipe(proc)
+    finally:
+        proc.terminate()
+        x11.XCloseDisplay(dpy)
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        if BACKEND == "portal":
+            run_portal()
+        elif BACKEND == "x11":
+            run_x11()
+        else:
+            if portal_has_screencast() and find_gst_launch():
+                try:
+                    run_portal()
+                    return
+                except Exception:
+                    pass
+            run_x11()
+    except Exception as e:
+        emit_status(1, str(e))
+        sys.exit(2)
+
+if __name__ == "__main__":
+    main()
+"""
+
+/// Renders one pure-Blood synthetic 640x360 desktop JPEG frame via `pkg/image`
+/// (with live cursor crosshair and click pulse) for `--desktop-backend test` or headless fallback.
+pub fn render_test_desktop_jpeg(tick: u64, cursor_nx: u16, cursor_ny: u16, btn_down: bool) -> Vec<u8> {
+    let w: u32 = 640u32
+    let h: u32 = 360u32
+    let pixels: Vec<u8> = Vec.filled<u8>((w * h * 4u32).to_u64(), 255u8)
+    let cx = ((cursor_nx.to_u64() * (w.to_u64() - 1u64)) / 65535u64).to_u32()
+    let cy = ((cursor_ny.to_u64() * (h.to_u64() - 1u64)) / 65535u64).to_u32()
+    let bar_x = ((tick * 12u64) % w.to_u64()).to_u32()
+
+    for y in 0u32..h {
+        let is_bar = y < 28u32
+        let is_grid_y = (y % 40u32) == 0u32
+        for x in 0u32..w {
+            let idx = ((y * w + x) * 4u32).to_u64()
+            let r: u8 = 14u8
+            let g: u8 = 20u8
+            let b: u8 = 32u8
+            if is_bar {
+                r = 25u8; g = 33u8; b = 51u8
+                if x >= bar_x && x < bar_x + 48u32 {
+                    r = 239u8; g = 125u8; b = 60u8
+                }
+            } else if is_grid_y || (x % 40u32) == 0u32 {
+                r = 28u8; g = 39u8; b = 58u8
+            } else if x >= 40u32 && x < 280u32 && y >= 60u32 && y < 220u32 {
+                r = 18u8; g = 26u8; b = 42u8
+                if y < 84u32 { r = 36u8; g = 50u8; b = 76u8 }
+            }
+            let dx = if x >= cx { x - cx } else { cx - x }
+            let dy = if y >= cy { y - cy } else { cy - y }
+            if (dx <= 10u32 && dy <= 1u32) || (dy <= 10u32 && dx <= 1u32) {
+                r = if btn_down { 78u8 } else { 239u8 }
+                g = if btn_down { 201u8 } else { 125u8 }
+                b = if btn_down { 120u8 } else { 60u8 }
+            }
+            pixels[idx] = r
+            pixels[idx + 1u64] = g
+            pixels[idx + 2u64] = b
+        }
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    image.jpeg_encode_420(img, 75u32) catch { _ => [] }
+}
+
+pub linear struct DesktopSession {
+    pub proc: Vec<PosixPipeProc>,
+    pub backend_name: str,
+    pub info_dirty: bool,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub rx_buf: std.bytes.Bytes,
+    pub viewer_ids: Vec<u64>,
+    pub test_mode: bool,
+    pub test_tick: u64,
+    pub last_test_ms: u64,
+    pub cursor_nx: u16,
+    pub cursor_ny: u16,
+    pub btn_down: bool,
+    pub last_jpeg: Vec<u8>,
+}
+
+pub fn close_desktop_session(move ds: DesktopSession) needs { PosixPtySys } {
+    let DesktopSession { proc, .. } = ds
+    for p in move proc { PosixPipeProc.kill_and_close(move p) }
+}
+
+priv fn desktop_helper_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "desktop_helper.py")
+}
+
+priv fn desktop_restore_token_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "desktop_restore_token")
+}
+
+pub fn start_desktop_session(
+    backend_pref: str,
+    max_w: u16,
+    max_h: u16,
+    fps: u8,
+    first_viewer: u64,
+) -> DesktopSession
+    needs { PosixPtySys, std.sys.Fs, std.sys.Env } {
+    let clamped_w: u16 = if max_w == 0u16 || max_w > 1920u16 { 1280u16 } else if max_w < 320u16 { 320u16 } else { max_w }
+    let clamped_h: u16 = if max_h == 0u16 || max_h > 1080u16 { 720u16 } else if max_h < 240u16 { 240u16 } else { max_h }
+    let clamped_fps: u8 = if fps == 0u8 { 15u8 } else if fps > 30u8 { 30u8 } else { fps }
+    let viewers: Vec<u64> = [first_viewer]
+
+    if backend_pref == "test" {
+        return DesktopSession {
+            proc: Vec.new(),
+            backend_name: "test-pattern",
+            info_dirty: false,
+            width: 640u16,
+            height: 360u16,
+            fps: clamped_fps,
+            rx_buf: std.bytes.Bytes.new(),
+            viewer_ids: move viewers,
+            test_mode: true,
+            test_tick: 0u64,
+            last_test_ms: 0u64,
+            cursor_nx: 32768u16,
+            cursor_ny: 32768u16,
+            btn_down: false,
+            last_jpeg: [],
+        }
+    }
+
+    let helper_p = desktop_helper_path()
+    let _ = try std.sys.Fs.make_dir_all(config_dir())
+    let _ = try std.sys.Fs.write(helper_p, std.bytes.of_str(DESKTOP_HELPER_PY))
+    let py_bin = resolve_shell_path("python3")
+    let py_path = match py_bin {
+        .Some(p) => p,
+        .None => "/usr/bin/python3",
+    }
+    let env_overlay: Vec<(str, str)> = [
+        ("ZUKO_DESKTOP_BACKEND", backend_pref.clone()),
+        ("ZUKO_DESKTOP_MAX_W", "${clamped_w}"),
+        ("ZUKO_DESKTOP_MAX_H", "${clamped_h}"),
+        ("ZUKO_DESKTOP_FPS", "${clamped_fps}"),
+        ("ZUKO_DESKTOP_RESTORE_PATH", desktop_restore_token_path()),
+    ]
+    match try PosixPipeProc.spawn(py_path, "-u", helper_p, env_overlay) {
+        .Ok(p) => {
+            let procs: Vec<PosixPipeProc> = Vec.new()
+            procs.push(move p)
+            DesktopSession {
+                proc: move procs,
+                backend_name: backend_pref.clone(),
+                info_dirty: false,
+                width: clamped_w,
+                height: clamped_h,
+                fps: clamped_fps,
+                rx_buf: std.bytes.Bytes.new(),
+                viewer_ids: move viewers,
+                test_mode: false,
+                test_tick: 0u64,
+                last_test_ms: 0u64,
+                cursor_nx: 32768u16,
+                cursor_ny: 32768u16,
+                btn_down: false,
+                last_jpeg: [],
+            }
+        },
+        .Err(_) => DesktopSession {
+            proc: Vec.new(),
+            backend_name: "test-pattern",
+            info_dirty: false,
+            width: 640u16,
+            height: 360u16,
+            fps: clamped_fps,
+            rx_buf: std.bytes.Bytes.new(),
+            viewer_ids: move viewers,
+            test_mode: true,
+            test_tick: 0u64,
+            last_test_ms: 0u64,
+            cursor_nx: 32768u16,
+            cursor_ny: 32768u16,
+            btn_down: false,
+            last_jpeg: [],
+        },
+    }
+}
+
+pub fn desktop_add_viewer(mut ds: DesktopSession, cid: u64) {
+    for i in 0u64..ds.viewer_ids.len() {
+        if ds.viewer_ids[i] == cid { return }
+    }
+    ds.viewer_ids.push(cid)
+}
+
+pub fn desktop_remove_viewer(mut ds: DesktopSession, cid: u64) {
+    let i: u64 = 0u64
+    while i < ds.viewer_ids.len() {
+        if ds.viewer_ids[i] == cid {
+            let _ = try ds.viewer_ids.remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { PosixPtySys } {
+    match msg {
+        DesktopClientMsg.PointerMove { nx, ny } => {
+            ds.cursor_nx = nx
+            ds.cursor_ny = ny
+            if !ds.proc.is_empty() {
+                ds.proc[0u64].write_line("M ${nx} ${ny}\n")
+            }
+        },
+        DesktopClientMsg.PointerButton { nx, ny, button, pressed } => {
+            ds.cursor_nx = nx
+            ds.cursor_ny = ny
+            ds.btn_down = pressed
+            if !ds.proc.is_empty() {
+                let st: u8 = if pressed { 1u8 } else { 0u8 }
+                ds.proc[0u64].write_line("B ${nx} ${ny} ${button} ${st}\n")
+            }
+        },
+        DesktopClientMsg.PointerScroll { dx, dy } => {
+            if !ds.proc.is_empty() {
+                ds.proc[0u64].write_line("S ${dx} ${dy}\n")
+            }
+        },
+        DesktopClientMsg.Key { keysym, pressed } => {
+            if !ds.proc.is_empty() {
+                let st: u8 = if pressed { 1u8 } else { 0u8 }
+                ds.proc[0u64].write_line("K ${keysym} ${st}\n")
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Polls one frame (or status update) from `DesktopSession` without blocking.
+/// Returns `.Some((w, h, jpeg_bytes))` when a new JPEG frame is ready.
+pub fn desktop_poll_frame(mut ds: DesktopSession, now_ms: u64) -> Option<(u16, u16, Vec<u8>)>
+    needs { PosixPtySys } {
+    if ds.test_mode {
+        let interval_ms = 1000u64 / (if ds.fps == 0u8 { 10u64 } else { ds.fps.to_u64() })
+        if ds.last_test_ms != 0u64 && now_ms < ds.last_test_ms + interval_ms {
+            return .None
+        }
+        ds.last_test_ms = now_ms
+        ds.test_tick += 1u64
+        let jpg = render_test_desktop_jpeg(ds.test_tick, ds.cursor_nx, ds.cursor_ny, ds.btn_down)
+        ds.last_jpeg = jpg.clone()
+        return .Some((640u16, 360u16, move jpg))
+    }
+
+    let helper_eof: bool = false
+    if !ds.proc.is_empty() {
+        let _ = try ds.proc[0u64].read_nonblock(mut ds.rx_buf)
+        if ds.proc[0u64].eof { helper_eof = true }
+    }
+
+    let latest_frame: Option<(u16, u16, Vec<u8>)> = .None
+    while ds.rx_buf.len() >= 8u64 {
+        let v = ds.rx_buf.view_of()
+        let w: u16 = (v[0u64].to_u16() << 8u16) | v[1u64].to_u16()
+        let h: u16 = (v[2u64].to_u16() << 8u16) | v[3u64].to_u16()
+        let plen: u64 = (v[4u64].to_u64() << 24u64)
+            | (v[5u64].to_u64() << 16u64)
+            | (v[6u64].to_u64() << 8u64)
+            | v[7u64].to_u64()
+        if plen > 4_194_304u64 {
+            ds.rx_buf.clear()
+            break
+        }
+        if ds.rx_buf.len() < 8u64 + plen { break }
+        if w == 0u16 {
+            let msg = std.text.from_utf8_slice(v[8u64..8u64 + plen]) catch { std.Malformed { .. } => "" }
+            if h == 0u16 && !msg.is_empty() {
+                ds.backend_name = msg
+                ds.info_dirty = true
+            }
+            consume_bytes(mut ds.rx_buf, 8u64 + plen)
+        } else {
+            let jpg: Vec<u8> = Vec.with_capacity<u8>(plen)
+            for i in 0u64..plen { jpg.push(v[8u64 + i]) }
+            consume_bytes(mut ds.rx_buf, 8u64 + plen)
+            ds.width = w
+            ds.height = h
+            ds.last_jpeg = jpg.clone()
+            latest_frame = .Some((w, h, move jpg))
+        }
+    }
+
+    if helper_eof {
+        while !ds.proc.is_empty() {
+            let p = ds.proc.pop() catch { NotFound { .. } => break }
+            PosixPipeProc.kill_and_close(move p)
+        }
+        ds.test_mode = true
+        ds.backend_name = "test-pattern (fallback)"
+        ds.width = 640u16
+        ds.height = 360u16
+    }
+
+    latest_frame
+}

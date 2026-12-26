@@ -9,6 +9,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "vt", source: .Blood }
+        Dep { name: "image", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" }, caps: [] }
     ]
@@ -20,6 +21,7 @@ Package {
             "ptsname",
             "open",
             "close",
+            "pipe",
             "read",
             "write",
             "fcntl",

@@ -30,6 +30,8 @@ Host options:
   --shell <PATH>               Shell binary (default: $$SHELL or /bin/bash)
   --cwd <DIR>                  Initial working directory for spawned shells
   --label <NAME>               Host display label (default: hostname)
+  --desktop-backend <MODE>     Desktop backend: auto, portal, x11, or test (default: auto)
+  --desktop-fps <FPS>          Desktop target frame rate 1..30 (default: 15)
 """)
 }
 
@@ -103,6 +105,13 @@ priv fn cmd_host(args: Vec<str>)
             i += 2u64
         } else if a == "--label" {
             cfg.label = flag_val(args, i, a)?
+            i += 2u64
+        } else if a == "--desktop-backend" {
+            cfg.desktop_backend = flag_val(args, i, a)?
+            i += 2u64
+        } else if a == "--desktop-fps" {
+            let f = parse_u64_arg(flag_val(args, i, a)?, "desktop-fps")?
+            cfg.desktop_fps = if f < 1u64 { 1u8 } else if f > 30u64 { 30u8 } else { f.to_u8() }
             i += 2u64
         } else if a == "--shell-args" {
             i += 1u64

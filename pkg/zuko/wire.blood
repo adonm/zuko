@@ -18,6 +18,17 @@ pub const TAG_TAKEOVER: u8 = 0x10u8
 pub const TAG_OWNERSHIP: u8 = 0x11u8
 pub const TAG_DATA_CHUNK: u8 = 0x12u8
 
+// Desktop sharing WebSocket (`/ws/desktop`) binary message tags (1 WS message = 1 frame).
+pub const DTAG_INFO: u8 = 0x20u8
+pub const DTAG_FRAME_JPEG: u8 = 0x21u8
+pub const DTAG_STATUS: u8 = 0x22u8
+pub const DTAG_ATTACH: u8 = 0x30u8
+pub const DTAG_POINTER_MOVE: u8 = 0x31u8
+pub const DTAG_POINTER_BTN: u8 = 0x32u8
+pub const DTAG_POINTER_SCROLL: u8 = 0x33u8
+pub const DTAG_KEY: u8 = 0x34u8
+pub const DTAG_KEYFRAME: u8 = 0x35u8
+
 pub const RESUME_MODE_DELTA: u8 = 0x00u8
 pub const RESUME_MODE_REHYDRATE: u8 = 0x01u8
 
@@ -452,4 +463,93 @@ pub fn strip_trailing_slash(s: str) -> str {
         end -= 1u64
     }
     s[0u64..end].clone()
+}
+
+/// Decoded client-to-host message on `/ws/desktop`.
+@derive(Eq, Show)
+pub enum DesktopClientMsg {
+    Attach { token: [u8; 16], max_width: u16, max_height: u16, fps: u8 },
+    PointerMove { nx: u16, ny: u16 },
+    PointerButton { nx: u16, ny: u16, button: u8, pressed: bool },
+    PointerScroll { dx: i16, dy: i16 },
+    Key { keysym: u32, pressed: bool },
+    Keyframe,
+    Unknown { tag: u8 },
+}
+
+priv fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24u32)
+        | (buf[at + 1u64].to_u32() << 16u32)
+        | (buf[at + 2u64].to_u32() << 8u32)
+        | buf[at + 3u64].to_u32()
+}
+
+priv fn read_i16_be(buf: [u8], at: u64) -> i16 {
+    let u = read_u16_be(buf, at).to_i32()
+    let signed = if u >= 32768i32 { u - 65536i32 } else { u }
+    signed.to_i16()
+}
+
+pub fn decode_desktop_client_msg(buf: [u8]) -> DesktopClientMsg fails { WireError } {
+    if buf.len < 1u64 { fail WireError.Incomplete }
+    let tag = buf[0u64]
+    if tag == DTAG_ATTACH {
+        if buf.len != 22u64 { fail WireError.MalformedFrame { why: "DESKTOP_ATTACH must be 22 bytes" } }
+        DesktopClientMsg.Attach {
+            token: read_16(buf, 1u64),
+            max_width: read_u16_be(buf, 17u64),
+            max_height: read_u16_be(buf, 19u64),
+            fps: buf[21u64],
+        }
+    } else if tag == DTAG_POINTER_MOVE {
+        if buf.len != 5u64 { fail WireError.MalformedFrame { why: "POINTER_MOVE must be 5 bytes" } }
+        DesktopClientMsg.PointerMove { nx: read_u16_be(buf, 1u64), ny: read_u16_be(buf, 3u64) }
+    } else if tag == DTAG_POINTER_BTN {
+        if buf.len != 7u64 { fail WireError.MalformedFrame { why: "POINTER_BTN must be 7 bytes" } }
+        DesktopClientMsg.PointerButton {
+            nx: read_u16_be(buf, 1u64),
+            ny: read_u16_be(buf, 3u64),
+            button: buf[5u64],
+            pressed: buf[6u64] != 0u8,
+        }
+    } else if tag == DTAG_POINTER_SCROLL {
+        if buf.len != 5u64 { fail WireError.MalformedFrame { why: "POINTER_SCROLL must be 5 bytes" } }
+        DesktopClientMsg.PointerScroll { dx: read_i16_be(buf, 1u64), dy: read_i16_be(buf, 3u64) }
+    } else if tag == DTAG_KEY {
+        if buf.len != 6u64 { fail WireError.MalformedFrame { why: "DESKTOP_KEY must be 6 bytes" } }
+        DesktopClientMsg.Key { keysym: read_u32_be(buf, 1u64), pressed: buf[5u64] != 0u8 }
+    } else if tag == DTAG_KEYFRAME {
+        DesktopClientMsg.Keyframe
+    } else {
+        DesktopClientMsg.Unknown { tag }
+    }
+}
+
+pub fn encode_desktop_info(width: u16, height: u16, fps: u8, backend: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64 + backend.len())
+    out.push_byte(DTAG_INFO)
+    out.push_u16_be(width)
+    out.push_u16_be(height)
+    out.push_byte(fps)
+    out.push_str(backend)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_desktop_status(code: u8, msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64 + msg.len())
+    out.push_byte(DTAG_STATUS)
+    out.push_byte(code)
+    out.push_str(msg)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_desktop_jpeg_frame(x: u16, y: u16, w: u16, h: u16, jpeg: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9u64 + jpeg.len)
+    out.push_byte(DTAG_FRAME_JPEG)
+    out.push_u16_be(x)
+    out.push_u16_be(y)
+    out.push_u16_be(w)
+    out.push_u16_be(h)
+    out.push_bytes(jpeg)
+    std.bytes.Bytes.into_vec(move out)
 }

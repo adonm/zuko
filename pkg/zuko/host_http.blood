@@ -6,7 +6,7 @@ pub const DETACHED_LEASE_SECS: u64 = 300u64
 pub const ENDPOINT_REFRESH_SECS: u64 = 30u64
 pub const MAX_HTTP_HEAD: u64 = 16384u64
 pub const MAX_HTTP_BODY: u64 = 65536u64
-pub const MAX_WS_FRAME: u64 = 131072u64
+pub const MAX_WS_FRAME: u64 = 1_048_576u64
 pub const TICKET_TTL_SECS: u64 = 30u64
 pub const MAX_ACTIVE_TICKETS: u64 = 128u64
 
@@ -22,6 +22,8 @@ pub struct HostConfig {
     pub opentunnel_profile: str = "zuko",
     pub opentunnel_route: str = "zuko",
     pub label: str = "",
+    pub desktop_backend: str = "auto",
+    pub desktop_fps: u8 = 15u8,
 }
 
 @derive(std.Json, Eq, Show)
@@ -30,6 +32,7 @@ pub struct HostInfoJson {
     pub label: str = "zuko",
     pub version: str = "0.2.0",
     pub protocol: str = "zuko/3",
+    pub desktop: bool = true,
 }
 
 @derive(std.Json, Eq, Show)

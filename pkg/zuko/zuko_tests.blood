@@ -120,3 +120,27 @@ test "OutputMirror supports delta resume, VT rehydration, plain capture, and DSR
     m.record(std.bytes.of_str("\x1b[6n").view_of())
     assert !m.pending_replies.is_empty()
 }
+
+test "desktop wire codec and pure-Blood JPEG test frame encoder" {
+    let tok: [u8; 16] = [4u8; 16]
+    let att = std.bytes.Bytes.new()
+    att.push_byte(DTAG_ATTACH)
+    for i in 0u64..16u64 { att.push_byte(tok[i]) }
+    att.push_u16_be(1280u16)
+    att.push_u16_be(720u16)
+    att.push_byte(15u8)
+    let dec = decode_desktop_client_msg(att.view_of())?
+    assert dec == DesktopClientMsg.Attach { token: tok, max_width: 1280u16, max_height: 720u16, fps: 15u8 }
+
+    let mv = std.bytes.Bytes.new()
+    mv.push_byte(DTAG_POINTER_MOVE)
+    mv.push_u16_be(32768u16)
+    mv.push_u16_be(16384u16)
+    assert decode_desktop_client_msg(mv.view_of())? == DesktopClientMsg.PointerMove { nx: 32768u16, ny: 16384u16 }
+
+    let jpg = render_test_desktop_jpeg(1u64, 32768u16, 32768u16, true)
+    assert jpg.len() > 200u64
+    assert jpg[0u64] == 0xFFu8 && jpg[1u64] == 0xD8u8
+    let framed = encode_desktop_jpeg_frame(0u16, 0u16, 640u16, 360u16, jpg.view_of())
+    assert framed[0u64] == DTAG_FRAME_JPEG && framed.len() == 9u64 + jpg.len()
+}

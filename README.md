@@ -78,6 +78,7 @@ This prints a one-time pairing URL (`https://zuko.<id>.opentunnel.xyz/#pair=<adj
 - **Explicit resize/writer ownership:** Passive auto-reconnects join read-only when another client owns the session (preventing a waking phone from shrinking a laptop's terminal), with an explicit **Take Over** button in the Web PWA or keystroke takeover in the CLI.
 - **Hardened WebSocket upgrades:** Browser upgrades enforce strict same-origin `Origin` checks (`403` on mismatch) and single-use, 30-second, purpose-bound tickets minted via `POST /api/ticket`.
 - **Control priority, centralized VT queries & safe paste:** Control frames (`RESIZE`, `PING`/`PONG`, `OWNERSHIP`, `ERROR`) flush ahead of bounded 2 MiB output buffers; the host `pkg/vt` mirror answers terminal queries (DSR/DA1) centrally; and paste / `zuko send` strips ESC, C0/C1 controls, and Unicode BiDi overrides by default.
+- **Live Wayland / X11 desktop sharing (`/ws/desktop`):** Toggle **Term | Desktop** in the Web PWA to stream live JPEG frames over a purpose-bound `desktop` WebSocket ticket. Supports `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast` with persistent `restore_token` + PipeWire `gst-launch-1.0`), X11/Xwayland (`ffmpeg -f x11grab` + `libXtst`), and a pure-Blood `pkg/image` `test` fallback (`--desktop-backend auto|portal|x11|test`, `--desktop-fps 1..30`). Capture starts on demand for the first viewer and stops automatically when the last viewer leaves.
 
 ## License
 

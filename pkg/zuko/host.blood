@@ -13,6 +13,11 @@ priv enum ClientRole {
         attached: bool,
         zuko_rx: std.bytes.Bytes,
     },
+    DesktopWs {
+        token_hex: str,
+        ticket_token: Option<str>,
+        attached: bool,
+    },
 }
 
 priv linear struct ClientConn {
@@ -115,7 +120,7 @@ priv fn handle_api_post(
         let tr = std.json.decode<TicketRequestJson>(body_str) catch {
             std.json.Bad { .. } => return http_text(400u16, "Bad Request", "invalid JSON"),
         }
-        if tr.purpose != "terminal" {
+        if tr.purpose != "terminal" && tr.purpose != "desktop" {
             return http_text(400u16, "Bad Request", "invalid ticket purpose")
         }
         let tok = token_from_hex(tr.token_hex) catch {
@@ -201,7 +206,8 @@ priv fn handle_http_client(
     }
     let base_path = path_without_query(req.path)
 
-    if req.upgrade == "websocket" && base_path == "/ws" {
+    if req.upgrade == "websocket" && (base_path == "/ws" || base_path == "/ws/desktop") {
+        let expected_purpose = if base_path == "/ws" { "terminal" } else { "desktop" }
         consume_bytes(mut client.rx, hend)
         if !validate_ws_origin(req.origin, req.host_hdr) {
             let resp = http_text(403u16, "Forbidden", "cross-origin websocket rejected")
@@ -211,7 +217,7 @@ priv fn handle_http_client(
         }
         let ticket_tok: Option<str> = .None
         if extract_query_param(req.path, "ticket") is .Some(thex) {
-            match consume_ws_ticket(mut tickets, thex, "terminal", now_s) {
+            match consume_ws_ticket(mut tickets, thex, expected_purpose, now_s) {
                 .Some(owner_t) => { ticket_tok = .Some(owner_t) },
                 .None => {
                     let resp = http_text(403u16, "Forbidden", "invalid or expired websocket ticket")
@@ -224,11 +230,19 @@ priv fn handle_http_client(
         match build_ws_upgrade_response(req.ws_key) {
             .Some(upg) => {
                 client.ctrl_tx.push_bytes(upg.view_of())
-                client.role = ClientRole.TerminalWs {
-                    token_hex: "",
-                    ticket_token: move ticket_tok,
-                    attached: false,
-                    zuko_rx: std.bytes.Bytes.new(),
+                if base_path == "/ws" {
+                    client.role = ClientRole.TerminalWs {
+                        token_hex: "",
+                        ticket_token: move ticket_tok,
+                        attached: false,
+                        zuko_rx: std.bytes.Bytes.new(),
+                    }
+                } else {
+                    client.role = ClientRole.DesktopWs {
+                        token_hex: "",
+                        ticket_token: move ticket_tok,
+                        attached: false,
+                    }
                 }
             },
             .None => {
@@ -473,6 +487,88 @@ priv fn handle_terminal_ws(
     (drop_client, demote_cid)
 }
 
+priv fn handle_desktop_ws(
+    mut client: ClientConn,
+    cfg: HostConfig,
+    auth_path: str,
+    mut desktop: Vec<DesktopSession>,
+) -> bool needs { PosixPtySys, std.sys.Fs, std.sys.Env } {
+    let role_now = std.mem.replace(mut client.role, ClientRole.Http)
+    let ClientRole.DesktopWs { token_hex, ticket_token, attached } = move role_now else {
+        return false
+    }
+    let cur_tok = token_hex
+    let cur_ticket = move ticket_token
+    let cur_att = attached
+    let drop_client: bool = false
+    let cid = client.id
+
+    loop {
+        match http.ws_decode_frame(client.rx.view_of(), MAX_WS_FRAME) {
+            http.WsDecoded.Incomplete => break,
+            http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => { drop_client = true; break },
+            http.WsDecoded.Frame { frame, consumed } => {
+                consume_bytes(mut client.rx, consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_CLOSE, [], .None)
+                    client.close_after_tx = true
+                    break
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                } else if frame.opcode == http.WS_OPCODE_BINARY {
+                    match try decode_desktop_client_msg(frame.payload.view_of()) {
+                        .Ok(DesktopClientMsg.Attach { token, max_width, max_height, fps }) => {
+                            let thex = token_to_hex(token)
+                            if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket.clone(), thex) {
+                                let err_p = encode_desktop_status(1u8, "client token not authorized")
+                                http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, err_p.view_of(), .None)
+                                client.close_after_tx = true
+                                break
+                            }
+                            cur_tok = thex
+                            cur_att = true
+                            let eff_fps: u8 = if fps > 0u8 && fps <= 30u8 { fps } else { cfg.desktop_fps }
+                            if desktop.is_empty() {
+                                let ds = start_desktop_session(cfg.desktop_backend, max_width, max_height, eff_fps, cid)
+                                let info_p = encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name)
+                                http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, info_p.view_of(), .None)
+                                desktop.push(move ds)
+                            } else {
+                                desktop_add_viewer(mut desktop[0u64], cid)
+                                let info_p = encode_desktop_info(desktop[0u64].width, desktop[0u64].height, desktop[0u64].fps, desktop[0u64].backend_name)
+                                http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, info_p.view_of(), .None)
+                                if !desktop[0u64].last_jpeg.is_empty() {
+                                    let kf = encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_jpeg.view_of())
+                                    http.ws_encode_frame_into(mut client.data_tx, true, http.WS_OPCODE_BINARY, kf.view_of(), .None)
+                                }
+                            }
+                        },
+                        .Ok(DesktopClientMsg.Keyframe) => {
+                            if cur_att && !desktop.is_empty() && !desktop[0u64].last_jpeg.is_empty() {
+                                let kf = encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_jpeg.view_of())
+                                http.ws_encode_frame_into(mut client.data_tx, true, http.WS_OPCODE_BINARY, kf.view_of(), .None)
+                            }
+                        },
+                        .Ok(other) => {
+                            if cur_att && !desktop.is_empty() {
+                                desktop_handle_input(mut desktop[0u64], other)
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+        }
+    }
+
+    client.role = ClientRole.DesktopWs {
+        token_hex: cur_tok,
+        ticket_token: move cur_ticket,
+        attached: cur_att,
+    }
+    drop_client
+}
+
 priv fn pump_sessions(
     mut sessions: Vec<PtySession>,
     mut clients: Vec<ClientConn>,
@@ -608,6 +704,8 @@ pub fn serve_listener(
     defer { for c in move clients { close_client(move c) } }
     let sessions: Vec<PtySession> = Vec.new()
     defer { for s in move sessions { close_pty_session(move s) } }
+    let desktop: Vec<DesktopSession> = Vec.new()
+    defer { for d in move desktop { close_desktop_session(move d) } }
     let tickets: Vec<WsTicket> = Vec.new()
 
     let last_ep_write: u64 = 0u64
@@ -666,6 +764,8 @@ pub fn serve_listener(
             if !drop_client {
                 if clients[ci].role is ClientRole.Http {
                     handle_http_client(mut clients[ci], host_id, label, web_dir, auth_path, shares_path, now_s, mut tickets, mut sessions)
+                } else if clients[ci].role is ClientRole.DesktopWs {
+                    drop_client = handle_desktop_ws(mut clients[ci], cfg, auth_path, mut desktop)
                 } else {
                     let (d, dem) = handle_terminal_ws(mut clients[ci], cfg, shell, auth_path, mut sessions)
                     drop_client = d
@@ -700,6 +800,15 @@ pub fn serve_listener(
                 for si in 0u64..sessions.len() {
                     if remove_viewer(mut sessions[si], cid, now_s) is .Some(next_o) { promoted_cid = next_o }
                 }
+                if !desktop.is_empty() {
+                    desktop_remove_viewer(mut desktop[0u64], cid)
+                    if desktop[0u64].viewer_ids.is_empty() {
+                        while !desktop.is_empty() {
+                            let d = desktop.pop() catch { NotFound { .. } => break }
+                            close_desktop_session(move d)
+                        }
+                    }
+                }
                 let last = clients.len() - 1u64
                 let popped = clients.pop() catch { NotFound { .. } => break }
                 if ci < last {
@@ -716,6 +825,38 @@ pub fn serve_listener(
 
         if pump_sessions(mut sessions, mut clients, mut scratch_pty, now_s) {
             did_work = true
+        }
+        if !desktop.is_empty() {
+            let now_ms_val = std.sys.Clock.now() / 1_000_000u64
+            let polled = desktop_poll_frame(mut desktop[0u64], now_ms_val)
+            if desktop[0u64].info_dirty {
+                desktop[0u64].info_dirty = false
+                let info_msg = encode_desktop_info(desktop[0u64].width, desktop[0u64].height, desktop[0u64].fps, desktop[0u64].backend_name)
+                for vi in 0u64..desktop[0u64].viewer_ids.len() {
+                    let vcid = desktop[0u64].viewer_ids[vi]
+                    for ci2 in 0u64..clients.len() {
+                        if clients[ci2].id == vcid {
+                            http.ws_encode_frame_into(mut clients[ci2].ctrl_tx, true, http.WS_OPCODE_BINARY, info_msg.view_of(), .None)
+                            break
+                        }
+                    }
+                }
+            }
+            if polled is .Some((fw, fh, jpg)) {
+                did_work = true
+                let frame_msg = encode_desktop_jpeg_frame(0u16, 0u16, fw, fh, jpg.view_of())
+                for vi in 0u64..desktop[0u64].viewer_ids.len() {
+                    let vcid = desktop[0u64].viewer_ids[vi]
+                    for ci2 in 0u64..clients.len() {
+                        if clients[ci2].id == vcid {
+                            if clients[ci2].data_tx.len() < 524_288u64 {
+                                http.ws_encode_frame_into(mut clients[ci2].data_tx, true, http.WS_OPCODE_BINARY, frame_msg.view_of(), .None)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
         }
         if !did_work {
             std.sys.Clock.sleep(std.time.millis(5i64))

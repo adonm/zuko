@@ -19,6 +19,7 @@ pub shareable extern service PosixPtySys {
     fn ptsname(fd: i32) -> Option<std.ffi.CStr> = "ptsname";
     fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn close(fd: i32) -> i32 = "close";
+    fn pipe(@ptr mut fds: [i32]) -> i32 fails { std.os.Errno } = "pipe";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
@@ -265,6 +266,138 @@ pub fn PosixPty.kill_and_close(move p: PosixPty) needs { PosixPtySys } {
         let _ = PosixPtySys.kill(child_pid, 9i32)
     }
     let _ = PosixPtySys.close(master_fd)
+    if !reaped && child_pid > 0i32 {
+        let st: i32 = 0i32
+        let _ = PosixPtySys.waitpid(child_pid, mut st, 1i32)
+    }
+}
+
+/// Non-blocking bidirectional piped child process (used by desktop capture/input backends).
+pub linear struct PosixPipeProc {
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub child_pid: i32,
+    pub eof: bool,
+    pub reaped: bool,
+}
+
+pub fn PosixPipeProc.spawn(prog: str, arg1: str, arg2: str, env_pairs: Vec<(str, str)>) -> PosixPipeProc
+    needs { PosixPtySys }
+    fails { ZukoError } {
+    let in_fds: [i32; 2] = [-1i32, -1i32]
+    let out_fds: [i32; 2] = [-1i32, -1i32]
+    if (try PosixPtySys.pipe(mut in_fds)) is .Err(_) {
+        fail ZukoError.Io { msg: "pipe(stdin) failed" }
+    }
+    if (try PosixPtySys.pipe(mut out_fds)) is .Err(_) {
+        let _ = PosixPtySys.close(in_fds[0u64])
+        let _ = PosixPtySys.close(in_fds[1u64])
+        fail ZukoError.Io { msg: "pipe(stdout) failed" }
+    }
+
+    provide { std.mem.Arena } {
+        let prog_c = std.ffi.CStr.from_str(prog) catch {
+            std.Malformed { .. } => {
+                let _ = PosixPtySys.close(in_fds[0u64]); let _ = PosixPtySys.close(in_fds[1u64])
+                let _ = PosixPtySys.close(out_fds[0u64]); let _ = PosixPtySys.close(out_fds[1u64])
+                fail ZukoError.Io { msg: "invalid helper program path" }
+            },
+        }
+        let a1_c = std.ffi.CStr.from_str(arg1) catch { std.Malformed { .. } => std.ffi.cstr_static("") }
+        let a2_c = std.ffi.CStr.from_str(arg2) catch { std.Malformed { .. } => std.ffi.cstr_static("") }
+        let env_k: Vec<std.ffi.CStr> = Vec.with_capacity<std.ffi.CStr>(env_pairs.len())
+        let env_v: Vec<std.ffi.CStr> = Vec.with_capacity<std.ffi.CStr>(env_pairs.len())
+        for i in 0u64..env_pairs.len() {
+            let (k, v) = env_pairs[i]
+            let ck = std.ffi.CStr.from_str(k) catch { std.Malformed { .. } => continue }
+            let cv = std.ffi.CStr.from_str(v) catch { std.Malformed { .. } => continue }
+            env_k.push(ck)
+            env_v.push(cv)
+        }
+
+        let pid = PosixPtySys.fork() catch {
+            _ => {
+                let _ = PosixPtySys.close(in_fds[0u64]); let _ = PosixPtySys.close(in_fds[1u64])
+                let _ = PosixPtySys.close(out_fds[0u64]); let _ = PosixPtySys.close(out_fds[1u64])
+                fail ZukoError.Io { msg: "fork failed for desktop helper" }
+            },
+        }
+        if pid == 0i32 {
+            let _ = PosixPtySys.setsid()
+            let _ = PosixPtySys.close(in_fds[1u64])
+            let _ = PosixPtySys.close(out_fds[0u64])
+            let _ = PosixPtySys.dup2(in_fds[0u64], 0i32)
+            let _ = PosixPtySys.dup2(out_fds[1u64], 1i32)
+            let _ = PosixPtySys.close(in_fds[0u64])
+            let _ = PosixPtySys.close(out_fds[1u64])
+            for i in 0u64..env_k.len() {
+                let _ = PosixPtySys.setenv(env_k[i], env_v[i], 1i32)
+            }
+            let _ = PosixPtySys.execl_3(prog_c, prog_c, a1_c, a2_c, 0u64)
+            PosixPtySys.exit_now(127i32)
+        }
+
+        let _ = PosixPtySys.close(in_fds[0u64])
+        let _ = PosixPtySys.close(out_fds[1u64])
+        set_fd_nonblock(in_fds[1u64])
+        set_fd_nonblock(out_fds[0u64])
+        PosixPipeProc {
+            stdin_fd: in_fds[1u64],
+            stdout_fd: out_fds[0u64],
+            child_pid: pid,
+            eof: false,
+            reaped: false,
+        }
+    }
+}
+
+pub fn PosixPipeProc.read_nonblock(mut p: PosixPipeProc, mut into: std.bytes.Bytes) -> u64
+    needs { PosixPtySys }
+    fails { std.sys.IoError } {
+    if p.eof { return 0u64 }
+    let buf: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+    match try PosixPtySys.read(p.stdout_fd, mut buf.items.slice_mut(0u64, 32768u64)) {
+        .Ok(n) => {
+            if n <= 0i64 { p.eof = true; 0u64 }
+            else {
+                let count = n.to_u64()
+                into.push_bytes(buf.view_of()[0u64..count])
+                count
+            }
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == 11i32 || code == 35i32 || code == 4i32 {
+                fail std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+            }
+            p.eof = true
+            0u64
+        },
+    }
+}
+
+pub fn PosixPipeProc.write_line(mut p: PosixPipeProc, line: str) needs { PosixPtySys } {
+    let raw = std.bytes.of_str(line)
+    let off: u64 = 0u64
+    let tries: u64 = 0u64
+    while off < raw.len() && tries < 16u64 {
+        tries += 1u64
+        match try PosixPtySys.write(p.stdin_fd, raw.view_of()[off..raw.len()]) {
+            .Ok(n) => { if n > 0i64 { off += n.to_u64() } else { break } },
+            .Err(std.os.Errno { code }) => { if code == 4i32 || code == 11i32 || code == 35i32 { continue }; break },
+        }
+    }
+}
+
+pub fn PosixPipeProc.kill_and_close(move p: PosixPipeProc) needs { PosixPtySys } {
+    let PosixPipeProc { stdin_fd, stdout_fd, child_pid, reaped, .. } = p
+    if !reaped && child_pid > 0i32 {
+        let _ = PosixPtySys.kill(-child_pid, 15i32)
+        let _ = PosixPtySys.kill(child_pid, 15i32)
+        let _ = PosixPtySys.kill(-child_pid, 9i32)
+        let _ = PosixPtySys.kill(child_pid, 9i32)
+    }
+    let _ = PosixPtySys.close(stdin_fd)
+    let _ = PosixPtySys.close(stdout_fd)
     if !reaped && child_pid > 0i32 {
         let st: i32 = 0i32
         let _ = PosixPtySys.waitpid(child_pid, mut st, 1i32)
