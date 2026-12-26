@@ -918,10 +918,15 @@ class ZukoWebApp {
     return { nx, ny };
   }
 
-  sendDesktopTapKey(keysym) {
+  sendDesktopTapKey(keysym, holdMs = 45) {
     if (!keysym) return;
     this.sendDesk(encodeDesktopKey(keysym, true));
-    this.sendDesk(encodeDesktopKey(keysym, false));
+    setTimeout(() => this.sendDesk(encodeDesktopKey(keysym, false)), holdMs);
+  }
+
+  sendDesktopClick(nx, ny, btn = 0, holdMs = 45) {
+    this.sendDesk(encodePointerBtn(nx, ny, btn, true));
+    setTimeout(() => this.sendDesk(encodePointerBtn(nx, ny, btn, false)), holdMs);
   }
 
   bindViewportResize() {
@@ -1073,8 +1078,7 @@ class ZukoWebApp {
           const dt = performance.now() - g.startTime;
           if (!g.moved && dt < 280) {
             const btn = g.maxFingers >= 2 ? 2 : 0;
-            this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btn, true));
-            this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btn, false));
+            this.sendDesktopClick(this.deskCursor.nx, this.deskCursor.ny, btn);
           }
         }
       };
@@ -1085,31 +1089,56 @@ class ZukoWebApp {
     bindTrackpadSurface(this.trackpadSurface, false);
     bindTrackpadSurface(this.deskCanvas, true);
 
-    // Physical-feel Left/Right trackpad buttons (support press-and-hold for click+drag!)
+    // Physical-feel Left/Right trackpad buttons (support both quick taps and press-and-hold drag)
     const bindPadClickBtn = (id, btnNum) => {
       const el = document.getElementById(id);
       if (!el) return;
+      let downAt = 0;
       el.addEventListener('pointerdown', (ev) => {
         ev.preventDefault();
         try { el.setPointerCapture(ev.pointerId); } catch {}
         el.dataset.active = 'true';
+        downAt = performance.now();
         this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btnNum, true));
       });
       const rel = () => {
         if (el.dataset.active !== 'true') return;
         el.dataset.active = 'false';
-        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btnNum, false));
+        const nx = this.deskCursor.nx;
+        const ny = this.deskCursor.ny;
+        const remain = Math.max(0, 45 - (performance.now() - downAt));
+        if (remain > 0) {
+          setTimeout(() => this.sendDesk(encodePointerBtn(nx, ny, btnNum, false)), remain);
+        } else {
+          this.sendDesk(encodePointerBtn(nx, ny, btnNum, false));
+        }
       };
       el.addEventListener('pointerup', rel);
       el.addEventListener('pointercancel', rel);
+      el.addEventListener('lostpointercapture', rel);
     };
     bindPadClickBtn('btn-pad-left', 0);
     bindPadClickBtn('btn-pad-right', 2);
 
     // Steam Big Picture Gamepad panel (D-pad with hold-to-repeat + ABXY + STEAM/QAM combos)
     const sendCombo = (keysyms) => {
-      for (const k of keysyms) this.sendDesk(encodeDesktopKey(k, true));
-      for (let i = keysyms.length - 1; i >= 0; i--) this.sendDesk(encodeDesktopKey(keysyms[i], false));
+      if (keysyms.length === 0) return;
+      if (keysyms.length === 1) {
+        this.sendDesktopTapKey(keysyms[0], 55);
+        return;
+      }
+      const mods = keysyms.slice(0, -1);
+      const mainKey = keysyms[keysyms.length - 1];
+      for (const m of mods) this.sendDesk(encodeDesktopKey(m, true));
+      setTimeout(() => {
+        this.sendDesk(encodeDesktopKey(mainKey, true));
+        setTimeout(() => {
+          this.sendDesk(encodeDesktopKey(mainKey, false));
+          setTimeout(() => {
+            for (let i = mods.length - 1; i >= 0; i--) this.sendDesk(encodeDesktopKey(mods[i], false));
+          }, 25);
+        }, 55);
+      }, 25);
     };
     const stopRepeat = (id) => {
       const t = this.gpRepeatTimers.get(id);
@@ -1161,8 +1190,7 @@ class ZukoWebApp {
         const longTimer = setTimeout(() => {
           if (this.deskTouch && !this.deskTouch.moved) {
             this.deskTouch.longFired = true;
-            this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 2, true));
-            this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 2, false));
+            this.sendDesktopClick(pt.nx, pt.ny, 2);
           }
         }, 450);
         this.deskTouch = { startX: ev.clientX, startY: ev.clientY, moved: false, longFired: false, longTimer };
@@ -1198,8 +1226,7 @@ class ZukoWebApp {
         const t = this.deskTouch;
         this.deskTouch = null;
         if (!t.moved && !t.longFired) {
-          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, true));
-          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, false));
+          this.sendDesktopClick(pt.nx, pt.ny, 0);
         }
       } else {
         const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
@@ -1292,7 +1319,8 @@ class ZukoWebApp {
     const keepKbdOnToolbar = (navEl) => {
       const preventBlur = (ev) => {
         const btn = ev.target.closest('.key-btn');
-        if (!btn || btn.dataset.action === 'kbd') return;
+        if (!btn || btn.dataset.action === 'kbd' || btn.dataset.dmode || btn.dataset.desk === 'refresh') return;
+        if (!this.kbdOpen && document.activeElement !== this.mobileInput) return;
         ev.preventDefault();
       };
       navEl.addEventListener('pointerdown', preventBlur);

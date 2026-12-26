@@ -34,6 +34,7 @@ pub shareable extern service PosixPtySys {
     fn execl_3(path: std.ffi.CStr, arg0: std.ffi.CStr, ...arg1: std.ffi.CStr, arg2: std.ffi.CStr, end: u64) -> i32 = "execl";
     fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn usleep(usec: u32) -> i32 = "usleep";
     fn exit_now(code: i32) = "_exit";
 }
 
@@ -390,16 +391,26 @@ pub fn PosixPipeProc.write_line(mut p: PosixPipeProc, line: str) needs { PosixPt
 
 pub fn PosixPipeProc.kill_and_close(move p: PosixPipeProc) needs { PosixPtySys } {
     let PosixPipeProc { stdin_fd, stdout_fd, child_pid, reaped, .. } = p
-    if !reaped && child_pid > 0i32 {
-        let _ = PosixPtySys.kill(-child_pid, 15i32)
-        let _ = PosixPtySys.kill(child_pid, 15i32)
-        let _ = PosixPtySys.kill(-child_pid, 9i32)
-        let _ = PosixPtySys.kill(child_pid, 9i32)
-    }
     let _ = PosixPtySys.close(stdin_fd)
     let _ = PosixPtySys.close(stdout_fd)
     if !reaped && child_pid > 0i32 {
+        let _ = PosixPtySys.kill(child_pid, 15i32)
         let st: i32 = 0i32
-        let _ = PosixPtySys.waitpid(child_pid, mut st, 1i32)
+        let done: bool = false
+        let tries: u64 = 0u64
+        while tries < 20u64 {
+            let wp = PosixPtySys.waitpid(child_pid, mut st, 1i32)
+            if wp == child_pid || wp < 0i32 {
+                done = true
+                break
+            }
+            let _ = PosixPtySys.usleep(10_000u32)
+            tries += 1u64
+        }
+        if !done {
+            let _ = PosixPtySys.kill(-child_pid, 9i32)
+            let _ = PosixPtySys.kill(child_pid, 9i32)
+            let _ = PosixPtySys.waitpid(child_pid, mut st, 0i32)
+        }
     }
 }

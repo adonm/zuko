@@ -547,43 +547,342 @@ def stream_h264_pipe(proc, w, h):
             flush_au(bytes(buf))
             buf.clear()
 
+def keysym_to_evdev(keysym):
+    pair = UInputDevice.KEYSYM_TO_EVDEV.get(keysym)
+    if pair is None and 0x20 <= keysym <= 0x7e:
+        ch = chr(keysym)
+        if "A" <= ch <= "Z":
+            pair = (UInputDevice.ASCII_MAP.get(ch.lower(), 0), True)
+        elif ch in UInputDevice.ASCII_MAP:
+            pair = (UInputDevice.ASCII_MAP[ch], False)
+        elif ch in UInputDevice.SHIFT_MAP:
+            pair = (UInputDevice.SHIFT_MAP[ch], True)
+    return pair
+
+def find_gamescope_ei_socket():
+    cands = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg:
+        cands.append(os.path.join(xdg, "gamescope-0-ei"))
+    cands.append(f"/run/user/{os.getuid()}/gamescope-0-ei")
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return None
+
+def query_gamescope_screen_size():
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayWidth.restype = ctypes.c_int
+        x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayHeight.restype = ctypes.c_int
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        for dname in (b":0", b":1"):
+            dpy = x11.XOpenDisplay(dname)
+            if dpy:
+                w = x11.XDisplayWidth(dpy, 0)
+                h = x11.XDisplayHeight(dpy, 0)
+                x11.XCloseDisplay(dpy)
+                if w > 0 and h > 0:
+                    return (w, h)
+    except Exception:
+        pass
+    return (1920, 1080)
+
+class GamescopeEiInput:
+    def __init__(self):
+        sock = find_gamescope_ei_socket()
+        if not sock:
+            raise RuntimeError("gamescope-0-ei socket not found")
+        ei = ctypes.CDLL("libei.so.1")
+        ei.ei_new_sender.restype = ctypes.c_void_p
+        ei.ei_new_sender.argtypes = [ctypes.c_void_p]
+        ei.ei_configure_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        ei.ei_setup_backend_socket.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        ei.ei_setup_backend_socket.restype = ctypes.c_int
+        ei.ei_dispatch.argtypes = [ctypes.c_void_p]
+        ei.ei_get_event.argtypes = [ctypes.c_void_p]
+        ei.ei_get_event.restype = ctypes.c_void_p
+        ei.ei_event_get_type.argtypes = [ctypes.c_void_p]
+        ei.ei_event_get_type.restype = ctypes.c_int
+        ei.ei_event_unref.argtypes = [ctypes.c_void_p]
+        ei.ei_event_get_seat.argtypes = [ctypes.c_void_p]
+        ei.ei_event_get_seat.restype = ctypes.c_void_p
+        ei.ei_event_get_device.argtypes = [ctypes.c_void_p]
+        ei.ei_event_get_device.restype = ctypes.c_void_p
+        ei.ei_seat_bind_capabilities.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 6
+        ei.ei_device_ref.argtypes = [ctypes.c_void_p]
+        ei.ei_device_ref.restype = ctypes.c_void_p
+        ei.ei_device_unref.argtypes = [ctypes.c_void_p]
+        ei.ei_device_start_emulating.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ei.ei_device_stop_emulating.argtypes = [ctypes.c_void_p]
+        ei.ei_device_pointer_motion.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+        ei.ei_device_pointer_motion_absolute.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+        ei.ei_device_button_button.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_bool]
+        ei.ei_device_scroll_discrete.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+        ei.ei_device_keyboard_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_bool]
+        ei.ei_device_frame.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        ei.ei_now.argtypes = [ctypes.c_void_p]
+        ei.ei_now.restype = ctypes.c_uint64
+        ei.ei_unref.argtypes = [ctypes.c_void_p]
+
+        ctx = ei.ei_new_sender(None)
+        if not ctx:
+            raise RuntimeError("ei_new_sender failed")
+        ei.ei_configure_name(ctx, b"zuko-steam-input")
+        if ei.ei_setup_backend_socket(ctx, sock.encode()) != 0:
+            ei.ei_unref(ctx)
+            raise RuntimeError("ei_setup_backend_socket failed")
+
+        dev = None
+        ready = False
+        t0 = time.time()
+        while time.time() - t0 < 2.0:
+            ei.ei_dispatch(ctx)
+            ev = ei.ei_get_event(ctx)
+            if not ev:
+                time.sleep(0.01)
+                continue
+            et = ei.ei_event_get_type(ev)
+            if et == 3:
+                seat = ei.ei_event_get_seat(ev)
+                ei.ei_seat_bind_capabilities(seat, 1, 2, 4, 16, 32, 0)
+            elif et == 5:
+                if dev:
+                    ei.ei_device_unref(dev)
+                dev = ei.ei_device_ref(ei.ei_event_get_device(ev))
+            elif et == 8 and dev:
+                ei.ei_device_start_emulating(dev, 1)
+                ei.ei_dispatch(ctx)
+                ready = True
+                ei.ei_event_unref(ev)
+                break
+            ei.ei_event_unref(ev)
+        if not ready or not dev:
+            if dev:
+                ei.ei_device_unref(dev)
+            ei.ei_unref(ctx)
+            raise RuntimeError("gamescope libei device not resumed")
+
+        self.ei = ei
+        self.ctx = ctx
+        self.dev = dev
+        self.scr_w, self.scr_h = query_gamescope_screen_size()
+
+    def _flush(self):
+        self.ei.ei_device_frame(self.dev, self.ei.ei_now(self.ctx))
+        self.ei.ei_dispatch(self.ctx)
+        while True:
+            ev = self.ei.ei_get_event(self.ctx)
+            if not ev:
+                break
+            self.ei.ei_event_unref(ev)
+
+    def _to_px(self, nx, ny):
+        px = (max(0, min(65535, nx)) * max(1, self.scr_w - 1)) / 65535.0
+        py = (max(0, min(65535, ny)) * max(1, self.scr_h - 1)) / 65535.0
+        return px, py
+
+    def move_abs(self, nx, ny):
+        px, py = self._to_px(nx, ny)
+        self.ei.ei_device_pointer_motion_absolute(self.dev, px, py)
+        self._flush()
+
+    def button(self, nx, ny, btn_idx, pressed):
+        px, py = self._to_px(nx, ny)
+        self.ei.ei_device_pointer_motion_absolute(self.dev, px, py)
+        self._flush()
+        code = {0: 272, 1: 274, 2: 273}.get(btn_idx, 272)
+        self.ei.ei_device_button_button(self.dev, code, bool(pressed))
+        self._flush()
+
+    def scroll(self, dx, dy):
+        self.ei.ei_device_scroll_discrete(self.dev, int(dx) * 120, int(dy) * 120)
+        self._flush()
+
+    def key(self, keysym, pressed):
+        pair = keysym_to_evdev(keysym)
+        if not pair or not pair[0]:
+            return
+        kc, need_shift = pair
+        st = bool(pressed)
+        if need_shift and st:
+            self.ei.ei_device_keyboard_key(self.dev, 42, True)
+            self._flush()
+        self.ei.ei_device_keyboard_key(self.dev, kc, st)
+        self._flush()
+        if need_shift and not st:
+            self.ei.ei_device_keyboard_key(self.dev, 42, False)
+            self._flush()
+
+    def nudge(self):
+        self.ei.ei_device_pointer_motion(self.dev, 1.0, 0.0)
+        self._flush()
+        time.sleep(0.03)
+        self.ei.ei_device_pointer_motion(self.dev, -1.0, 0.0)
+        self._flush()
+
+    def close(self):
+        try:
+            self.ei.ei_device_stop_emulating(self.dev)
+            self.ei.ei_dispatch(self.ctx)
+        except Exception:
+            pass
+        try:
+            self.ei.ei_device_unref(self.dev)
+        except Exception:
+            pass
+        try:
+            self.ei.ei_unref(self.ctx)
+        except Exception:
+            pass
+
+class HostEiBridge:
+    def __init__(self):
+        if not shutil.which("host-spawn"):
+            raise RuntimeError("host-spawn not available")
+        self.proc = subprocess.Popen(
+            ["host-spawn", "-no-pty", "python3", "-u", sys.argv[0], "--ei-bridge"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        r, _, _ = select.select([self.proc.stdout], [], [], 2.5)
+        if not r:
+            self.close()
+            raise RuntimeError("ei-bridge timeout")
+        line = self.proc.stdout.readline().strip()
+        if line != "READY":
+            self.close()
+            raise RuntimeError(f"ei-bridge failed: {line}")
+
+    def _send(self, line):
+        if self.proc.poll() is None and self.proc.stdin:
+            self.proc.stdin.write(line + "\\n")
+            self.proc.stdin.flush()
+
+    def move_abs(self, nx, ny): self._send(f"M {nx} {ny}")
+    def button(self, nx, ny, btn_idx, pressed): self._send(f"B {nx} {ny} {btn_idx} {1 if pressed else 0}")
+    def scroll(self, dx, dy): self._send(f"S {dx} {dy}")
+    def key(self, keysym, pressed): self._send(f"K {keysym} {1 if pressed else 0}")
+    def nudge(self): self._send("N")
+
+    def close(self):
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+def run_ei_bridge():
+    try:
+        dev = GamescopeEiInput()
+    except Exception as e:
+        print(f"ERR {e}", flush=True)
+        sys.exit(1)
+    print("READY", flush=True)
+    try:
+        for raw_line in sys.stdin:
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            try:
+                if cmd == "M" and len(parts) >= 3:
+                    dev.move_abs(int(parts[1]), int(parts[2]))
+                elif cmd == "B" and len(parts) >= 5:
+                    dev.button(int(parts[1]), int(parts[2]), int(parts[3]), bool(int(parts[4])))
+                elif cmd == "S" and len(parts) >= 3:
+                    dev.scroll(int(parts[1]), int(parts[2]))
+                elif cmd == "K" and len(parts) >= 3:
+                    dev.key(int(parts[1]), bool(int(parts[2])))
+                elif cmd == "N":
+                    dev.nudge()
+            except Exception:
+                pass
+    finally:
+        dev.close()
+
 def run_gamescope():
     gst = find_gst_launch()
     if not gst:
         raise RuntimeError("gst-launch-1.0 not available")
-    uinput = None
+    inp = None
+    inp_tag = "none"
     try:
-        uinput = UInputDevice()
+        inp = GamescopeEiInput()
+        inp_tag = "ei"
     except Exception:
-        uinput = None
+        try:
+            inp = HostEiBridge()
+            inp_tag = "ei"
+        except Exception:
+            try:
+                inp = UInputDevice()
+                inp_tag = "uinput"
+            except Exception:
+                inp = None
 
     out_w = (MAX_W // 2) * 2
     out_h = (MAX_H // 2) * 2
     use_va_post = gst_has_element(gst, "vapostproc")
     use_h264 = WANT_H264 and gst_has_element(gst, "vah264enc") and gst_has_element(gst, "h264parse")
     codec_tag = "h264-gpu" if use_h264 else ("jpeg-gpu" if use_va_post else "jpeg")
-    emit_status(0, f"steam-gamescope:{codec_tag}:{out_w}x{out_h}")
+    emit_status(0, f"steam-gamescope:{codec_tag}:{inp_tag}:{out_w}x{out_h}")
 
-    def uinput_loop():
-        if not uinput:
-            return
+    gst_ref = [None]
+
+    def cleanup_all():
+        p = gst_ref[0]
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        if inp:
+            inp.close()
+
+    def on_term(_sig, _frame):
+        cleanup_all()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+
+    def input_loop():
         for raw_line in sys.stdin:
+            if not inp:
+                continue
             parts = raw_line.strip().split()
             if not parts: continue
             cmd = parts[0]
             try:
                 if cmd == "M" and len(parts) >= 3:
-                    uinput.move_abs(int(parts[1]), int(parts[2]))
+                    inp.move_abs(int(parts[1]), int(parts[2]))
                 elif cmd == "B" and len(parts) >= 5:
-                    uinput.button(int(parts[1]), int(parts[2]), int(parts[3]), bool(int(parts[4])))
+                    inp.button(int(parts[1]), int(parts[2]), int(parts[3]), bool(int(parts[4])))
                 elif cmd == "S" and len(parts) >= 3:
-                    uinput.scroll(int(parts[1]), int(parts[2]))
+                    inp.scroll(int(parts[1]), int(parts[2]))
                 elif cmd == "K" and len(parts) >= 3:
-                    uinput.key(int(parts[1]), bool(int(parts[2])))
+                    inp.key(int(parts[1]), bool(int(parts[2])))
             except Exception:
                 pass
+        cleanup_all()
+        os._exit(0)
 
-    threading.Thread(target=uinput_loop, daemon=True).start()
+    threading.Thread(target=input_loop, daemon=True).start()
 
     if use_h264:
         scale_pipe = (
@@ -616,14 +915,18 @@ def run_gamescope():
         ]
 
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    gst_ref[0] = proc
     try:
-        if uinput:
+        if inp:
             def nudge():
                 time.sleep(0.2)
                 try:
-                    uinput._emit([(2, 0, 1)])
-                    time.sleep(0.03)
-                    uinput._emit([(2, 0, -1)])
+                    if hasattr(inp, "nudge"):
+                        inp.nudge()
+                    else:
+                        inp._emit([(2, 0, 1)])
+                        time.sleep(0.03)
+                        inp._emit([(2, 0, -1)])
                 except Exception:
                     pass
             threading.Thread(target=nudge, daemon=True).start()
@@ -633,8 +936,8 @@ def run_gamescope():
             stream_mjpeg_pipe(proc, FPS)
     finally:
         proc.terminate()
-        if uinput:
-            uinput.close()
+        if inp:
+            inp.close()
 
 def portal_has_screencast():
     try:
@@ -904,7 +1207,10 @@ def main():
         sys.exit(2)
 
 if __name__ == "__main__":
-    main()
+    if "--ei-bridge" in sys.argv:
+        run_ei_bridge()
+    else:
+        main()
 """
 
 /// Renders one pure-Blood synthetic 640x360 desktop JPEG frame via `pkg/image`
