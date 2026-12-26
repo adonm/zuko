@@ -11,6 +11,16 @@ const TAG_TAKEOVER = 0x10;
 const TAG_OWNERSHIP = 0x11;
 const TAG_DATA_CHUNK = 0x12;
 
+const DTAG_INFO = 0x20;
+const DTAG_FRAME_JPEG = 0x21;
+const DTAG_STATUS = 0x22;
+const DTAG_ATTACH = 0x30;
+const DTAG_POINTER_MOVE = 0x31;
+const DTAG_POINTER_BTN = 0x32;
+const DTAG_POINTER_SCROLL = 0x33;
+const DTAG_KEY = 0x34;
+const DTAG_KEYFRAME = 0x35;
+
 const RESUME_MODE_REHYDRATE = 1;
 
 const STORAGE_CLIENT_KEY = 'zuko-pwa-client-key-v1';
@@ -120,6 +130,74 @@ function encodeResize(cols, rows, pxW, pxH) {
   return encodeFrame(TAG_RESIZE, payload);
 }
 
+function encodeDesktopAttach(token16, maxW, maxH, fps) {
+  const out = new Uint8Array(22);
+  out[0] = DTAG_ATTACH;
+  out.set(token16, 1);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(17, maxW, false);
+  dv.setUint16(19, maxH, false);
+  out[21] = fps;
+  return out;
+}
+
+function encodePointerMove(nx, ny) {
+  const out = new Uint8Array(5);
+  out[0] = DTAG_POINTER_MOVE;
+  const dv = new DataView(out.buffer);
+  dv.setUint16(1, nx, false);
+  dv.setUint16(3, ny, false);
+  return out;
+}
+
+function encodePointerBtn(nx, ny, button, pressed) {
+  const out = new Uint8Array(7);
+  out[0] = DTAG_POINTER_BTN;
+  const dv = new DataView(out.buffer);
+  dv.setUint16(1, nx, false);
+  dv.setUint16(3, ny, false);
+  out[5] = button;
+  out[6] = pressed ? 1 : 0;
+  return out;
+}
+
+function encodePointerScroll(dx, dy) {
+  const out = new Uint8Array(5);
+  out[0] = DTAG_POINTER_SCROLL;
+  const dv = new DataView(out.buffer);
+  dv.setInt16(1, Math.max(-32768, Math.min(32767, dx)), false);
+  dv.setInt16(3, Math.max(-32768, Math.min(32767, dy)), false);
+  return out;
+}
+
+function encodeDesktopKey(keysym, pressed) {
+  const out = new Uint8Array(6);
+  out[0] = DTAG_KEY;
+  const dv = new DataView(out.buffer);
+  dv.setUint32(1, keysym >>> 0, false);
+  out[5] = pressed ? 1 : 0;
+  return out;
+}
+
+function keyToX11Keysym(key) {
+  const special = {
+    Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
+    Delete: 0xffff, Home: 0xff50, ArrowLeft: 0xff51, ArrowUp: 0xff52,
+    ArrowRight: 0xff53, ArrowDown: 0xff54, PageUp: 0xff55, PageDown: 0xff56,
+    End: 0xff57, Insert: 0xff63, Shift: 0xffe1, Control: 0xffe3,
+    Alt: 0xffe9, Meta: 0xffeb, Super: 0xffeb,
+    F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3,
+    F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9,
+  };
+  if (special[key] !== undefined) return special[key];
+  if (key && key.length === 1) {
+    const cp = key.codePointAt(0);
+    if (cp >= 0x20 && cp <= 0x7e) return cp;
+    return 0x01000000 | cp;
+  }
+  return 0;
+}
+
 function encodeDataChunks(bytes) {
   const chunks = [];
   for (let off = 0; off < bytes.length; off += 32768) {
@@ -144,6 +222,13 @@ function decodeFrames(buf) {
 class ZukoWebApp {
   constructor() {
     this.canvas = document.getElementById('term-canvas');
+    this.deskCanvas = document.getElementById('desktop-canvas');
+    this.deskCtx = this.deskCanvas.getContext('2d');
+    this.deskHud = document.getElementById('desktop-hud');
+    this.extraKeysEl = document.getElementById('extra-keys');
+    this.deskKeysEl = document.getElementById('desktop-keys');
+    this.modeTermBtn = document.getElementById('btn-mode-term');
+    this.modeDeskBtn = document.getElementById('btn-mode-desk');
     this.stage = document.getElementById('terminal-stage');
     this.mobileInput = document.getElementById('mobile-input');
     this.statusPill = document.getElementById('status-pill');
@@ -158,6 +243,7 @@ class ZukoWebApp {
     this.pairLabelInput = document.getElementById('pair-label');
     this.pairError = document.getElementById('pair-error');
 
+    this.mode = 'term';
     this.vt = null;
     this.ws = null;
     this.attached = false;
@@ -169,8 +255,17 @@ class ZukoWebApp {
     this.connectSeq = 0;
     this.stickyCtrl = false;
     this.stickyAlt = false;
+    this.kbdOpen = false;
     this.hostInfo = null;
     this.touchY = null;
+
+    this.deskWs = null;
+    this.deskSeq = 0;
+    this.deskRendering = false;
+    this.deskRect = { x: 0, y: 0, w: 1, h: 1 };
+    this.deskCursor = { nx: 32768, ny: 32768 };
+    this.deskDragMode = false;
+    this.deskTouch = null;
   }
 
   setStatus(state, label) {
@@ -537,10 +632,174 @@ class ZukoWebApp {
     return null;
   }
 
+  fitDesktopCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = this.stage.getBoundingClientRect();
+    const w = Math.max(120, Math.floor(rect.width));
+    const h = Math.max(80, Math.floor(rect.height));
+    this.deskCanvas.width = Math.floor(w * dpr);
+    this.deskCanvas.height = Math.floor(h * dpr);
+    this.deskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.deskCtx.fillStyle = '#080b10';
+    this.deskCtx.fillRect(0, 0, w, h);
+    return { w, h };
+  }
+
+  setMode(nextMode) {
+    if (this.mode === nextMode) return;
+    this.mode = nextMode;
+    const isDesk = nextMode === 'desktop';
+    this.modeTermBtn.setAttribute('aria-selected', isDesk ? 'false' : 'true');
+    this.modeDeskBtn.setAttribute('aria-selected', isDesk ? 'true' : 'false');
+    this.canvas.hidden = isDesk;
+    this.extraKeysEl.hidden = isDesk;
+    this.deskCanvas.hidden = !isDesk;
+    this.deskHud.hidden = !isDesk;
+    this.deskKeysEl.hidden = !isDesk;
+    if (isDesk) {
+      this.fitDesktopCanvas();
+      this.connectDesktop();
+    } else {
+      this.disconnectDesktop();
+      if (this.vt) this.vt.fitToContainer(this.stage);
+      if (this.attached) this.setOwnership(this.isOwner);
+    }
+  }
+
+  disconnectDesktop() {
+    this.deskSeq++;
+    if (this.deskWs) {
+      this.deskWs.onclose = null;
+      this.deskWs.close();
+      this.deskWs = null;
+    }
+  }
+
+  async connectDesktop() {
+    const seq = ++this.deskSeq;
+    if (this.deskWs) {
+      this.deskWs.onclose = null;
+      this.deskWs.close();
+      this.deskWs = null;
+    }
+    const token = this.getSavedToken();
+    if (!token) {
+      this.setStatus('disconnected', 'unpaired');
+      this.showOverlay('Pair this device to view the desktop.');
+      return;
+    }
+    this.hideOverlay();
+    this.setStatus('connecting', 'desktop…');
+    this.deskHud.textContent = 'connecting…';
+
+    let ticketQuery = '';
+    try {
+      const ticket = await this.mintTicket(token, 'desktop');
+      if (seq !== this.deskSeq || this.mode !== 'desktop') return;
+      ticketQuery = `?ticket=${encodeURIComponent(ticket)}`;
+    } catch (err) {
+      if (seq !== this.deskSeq) return;
+      this.setStatus('error', err && err.fatalAuth ? 'unauthorized' : 'desktop err');
+      this.deskHud.textContent = String(err.message || err);
+      return;
+    }
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/desktop${ticketQuery}`);
+    ws.binaryType = 'arraybuffer';
+    this.deskWs = ws;
+
+    ws.onopen = () => {
+      if (seq !== this.deskSeq) { ws.close(); return; }
+      const narrow = window.innerWidth < 700;
+      const maxW = narrow ? 960 : 1280;
+      const maxH = narrow ? 540 : 720;
+      ws.send(encodeDesktopAttach(token, maxW, maxH, 15));
+    };
+
+    ws.onmessage = async (ev) => {
+      if (seq !== this.deskSeq || !(ev.data instanceof ArrayBuffer)) return;
+      const buf = new Uint8Array(ev.data);
+      if (buf.length < 1) return;
+      const tag = buf[0];
+      if (tag === DTAG_INFO && buf.length >= 6) {
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const w = dv.getUint16(1, false);
+        const h = dv.getUint16(3, false);
+        const fps = buf[5];
+        const backend = textDec.decode(buf.subarray(6));
+        this.setStatus('connected', 'desktop');
+        this.deskHud.textContent = `${w}×${h} · ${fps}fps · ${backend}`;
+      } else if (tag === DTAG_STATUS && buf.length >= 2) {
+        const code = buf[1];
+        const msg = textDec.decode(buf.subarray(2));
+        if (code !== 0) {
+          this.setStatus('error', 'desktop err');
+          this.deskHud.textContent = msg || 'desktop error';
+        } else if (msg) {
+          this.deskHud.textContent = msg;
+        }
+      } else if (tag === DTAG_FRAME_JPEG && buf.length > 9) {
+        if (this.deskRendering) return;
+        this.deskRendering = true;
+        try {
+          const blob = new Blob([buf.subarray(9)], { type: 'image/jpeg' });
+          const bmp = await createImageBitmap(blob);
+          const rect = this.stage.getBoundingClientRect();
+          const sw = Math.max(120, Math.floor(rect.width));
+          const sh = Math.max(80, Math.floor(rect.height));
+          const scale = Math.min(sw / bmp.width, sh / bmp.height);
+          const dw = Math.floor(bmp.width * scale);
+          const dh = Math.floor(bmp.height * scale);
+          const dx = Math.floor((sw - dw) / 2);
+          const dy = Math.floor((sh - dh) / 2);
+          this.deskRect = { x: dx, y: dy, w: Math.max(1, dw), h: Math.max(1, dh) };
+          this.deskCtx.fillStyle = '#080b10';
+          this.deskCtx.fillRect(0, 0, sw, sh);
+          this.deskCtx.drawImage(bmp, dx, dy, dw, dh);
+          bmp.close();
+          if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
+        } catch {}
+        this.deskRendering = false;
+      }
+    };
+
+    ws.onclose = () => {
+      if (seq !== this.deskSeq || this.mode !== 'desktop') return;
+      this.setStatus('disconnected', 'desktop closed');
+    };
+  }
+
+  sendDesk(frame) {
+    if (this.deskWs && this.deskWs.readyState === WebSocket.OPEN) {
+      this.deskWs.send(frame);
+    }
+  }
+
+  mapDesktopPoint(clientX, clientY) {
+    const r = this.deskCanvas.getBoundingClientRect();
+    const lx = clientX - r.left - this.deskRect.x;
+    const ly = clientY - r.top - this.deskRect.y;
+    const nx = Math.max(0, Math.min(65535, Math.round((lx / this.deskRect.w) * 65535)));
+    const ny = Math.max(0, Math.min(65535, Math.round((ly / this.deskRect.h) * 65535)));
+    this.deskCursor = { nx, ny };
+    return { nx, ny };
+  }
+
+  sendDesktopTapKey(keysym) {
+    if (!keysym) return;
+    this.sendDesk(encodeDesktopKey(keysym, true));
+    this.sendDesk(encodeDesktopKey(keysym, false));
+  }
+
   bindViewportResize() {
     const syncSize = () => {
       if (window.visualViewport) {
         document.getElementById('app').style.blockSize = `${Math.floor(window.visualViewport.height)}px`;
+      }
+      if (this.mode === 'desktop') {
+        this.fitDesktopCanvas();
+        return;
       }
       if (!this.vt) return;
       const dim = this.vt.fitToContainer(this.stage);
@@ -555,7 +814,12 @@ class ZukoWebApp {
   }
 
   bindEvents() {
-    document.getElementById('btn-reconnect').addEventListener('click', () => this.connect({ passive: false }));
+    this.modeTermBtn.addEventListener('click', () => this.setMode('term'));
+    this.modeDeskBtn.addEventListener('click', () => this.setMode('desktop'));
+    document.getElementById('btn-reconnect').addEventListener('click', () => {
+      if (this.mode === 'desktop') this.connectDesktop();
+      else this.connect({ passive: false });
+    });
     document.getElementById('btn-takeover').addEventListener('click', () => this.requestTakeover());
     document.getElementById('btn-banner-takeover').addEventListener('click', () => this.requestTakeover());
     const openPair = () => {
@@ -570,6 +834,7 @@ class ZukoWebApp {
 
     document.getElementById('btn-forget-host').addEventListener('click', () => {
       this.clearToken();
+      this.disconnectDesktop();
       if (this.ws) {
         this.ws.onclose = null;
         this.ws.close();
@@ -583,6 +848,9 @@ class ZukoWebApp {
       ev.preventDefault();
       this.submitPairing(this.pairCodeInput.value, this.pairLabelInput.value);
     });
+
+    this.mobileInput.addEventListener('focus', () => { this.kbdOpen = true; });
+    this.mobileInput.addEventListener('blur', () => { this.kbdOpen = false; });
 
     // Focus mobile input on tap so iOS/Android soft keyboards open smoothly.
     this.canvas.addEventListener('pointerdown', (ev) => {
@@ -611,8 +879,98 @@ class ZukoWebApp {
       this.vt.scroll(ev.deltaY < 0 ? 3 : -3);
     }, { passive: false });
 
+    // Desktop canvas pointer + touch + wheel + keyboard
+    this.deskCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    this.deskCanvas.addEventListener('pointerdown', (ev) => {
+      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
+      if (ev.pointerType === 'touch') {
+        const longTimer = setTimeout(() => {
+          if (this.deskTouch && !this.deskTouch.moved) {
+            this.deskTouch.longFired = true;
+            this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 2, true));
+            this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 2, false));
+          }
+        }, 450);
+        this.deskTouch = { startX: ev.clientX, startY: ev.clientY, moved: false, longFired: false, longTimer };
+        if (this.deskDragMode) {
+          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, true));
+        } else {
+          this.sendDesk(encodePointerMove(pt.nx, pt.ny));
+        }
+      } else {
+        this.deskCanvas.focus({ preventScroll: true });
+        const btn = ev.button === 2 ? 2 : (ev.button === 1 ? 1 : 0);
+        this.sendDesk(encodePointerBtn(pt.nx, pt.ny, btn, true));
+      }
+    });
+
+    this.deskCanvas.addEventListener('pointermove', (ev) => {
+      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
+      if (ev.pointerType === 'touch') {
+        if (!this.deskTouch) return;
+        if (Math.hypot(ev.clientX - this.deskTouch.startX, ev.clientY - this.deskTouch.startY) > 8) {
+          this.deskTouch.moved = true;
+          clearTimeout(this.deskTouch.longTimer);
+        }
+        this.sendDesk(encodePointerMove(pt.nx, pt.ny));
+      } else {
+        this.sendDesk(encodePointerMove(pt.nx, pt.ny));
+      }
+    });
+
+    this.deskCanvas.addEventListener('pointerup', (ev) => {
+      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
+      if (ev.pointerType === 'touch') {
+        if (!this.deskTouch) return;
+        clearTimeout(this.deskTouch.longTimer);
+        const t = this.deskTouch;
+        this.deskTouch = null;
+        if (this.deskDragMode) {
+          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, false));
+        } else if (!t.moved && !t.longFired) {
+          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, true));
+          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, false));
+        }
+      } else {
+        const btn = ev.button === 2 ? 2 : (ev.button === 1 ? 1 : 0);
+        this.sendDesk(encodePointerBtn(pt.nx, pt.ny, btn, false));
+      }
+    });
+
+    this.deskCanvas.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const dy = ev.deltaY > 0 ? 1 : (ev.deltaY < 0 ? -1 : 0);
+      const dx = ev.deltaX > 0 ? 1 : (ev.deltaX < 0 ? -1 : 0);
+      this.sendDesk(encodePointerScroll(dx, dy));
+    }, { passive: false });
+
+    this.deskCanvas.addEventListener('keydown', (ev) => {
+      if (this.pairDialog.open || ev.isComposing || ev.keyCode === 229) return;
+      const ks = keyToX11Keysym(ev.key);
+      if (ks) {
+        ev.preventDefault();
+        this.sendDesk(encodeDesktopKey(ks, true));
+      }
+    });
+    this.deskCanvas.addEventListener('keyup', (ev) => {
+      if (this.pairDialog.open) return;
+      const ks = keyToX11Keysym(ev.key);
+      if (ks) {
+        ev.preventDefault();
+        this.sendDesk(encodeDesktopKey(ks, false));
+      }
+    });
+
     const onKeyDown = (ev) => {
       if (this.pairDialog.open) return;
+      if (this.mode === 'desktop') {
+        const ks = keyToX11Keysym(ev.key);
+        if (ks) {
+          ev.preventDefault();
+          this.sendDesktopTapKey(ks);
+        }
+        return;
+      }
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'v') return;
       const seq = this.encodeKeyEvent(ev);
       if (seq !== null) {
@@ -631,7 +989,13 @@ class ZukoWebApp {
     this.mobileInput.addEventListener('input', () => {
       const val = this.mobileInput.value;
       if (val) {
-        this.sendText(val);
+        if (this.mode === 'desktop') {
+          for (const ch of val) {
+            this.sendDesktopTapKey(keyToX11Keysym(ch));
+          }
+        } else {
+          this.sendText(val);
+        }
         this.mobileInput.value = '';
       }
     });
@@ -642,26 +1006,50 @@ class ZukoWebApp {
       if (txt) {
         ev.preventDefault();
         const safe = sanitizePasteText(txt);
-        if (safe) this.sendBytes(textEnc.encode(safe));
+        if (safe) {
+          if (this.mode === 'desktop') {
+            for (const ch of safe) this.sendDesktopTapKey(keyToX11Keysym(ch));
+          } else {
+            this.sendBytes(textEnc.encode(safe));
+          }
+        }
       }
     });
 
-    // Extra keys toolbar for mobile users
-    document.getElementById('extra-keys').addEventListener('click', async (ev) => {
+    // Prevent toolbar buttons from stealing focus from #mobile-input so iOS/Android
+    // soft keyboards stay open while tapping CTRL, ALT, ESC, arrows, etc.
+    const keepKbdOnToolbar = (navEl) => {
+      const preventBlur = (ev) => {
+        const btn = ev.target.closest('.key-btn');
+        if (!btn || btn.dataset.action === 'kbd') return;
+        ev.preventDefault();
+      };
+      navEl.addEventListener('pointerdown', preventBlur);
+      navEl.addEventListener('mousedown', preventBlur);
+    };
+    keepKbdOnToolbar(this.extraKeysEl);
+    keepKbdOnToolbar(this.deskKeysEl);
+
+    // Extra keys toolbar for mobile terminal users
+    this.extraKeysEl.addEventListener('click', async (ev) => {
       const btn = ev.target.closest('.key-btn');
       if (!btn) return;
+      const shouldKeepKbd = this.kbdOpen || document.activeElement === this.mobileInput;
       if (btn.dataset.mod) {
         const mod = btn.dataset.mod;
         const next = mod === 'ctrl' ? !this.stickyCtrl : !this.stickyAlt;
         this.setSticky(mod, next);
+        if (shouldKeepKbd) this.mobileInput.focus({ preventScroll: true });
       } else if (btn.dataset.seq) {
         this.sendBytes(textEnc.encode(btn.dataset.seq));
+        if (shouldKeepKbd) this.mobileInput.focus({ preventScroll: true });
       } else if (btn.dataset.action === 'paste') {
         try {
           const txt = await navigator.clipboard.readText();
           const safe = txt ? sanitizePasteText(txt) : '';
           if (safe) this.sendBytes(textEnc.encode(safe));
         } catch {}
+        if (shouldKeepKbd) this.mobileInput.focus({ preventScroll: true });
       } else if (btn.dataset.action === 'kbd') {
         if (document.activeElement === this.mobileInput) {
           this.mobileInput.blur();
@@ -671,8 +1059,41 @@ class ZukoWebApp {
       }
     });
 
+    // Desktop shortcut toolbar for mobile users
+    this.deskKeysEl.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.key-btn');
+      if (!btn) return;
+      const shouldKeepKbd = this.kbdOpen || document.activeElement === this.mobileInput;
+      const act = btn.dataset.desk;
+      if (act === 'lclick') {
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 0, true));
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 0, false));
+      } else if (act === 'rclick') {
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 2, true));
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 2, false));
+      } else if (act === 'drag') {
+        this.deskDragMode = !this.deskDragMode;
+        btn.setAttribute('aria-pressed', this.deskDragMode ? 'true' : 'false');
+      } else if (act === 'scroll-up') {
+        this.sendDesk(encodePointerScroll(0, -3));
+      } else if (act === 'scroll-down') {
+        this.sendDesk(encodePointerScroll(0, 3));
+      } else if (act === 'super') {
+        this.sendDesktopTapKey(0xffeb);
+      } else if (act === 'esc') {
+        this.sendDesktopTapKey(0xff1b);
+      } else if (act === 'refresh') {
+        this.sendDesk(new Uint8Array([DTAG_KEYFRAME]));
+      } else if (btn.dataset.action === 'kbd') {
+        if (document.activeElement === this.mobileInput) this.mobileInput.blur();
+        else this.mobileInput.focus({ preventScroll: true });
+        return;
+      }
+      if (shouldKeepKbd) this.mobileInput.focus({ preventScroll: true });
+    });
+
     setInterval(() => {
-      if (this.vt) {
+      if (this.vt && this.mode === 'term') {
         this.vt.cursorBlinkOn = !this.vt.cursorBlinkOn;
         this.vt.render();
       }

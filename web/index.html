@@ -24,14 +24,20 @@
         <span class="status-pill" id="status-pill" role="status" aria-live="polite" data-state="disconnected">offline</span>
       </div>
       <div class="topbar-actions">
+        <div class="mode-switch" role="tablist" aria-label="Session view">
+          <button type="button" id="btn-mode-term" class="mode-btn" role="tab" aria-selected="true">Term</button>
+          <button type="button" id="btn-mode-desk" class="mode-btn" role="tab" aria-selected="false">Desktop</button>
+        </div>
         <button type="button" id="btn-takeover" class="btn btn-warn" aria-label="Take over session" hidden>Take Over</button>
         <button type="button" id="btn-reconnect" class="btn btn-ghost" aria-label="Reconnect">Reconnect</button>
         <button type="button" id="btn-pair" class="btn btn-accent" aria-label="Pair device">Pair</button>
       </div>
     </header>
 
-    <main class="terminal-stage" id="terminal-stage" aria-label="Remote terminal">
+    <main class="terminal-stage" id="terminal-stage" aria-label="Remote session">
       <canvas id="term-canvas" class="term-canvas" tabindex="0" aria-label="Terminal screen"></canvas>
+      <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="Remote desktop screen" hidden></canvas>
+      <div id="desktop-hud" class="desktop-hud" hidden></div>
       <textarea
         id="mobile-input"
         class="mobile-input"
@@ -40,7 +46,7 @@
         autocapitalize="off"
         spellcheck="false"
         enterkeyhint="send"
-        aria-label="Terminal keyboard input"
+        aria-label="Keyboard input"
       ></textarea>
       <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite" hidden>
         <span>Read-only viewer — another client owns resize &amp; input.</span>
@@ -66,6 +72,18 @@
       <button type="button" class="key-btn" data-seq="~">~</button>
       <button type="button" class="key-btn" data-seq="-">-</button>
       <button type="button" class="key-btn" data-action="paste">PASTE</button>
+      <button type="button" class="key-btn" data-action="kbd">KBD</button>
+    </nav>
+
+    <nav class="extra-keys" id="desktop-keys" aria-label="Desktop shortcut controls" hidden>
+      <button type="button" class="key-btn" data-desk="lclick">L-CLICK</button>
+      <button type="button" class="key-btn" data-desk="rclick">R-CLICK</button>
+      <button type="button" class="key-btn" data-desk="drag" aria-pressed="false">DRAG</button>
+      <button type="button" class="key-btn" data-desk="scroll-up" aria-label="Scroll Up">SCR &#x2191;</button>
+      <button type="button" class="key-btn" data-desk="scroll-down" aria-label="Scroll Down">SCR &#x2193;</button>
+      <button type="button" class="key-btn" data-desk="super">SUPER</button>
+      <button type="button" class="key-btn" data-desk="esc">ESC</button>
+      <button type="button" class="key-btn" data-desk="refresh">REFRESH</button>
       <button type="button" class="key-btn" data-action="kbd">KBD</button>
     </nav>
   </div>

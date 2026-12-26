@@ -1,4 +1,4 @@
-const CACHE_NAME = 'zuko-pwa-v3';
+const CACHE_NAME = 'zuko-pwa-v4';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
