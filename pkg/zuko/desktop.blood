@@ -1283,6 +1283,7 @@ pub linear struct DesktopSession {
     pub btn_down: bool,
     pub last_key_kind: u8,
     pub last_key_bytes: Vec<u8>,
+    pub idle_since_secs: u64,
 }
 
 pub fn close_desktop_session(move ds: DesktopSession) needs { PosixPtySys } {
@@ -1331,6 +1332,7 @@ pub fn start_desktop_session(
             btn_down: false,
             last_key_kind: 0u8,
             last_key_bytes: [],
+            idle_since_secs: 0u64,
         }
     }
 
@@ -1372,6 +1374,7 @@ pub fn start_desktop_session(
                 btn_down: false,
                 last_key_kind: 0u8,
                 last_key_bytes: [],
+                idle_since_secs: 0u64,
             }
         },
         .Err(_) => DesktopSession {
@@ -1392,11 +1395,13 @@ pub fn start_desktop_session(
             btn_down: false,
             last_key_kind: 0u8,
             last_key_bytes: [],
+            idle_since_secs: 0u64,
         },
     }
 }
 
 pub fn desktop_add_viewer(mut ds: DesktopSession, cid: u64) {
+    ds.idle_since_secs = 0u64
     for i in 0u64..ds.viewer_ids.len() {
         if ds.viewer_ids[i] == cid { return }
     }

@@ -4,6 +4,7 @@
 namespace zuko
 
 priv const MAX_DATA_TX_BYTES: u64 = 2_097_152u64
+priv const DESKTOP_IDLE_GRACE_SECS: u64 = 30u64
 
 priv enum ClientRole {
     Http,
@@ -540,6 +541,12 @@ priv fn handle_desktop_ws(
                             cur_tok = thex
                             cur_att = true
                             let eff_fps: u8 = if fps > 0u8 && fps <= 30u8 { fps } else { cfg.desktop_fps }
+                            if !desktop.is_empty() && desktop[0u64].viewer_ids.is_empty() && (desktop[0u64].test_mode || desktop[0u64].want_h264 != want_h264) {
+                                while !desktop.is_empty() {
+                                    let old_d = desktop.pop() catch { NotFound { .. } => break }
+                                    close_desktop_session(move old_d)
+                                }
+                            }
                             if desktop.is_empty() {
                                 let ds = start_desktop_session(cfg.desktop_backend, max_width, max_height, eff_fps, want_h264, cid)
                                 let info_p = encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name)
@@ -824,9 +831,13 @@ pub fn serve_listener(
                 if !desktop.is_empty() {
                     desktop_remove_viewer(mut desktop[0u64], cid)
                     if desktop[0u64].viewer_ids.is_empty() {
-                        while !desktop.is_empty() {
-                            let d = desktop.pop() catch { NotFound { .. } => break }
-                            close_desktop_session(move d)
+                        if desktop[0u64].test_mode {
+                            while !desktop.is_empty() {
+                                let d = desktop.pop() catch { NotFound { .. } => break }
+                                close_desktop_session(move d)
+                            }
+                        } else {
+                            desktop[0u64].idle_since_secs = now_s
                         }
                     }
                 }
@@ -846,6 +857,18 @@ pub fn serve_listener(
 
         if pump_sessions(mut sessions, mut clients, mut scratch_pty, now_s) {
             did_work = true
+        }
+        if !desktop.is_empty() {
+            let desktop_expired = desktop[0u64].viewer_ids.is_empty()
+                && (desktop[0u64].test_mode
+                    || (desktop[0u64].idle_since_secs > 0u64
+                        && now_s >= desktop[0u64].idle_since_secs + DESKTOP_IDLE_GRACE_SECS))
+            if desktop_expired {
+                while !desktop.is_empty() {
+                    let d = desktop.pop() catch { NotFound { .. } => break }
+                    close_desktop_session(move d)
+                }
+            }
         }
         if !desktop.is_empty() {
             let now_ms_val = std.sys.Clock.now() / 1_000_000u64
