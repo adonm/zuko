@@ -132,6 +132,11 @@ p, li {
   border-color: var(--warn);
 }
 
+.status-pill[data-state="readonly"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
 .status-pill[data-state="error"] {
   color: var(--err);
   border-color: var(--err);
@@ -174,6 +179,13 @@ p, li {
   background: transparent;
 }
 
+.btn-warn {
+  background: var(--warn);
+  color: #080b10;
+  border-color: transparent;
+  font-weight: 600;
+}
+
 .btn-danger {
   background: transparent;
   color: var(--err);
@@ -207,6 +219,28 @@ p, li {
   padding: 0;
   resize: none;
   pointer-events: none;
+}
+
+.readonly-banner {
+  position: absolute;
+  inset-block-start: 0.5rem;
+  inset-inline: 0.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--warn);
+  background: rgba(17, 22, 34, 0.94);
+  color: #e6edf3;
+  font-size: 0.85rem;
+  z-index: 5;
+}
+
+.readonly-banner[hidden] {
+  display: none;
 }
 
 .overlay-banner {

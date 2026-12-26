@@ -24,6 +24,7 @@
         <span class="status-pill" id="status-pill" role="status" aria-live="polite" data-state="disconnected">offline</span>
       </div>
       <div class="topbar-actions">
+        <button type="button" id="btn-takeover" class="btn btn-warn" aria-label="Take over session" hidden>Take Over</button>
         <button type="button" id="btn-reconnect" class="btn btn-ghost" aria-label="Reconnect">Reconnect</button>
         <button type="button" id="btn-pair" class="btn btn-accent" aria-label="Pair device">Pair</button>
       </div>
@@ -41,6 +42,10 @@
         enterkeyhint="send"
         aria-label="Terminal keyboard input"
       ></textarea>
+      <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite" hidden>
+        <span>Read-only viewer — another client owns resize &amp; input.</span>
+        <button type="button" id="btn-banner-takeover" class="btn btn-warn">Take Over</button>
+      </div>
       <div id="overlay-banner" class="overlay-banner" hidden>
         <p id="overlay-message">Not paired with this host yet.</p>
         <button type="button" id="btn-overlay-pair" class="btn btn-accent">Pair with code</button>

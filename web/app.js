@@ -7,9 +7,42 @@ const TAG_PONG = 0x05;
 const TAG_ATTACH = 0x06;
 const TAG_ATTACHED = 0x07;
 const TAG_ERROR = 0x09;
+const TAG_RESUME = 0x0e;
+const TAG_RESUMED = 0x0f;
+const TAG_TAKEOVER = 0x10;
+const TAG_OWNERSHIP = 0x11;
+const TAG_DATA_CHUNK = 0x12;
+
+const RESUME_MODE_DELTA = 0;
+const RESUME_MODE_REHYDRATE = 1;
 
 const STORAGE_CLIENT_KEY = 'zuko-pwa-client-key-v1';
 const STORAGE_HOST_TOKEN_PREFIX = 'zuko-pwa-token:';
+
+// Strips ESC, C0/C1 control chars (preserving \t, \n, \r), DEL, and Unicode BiDi overrides/isolates
+// to prevent escape-sequence injection and Trojan-Source spoofing on paste.
+function sanitizePasteText(str) {
+  let out = '';
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+      out += ch;
+    } else if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
+      continue;
+    } else if (
+      cp === 0x061c ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069)
+    ) {
+      continue;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -68,6 +101,29 @@ function encodeAttach(token16, cols, rows, pxW, pxH) {
   return encodeFrame(TAG_ATTACH, payload);
 }
 
+function encodeResume(token16, lastOffset, cols, rows, pxW, pxH, passive) {
+  const payload = new Uint8Array(33);
+  payload.set(token16, 0);
+  const dv = new DataView(payload.buffer);
+  dv.setBigUint64(16, BigInt(lastOffset), false);
+  dv.setUint16(24, cols, false);
+  dv.setUint16(26, rows, false);
+  dv.setUint16(28, pxW, false);
+  dv.setUint16(30, pxH, false);
+  payload[32] = passive ? 1 : 0;
+  return encodeFrame(TAG_RESUME, payload);
+}
+
+function encodeTakeover(cols, rows, pxW, pxH) {
+  const payload = new Uint8Array(8);
+  const dv = new DataView(payload.buffer);
+  dv.setUint16(0, cols, false);
+  dv.setUint16(2, rows, false);
+  dv.setUint16(4, pxW, false);
+  dv.setUint16(6, pxH, false);
+  return encodeFrame(TAG_TAKEOVER, payload);
+}
+
 function encodeResize(cols, rows, pxW, pxH) {
   const payload = new Uint8Array(8);
   const dv = new DataView(payload.buffer);
@@ -108,6 +164,8 @@ class ZukoWebApp {
     this.titleEl = document.getElementById('term-title');
     this.overlay = document.getElementById('overlay-banner');
     this.overlayMsg = document.getElementById('overlay-message');
+    this.takeoverBtn = document.getElementById('btn-takeover');
+    this.readonlyBanner = document.getElementById('readonly-banner');
     this.pairDialog = document.getElementById('pair-dialog');
     this.pairForm = document.getElementById('pair-form');
     this.pairCodeInput = document.getElementById('pair-code');
@@ -117,9 +175,13 @@ class ZukoWebApp {
     this.vt = null;
     this.ws = null;
     this.attached = false;
+    this.useV3 = true;
+    this.isOwner = true;
+    this.lastRxOffset = 0n;
     this.rxBuf = new Uint8Array(0);
     this.reconnectDelay = 1000;
     this.reconnectTimer = null;
+    this.connectSeq = 0;
     this.stickyCtrl = false;
     this.stickyAlt = false;
     this.hostInfo = null;
@@ -129,6 +191,21 @@ class ZukoWebApp {
   setStatus(state, label) {
     this.statusPill.dataset.state = state;
     this.statusPill.textContent = label;
+  }
+
+  setOwnership(isOwner) {
+    this.isOwner = Boolean(isOwner);
+    if (this.takeoverBtn) this.takeoverBtn.hidden = !this.attached || this.isOwner;
+    if (this.readonlyBanner) this.readonlyBanner.hidden = !this.attached || this.isOwner;
+    if (this.attached) {
+      this.setStatus(this.isOwner ? 'connected' : 'readonly', this.isOwner ? 'connected' : 'read-only');
+    }
+  }
+
+  requestTakeover() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.attached || !this.vt) return;
+    const dim = this.vt.fitToContainer(this.stage);
+    this.ws.send(encodeTakeover(dim.cols, dim.rows, dim.pixelWidth, dim.pixelHeight));
   }
 
   showOverlay(msg) {
@@ -247,7 +324,43 @@ class ZukoWebApp {
     }
   }
 
-  connect() {
+  async mintTicket(token16, purpose) {
+    const resp = await fetch('/api/ticket', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({
+        token_hex: bytesToHex(token16),
+        purpose,
+      }),
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      const err = new Error('Client token not authorized. Re-pair with host.');
+      err.fatalAuth = true;
+      throw err;
+    }
+    if (!resp.ok) {
+      throw new Error(`ticket request failed (${resp.status})`);
+    }
+    const data = await resp.json();
+    if (!data || !data.ticket) {
+      throw new Error('empty websocket ticket');
+    }
+    return data.ticket;
+  }
+
+  scheduleReconnect(passive) {
+    clearTimeout(this.reconnectTimer);
+    this.setStatus('disconnected', 'reconnecting…');
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectDelay = Math.min(15000, this.reconnectDelay * 2);
+      this.connect({ passive });
+    }, this.reconnectDelay);
+  }
+
+  async connect(opts = {}) {
+    const passive = Boolean(opts.passive);
+    const seq = ++this.connectSeq;
     clearTimeout(this.reconnectTimer);
     if (this.ws) {
       this.ws.onclose = null;
@@ -262,23 +375,44 @@ class ZukoWebApp {
     }
 
     this.attached = false;
+    this.setOwnership(true);
     this.rxBuf = new Uint8Array(0);
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${location.host}/ws`;
     this.setStatus('connecting', 'connecting…');
     this.hideOverlay();
 
+    let ticketQuery = '';
+    try {
+      const ticket = await this.mintTicket(token, 'terminal');
+      if (seq !== this.connectSeq) return;
+      ticketQuery = `?ticket=${encodeURIComponent(ticket)}`;
+    } catch (err) {
+      if (seq !== this.connectSeq) return;
+      if (err && err.fatalAuth) {
+        this.setStatus('error', 'unauthorized');
+        this.showOverlay(err.message);
+        return;
+      }
+      this.scheduleReconnect(true);
+      return;
+    }
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${location.host}/ws${ticketQuery}`;
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
     ws.onopen = () => {
+      if (seq !== this.connectSeq) {
+        ws.close();
+        return;
+      }
       const dim = this.vt.fitToContainer(this.stage);
-      ws.send(encodeAttach(token, dim.cols, dim.rows, dim.pixelWidth, dim.pixelHeight));
+      ws.send(encodeResume(token, this.lastRxOffset, dim.cols, dim.rows, dim.pixelWidth, dim.pixelHeight, passive));
     };
 
     ws.onmessage = (ev) => {
-      if (!(ev.data instanceof ArrayBuffer)) return;
+      if (seq !== this.connectSeq || !(ev.data instanceof ArrayBuffer)) return;
       const incoming = new Uint8Array(ev.data);
       const merged = new Uint8Array(this.rxBuf.length + incoming.length);
       merged.set(this.rxBuf, 0);
@@ -288,15 +422,39 @@ class ZukoWebApp {
 
       let needsRender = false;
       for (const f of frames) {
-        if (f.tag === TAG_ATTACHED) {
+        if (f.tag === TAG_RESUMED && f.payload.length === 26) {
+          const dv = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+          this.lastRxOffset = dv.getBigUint64(16, false);
+          const mode = f.payload[24];
+          const isOwner = f.payload[25] !== 0;
           this.attached = true;
+          this.useV3 = true;
           this.reconnectDelay = 1000;
-          this.setStatus('connected', 'connected');
+          this.setOwnership(isOwner);
+          if (mode === RESUME_MODE_REHYDRATE) {
+            needsRender = true;
+          }
+        } else if (f.tag === TAG_ATTACHED) {
+          this.attached = true;
+          this.useV3 = false;
+          this.reconnectDelay = 1000;
+          this.setOwnership(true);
+        } else if (f.tag === TAG_OWNERSHIP && f.payload.length >= 1) {
+          this.setOwnership(f.payload[0] !== 0);
+        } else if (f.tag === TAG_DATA_CHUNK && f.payload.length >= 8) {
+          const dv = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+          const offset = dv.getBigUint64(0, false);
+          const chunk = f.payload.subarray(8);
+          this.lastRxOffset = offset + BigInt(chunk.length);
+          const { dirty, title } = this.vt.feed(chunk);
+          if (dirty) needsRender = true;
+          if (title) this.titleEl.textContent = title;
+          // Host vt_mirror answers VT queries (DSR/DA1) centrally; do not echo browser replies.
         } else if (f.tag === TAG_DATA) {
           const { dirty, replies, title } = this.vt.feed(f.payload);
           if (dirty) needsRender = true;
           if (title) this.titleEl.textContent = title;
-          if (replies && replies.length) this.sendBytes(replies);
+          if (!this.useV3 && replies && replies.length) this.sendBytes(replies);
         } else if (f.tag === TAG_PING) {
           ws.send(encodeFrame(TAG_PONG, f.payload));
         } else if (f.tag === TAG_ERROR) {
@@ -313,21 +471,22 @@ class ZukoWebApp {
     };
 
     ws.onclose = () => {
+      if (seq !== this.connectSeq) return;
       this.attached = false;
-      this.setStatus('disconnected', 'reconnecting…');
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectDelay = Math.min(15000, this.reconnectDelay * 2);
-        this.connect();
-      }, this.reconnectDelay);
+      if (this.takeoverBtn) this.takeoverBtn.hidden = true;
+      if (this.readonlyBanner) this.readonlyBanner.hidden = true;
+      // Passive auto-reconnect avoids stealing resize/input ownership from another active client.
+      this.scheduleReconnect(true);
     };
 
     ws.onerror = () => {
+      if (seq !== this.connectSeq) return;
       this.setStatus('error', 'socket error');
     };
   }
 
   sendBytes(bytes) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.attached) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.attached || !this.isOwner) return;
     for (const frame of encodeDataChunks(bytes)) {
       this.ws.send(frame);
     }
@@ -407,7 +566,7 @@ class ZukoWebApp {
       }
       if (!this.vt) return;
       const dim = this.vt.fitToContainer(this.stage);
-      if (dim.changed && this.ws && this.ws.readyState === WebSocket.OPEN && this.attached) {
+      if (dim.changed && this.ws && this.ws.readyState === WebSocket.OPEN && this.attached && this.isOwner) {
         this.ws.send(encodeResize(dim.cols, dim.rows, dim.pixelWidth, dim.pixelHeight));
       }
     };
@@ -418,7 +577,9 @@ class ZukoWebApp {
   }
 
   bindEvents() {
-    document.getElementById('btn-reconnect').addEventListener('click', () => this.connect());
+    document.getElementById('btn-reconnect').addEventListener('click', () => this.connect({ passive: false }));
+    document.getElementById('btn-takeover').addEventListener('click', () => this.requestTakeover());
+    document.getElementById('btn-banner-takeover').addEventListener('click', () => this.requestTakeover());
     const openPair = () => {
       this.pairError.hidden = true;
       if (!this.pairLabelInput.value) this.pairLabelInput.value = this.defaultDeviceLabel();
@@ -502,7 +663,8 @@ class ZukoWebApp {
       const txt = ev.clipboardData?.getData('text/plain');
       if (txt) {
         ev.preventDefault();
-        this.sendBytes(textEnc.encode(txt));
+        const safe = sanitizePasteText(txt);
+        if (safe) this.sendBytes(textEnc.encode(safe));
       }
     });
 
@@ -519,7 +681,8 @@ class ZukoWebApp {
       } else if (btn.dataset.action === 'paste') {
         try {
           const txt = await navigator.clipboard.readText();
-          if (txt) this.sendBytes(textEnc.encode(txt));
+          const safe = txt ? sanitizePasteText(txt) : '';
+          if (safe) this.sendBytes(textEnc.encode(safe));
         } catch {}
       } else if (btn.dataset.action === 'kbd') {
         if (document.activeElement === this.mobileInput) {
