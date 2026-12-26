@@ -130,7 +130,7 @@ test "desktop wire codec and pure-Blood JPEG test frame encoder" {
     att.push_u16_be(720u16)
     att.push_byte(15u8)
     let dec = decode_desktop_client_msg(att.view_of())?
-    assert dec == DesktopClientMsg.Attach { token: tok, max_width: 1280u16, max_height: 720u16, fps: 15u8 }
+    assert dec == DesktopClientMsg.Attach { token: tok, max_width: 1280u16, max_height: 720u16, fps: 15u8, want_h264: false }
 
     let mv = std.bytes.Bytes.new()
     mv.push_byte(DTAG_POINTER_MOVE)

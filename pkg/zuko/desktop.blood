@@ -16,18 +16,24 @@ import array, ctypes, fcntl, os, select, shutil, signal, socket, struct, subproc
 BACKEND = os.environ.get("ZUKO_DESKTOP_BACKEND", "auto")
 MAX_W = max(320, min(1920, int(os.environ.get("ZUKO_DESKTOP_MAX_W", "1280"))))
 MAX_H = max(240, min(1080, int(os.environ.get("ZUKO_DESKTOP_MAX_H", "720"))))
-FPS = max(1, min(30, int(os.environ.get("ZUKO_DESKTOP_FPS", "15"))))
+FPS = max(1, min(30, int(os.environ.get("ZUKO_DESKTOP_FPS", "20"))))
+WANT_H264 = os.environ.get("ZUKO_DESKTOP_H264", "0") == "1"
 RESTORE_PATH = os.environ.get("ZUKO_DESKTOP_RESTORE_PATH", "")
 
 stdout_lock = threading.Lock()
 
-def emit_frame(w, h, payload):
-    hdr = struct.pack(">HHI", w & 0xFFFF, h & 0xFFFF, len(payload))
+# Helper stdout frame: [kind: u8][w: u16 BE][h: u16 BE][len: u32 BE][payload]
+# kind: 0=status (h=0 info, h=1 err), 1=jpeg, 2=h264_delta, 3=h264_key
+def emit_pkt(kind, w, h, payload):
+    hdr = struct.pack(">BHHI", kind & 0xFF, w & 0xFFFF, h & 0xFFFF, len(payload))
     with stdout_lock:
         os.write(1, hdr + payload)
 
+def emit_frame(w, h, payload):
+    emit_pkt(1, w, h, payload)
+
 def emit_status(code, msg):
-    emit_frame(0, code, msg.encode("utf-8", "replace"))
+    emit_pkt(0, 0, code, msg.encode("utf-8", "replace"))
 
 def parse_jpeg_size(jpg):
     i = 2
@@ -453,6 +459,94 @@ class UInputDevice:
         except Exception:
             pass
 
+def gst_has_element(gst, elem):
+    prefix = gst[:-1]
+    insp = prefix + ["gst-inspect-1.0", elem]
+    try:
+        return subprocess.run(insp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except Exception:
+        return False
+
+def stream_h264_pipe(proc, w, h):
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    buf = bytearray()
+    SC = b"\\x00\\x00\\x00\\x01"
+
+    def flush_au(au_bytes):
+        if len(au_bytes) < 5:
+            return
+        # Check if AU contains an IDR slice (nal_type == 5) or SPS (nal_type == 7)
+        is_key = False
+        pos = 0
+        while True:
+            idx = au_bytes.find(SC, pos)
+            if idx < 0 or idx + 4 >= len(au_bytes):
+                break
+            nt = au_bytes[idx + 4] & 0x1F
+            if nt == 5 or nt == 7:
+                is_key = True
+                break
+            pos = idx + 4
+        emit_pkt(3 if is_key else 2, w, h, au_bytes)
+
+    def has_slice(data):
+        pos = 0
+        while True:
+            idx = data.find(SC, pos)
+            if idx < 0 or idx + 4 >= len(data):
+                return False
+            nt = data[idx + 4] & 0x1F
+            if nt in (1, 5):
+                return True
+            pos = idx + 4
+
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.004 if buf else 0.25)
+        if r:
+            try:
+                chunk = os.read(fd, 262144)
+            except BlockingIOError:
+                chunk = None
+            if chunk == b"":
+                if buf and has_slice(buf):
+                    flush_au(bytes(buf))
+                break
+            if chunk:
+                buf.extend(chunk)
+                # Split out any complete AU when a new AU boundary (SPS=7 or slice after slice) appears.
+                while True:
+                    first = buf.find(SC)
+                    if first < 0:
+                        buf.clear()
+                        break
+                    if first > 0:
+                        del buf[:first]
+                    # Walk NALs; once we see a slice (1 or 5), the NEXT start code begins the next AU.
+                    pos = 0
+                    seen_slice = False
+                    split_at = -1
+                    while True:
+                        idx = buf.find(SC, pos)
+                        if idx < 0 or idx + 4 >= len(buf):
+                            break
+                        nt = buf[idx + 4] & 0x1F
+                        if seen_slice:
+                            split_at = idx
+                            break
+                        if nt in (1, 5):
+                            seen_slice = True
+                        pos = idx + 4
+                    if split_at > 0:
+                        flush_au(bytes(buf[:split_at]))
+                        del buf[:split_at]
+                    else:
+                        break
+        elif buf and has_slice(buf):
+            # Pipe went quiet for 4ms after a complete slice -> flush immediately (0-frame lag on idle UI!)
+            flush_au(bytes(buf))
+            buf.clear()
+
 def run_gamescope():
     gst = find_gst_launch()
     if not gst:
@@ -463,10 +557,12 @@ def run_gamescope():
     except Exception:
         uinput = None
 
-    # Keep 16:9 friendly dimensions (even width/height)
     out_w = (MAX_W // 2) * 2
     out_h = (MAX_H // 2) * 2
-    emit_status(0, f"steam-gamescope:{out_w}x{out_h}")
+    use_va_post = gst_has_element(gst, "vapostproc")
+    use_h264 = WANT_H264 and gst_has_element(gst, "vah264enc") and gst_has_element(gst, "h264parse")
+    codec_tag = "h264-gpu" if use_h264 else ("jpeg-gpu" if use_va_post else "jpeg")
+    emit_status(0, f"steam-gamescope:{codec_tag}:{out_w}x{out_h}")
 
     def uinput_loop():
         if not uinput:
@@ -489,20 +585,41 @@ def run_gamescope():
 
     threading.Thread(target=uinput_loop, daemon=True).start()
 
-    args = gst + [
-        "-q",
-        "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
-        "video/x-raw,format=BGRx", "!",
-        "videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!",
-        "videoconvert", "!",
-        "jpegenc", "quality=72", "!", "fdsink", "fd=1", "sync=false",
-    ]
+    if use_h264:
+        scale_pipe = (
+            ["vapostproc", "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}"]
+            if use_va_post else
+            ["videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!", "videoconvert", "!", "video/x-raw,format=NV12"]
+        )
+        args = gst + [
+            "-q",
+            "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
+            "video/x-raw,format=BGRx", "!",
+            *scale_pipe, "!",
+            "vah264enc", "rate-control=cbr", "bitrate=2400", "key-int-max=30", "!",
+            "h264parse", "config-interval=-1", "!",
+            "video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline", "!",
+            "fdsink", "fd=1", "sync=false",
+        ]
+    else:
+        scale_pipe = (
+            ["vapostproc", "!", f"video/x-raw,format=I420,width={out_w},height={out_h}"]
+            if use_va_post else
+            ["videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!", "videoconvert"]
+        )
+        args = gst + [
+            "-q",
+            "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
+            "video/x-raw,format=BGRx", "!",
+            *scale_pipe, "!",
+            "jpegenc", "quality=55", "!", "fdsink", "fd=1", "sync=false",
+        ]
+
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        # Gentle 1px nudge right after startup so idle Steam screen paints an immediate frame.
         if uinput:
             def nudge():
-                time.sleep(0.25)
+                time.sleep(0.2)
                 try:
                     uinput._emit([(2, 0, 1)])
                     time.sleep(0.03)
@@ -510,7 +627,10 @@ def run_gamescope():
                 except Exception:
                     pass
             threading.Thread(target=nudge, daemon=True).start()
-        stream_mjpeg_pipe(proc, FPS)
+        if use_h264:
+            stream_h264_pipe(proc, out_w, out_h)
+        else:
+            stream_mjpeg_pipe(proc, FPS)
     finally:
         proc.terminate()
         if uinput:
@@ -832,10 +952,18 @@ pub fn render_test_desktop_jpeg(tick: u64, cursor_nx: u16, cursor_ny: u16, btn_d
     image.jpeg_encode_420(img, 75u32) catch { _ => [] }
 }
 
+pub struct PolledDesktopFrame {
+    pub kind: u8, // 1=jpeg, 2=h264_delta, 3=h264_key
+    pub width: u16,
+    pub height: u16,
+    pub bytes: Vec<u8>,
+}
+
 pub linear struct DesktopSession {
     pub proc: Vec<PosixPipeProc>,
     pub backend_name: str,
     pub info_dirty: bool,
+    pub want_h264: bool,
     pub width: u16,
     pub height: u16,
     pub fps: u8,
@@ -847,7 +975,8 @@ pub linear struct DesktopSession {
     pub cursor_nx: u16,
     pub cursor_ny: u16,
     pub btn_down: bool,
-    pub last_jpeg: Vec<u8>,
+    pub last_key_kind: u8,
+    pub last_key_bytes: Vec<u8>,
 }
 
 pub fn close_desktop_session(move ds: DesktopSession) needs { PosixPtySys } {
@@ -868,12 +997,13 @@ pub fn start_desktop_session(
     max_w: u16,
     max_h: u16,
     fps: u8,
+    want_h264: bool,
     first_viewer: u64,
 ) -> DesktopSession
     needs { PosixPtySys, std.sys.Fs, std.sys.Env } {
     let clamped_w: u16 = if max_w == 0u16 || max_w > 1920u16 { 1280u16 } else if max_w < 320u16 { 320u16 } else { max_w }
     let clamped_h: u16 = if max_h == 0u16 || max_h > 1080u16 { 720u16 } else if max_h < 240u16 { 240u16 } else { max_h }
-    let clamped_fps: u8 = if fps == 0u8 { 15u8 } else if fps > 30u8 { 30u8 } else { fps }
+    let clamped_fps: u8 = if fps == 0u8 { 20u8 } else if fps > 30u8 { 30u8 } else { fps }
     let viewers: Vec<u64> = [first_viewer]
 
     if backend_pref == "test" {
@@ -881,6 +1011,7 @@ pub fn start_desktop_session(
             proc: Vec.new(),
             backend_name: "test-pattern",
             info_dirty: false,
+            want_h264: false,
             width: 640u16,
             height: 360u16,
             fps: clamped_fps,
@@ -892,7 +1023,8 @@ pub fn start_desktop_session(
             cursor_nx: 32768u16,
             cursor_ny: 32768u16,
             btn_down: false,
-            last_jpeg: [],
+            last_key_kind: 0u8,
+            last_key_bytes: [],
         }
     }
 
@@ -909,6 +1041,7 @@ pub fn start_desktop_session(
         ("ZUKO_DESKTOP_MAX_W", "${clamped_w}"),
         ("ZUKO_DESKTOP_MAX_H", "${clamped_h}"),
         ("ZUKO_DESKTOP_FPS", "${clamped_fps}"),
+        ("ZUKO_DESKTOP_H264", if want_h264 { "1" } else { "0" }),
         ("ZUKO_DESKTOP_RESTORE_PATH", desktop_restore_token_path()),
     ]
     match try PosixPipeProc.spawn(py_path, "-u", helper_p, env_overlay) {
@@ -919,6 +1052,7 @@ pub fn start_desktop_session(
                 proc: move procs,
                 backend_name: backend_pref.clone(),
                 info_dirty: false,
+                want_h264,
                 width: clamped_w,
                 height: clamped_h,
                 fps: clamped_fps,
@@ -930,13 +1064,15 @@ pub fn start_desktop_session(
                 cursor_nx: 32768u16,
                 cursor_ny: 32768u16,
                 btn_down: false,
-                last_jpeg: [],
+                last_key_kind: 0u8,
+                last_key_bytes: [],
             }
         },
         .Err(_) => DesktopSession {
             proc: Vec.new(),
             backend_name: "test-pattern",
             info_dirty: false,
+            want_h264: false,
             width: 640u16,
             height: 360u16,
             fps: clamped_fps,
@@ -948,7 +1084,8 @@ pub fn start_desktop_session(
             cursor_nx: 32768u16,
             cursor_ny: 32768u16,
             btn_down: false,
-            last_jpeg: [],
+            last_key_kind: 0u8,
+            last_key_bytes: [],
         },
     }
 }
@@ -1004,58 +1141,83 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs
     }
 }
 
-/// Polls one frame (or status update) from `DesktopSession` without blocking.
-/// Returns `.Some((w, h, jpeg_bytes))` when a new JPEG frame is ready.
-pub fn desktop_poll_frame(mut ds: DesktopSession, now_ms: u64) -> Option<(u16, u16, Vec<u8>)>
+/// Polls frames (JPEG or H.264 Access Units) from `DesktopSession` without blocking.
+/// For JPEG, collapses backlog to the latest frame; for H.264, preserves frame order so delta
+/// frames decode cleanly without corruption.
+pub fn desktop_poll_frames(mut ds: DesktopSession, now_ms: u64) -> Vec<PolledDesktopFrame>
     needs { PosixPtySys } {
+    let out: Vec<PolledDesktopFrame> = Vec.new()
     if ds.test_mode {
         let interval_ms = 1000u64 / (if ds.fps == 0u8 { 10u64 } else { ds.fps.to_u64() })
         if ds.last_test_ms != 0u64 && now_ms < ds.last_test_ms + interval_ms {
-            return .None
+            return out
         }
         ds.last_test_ms = now_ms
         ds.test_tick += 1u64
         let jpg = render_test_desktop_jpeg(ds.test_tick, ds.cursor_nx, ds.cursor_ny, ds.btn_down)
-        ds.last_jpeg = jpg.clone()
-        return .Some((640u16, 360u16, move jpg))
+        ds.last_key_kind = 1u8
+        ds.last_key_bytes = jpg.clone()
+        out.push(PolledDesktopFrame { kind: 1u8, width: 640u16, height: 360u16, bytes: move jpg })
+        return out
     }
 
     let helper_eof: bool = false
     if !ds.proc.is_empty() {
-        let _ = try ds.proc[0u64].read_nonblock(mut ds.rx_buf)
+        let reads: u64 = 0u64
+        while reads < 8u64 && ds.rx_buf.len() < 1_048_576u64 {
+            reads += 1u64
+            match try ds.proc[0u64].read_nonblock(mut ds.rx_buf) {
+                .Ok(0u64) => { helper_eof = true; break },
+                .Ok(_) => (),
+                .Err(_) => break,
+            }
+        }
         if ds.proc[0u64].eof { helper_eof = true }
     }
 
-    let latest_frame: Option<(u16, u16, Vec<u8>)> = .None
-    while ds.rx_buf.len() >= 8u64 {
+    let latest_jpeg: Option<PolledDesktopFrame> = .None
+    while ds.rx_buf.len() >= 9u64 {
         let v = ds.rx_buf.view_of()
-        let w: u16 = (v[0u64].to_u16() << 8u16) | v[1u64].to_u16()
-        let h: u16 = (v[2u64].to_u16() << 8u16) | v[3u64].to_u16()
-        let plen: u64 = (v[4u64].to_u64() << 24u64)
-            | (v[5u64].to_u64() << 16u64)
-            | (v[6u64].to_u64() << 8u64)
-            | v[7u64].to_u64()
+        let kind: u8 = v[0u64]
+        let w: u16 = (v[1u64].to_u16() << 8u16) | v[2u64].to_u16()
+        let h: u16 = (v[3u64].to_u16() << 8u16) | v[4u64].to_u16()
+        let plen: u64 = (v[5u64].to_u64() << 24u64)
+            | (v[6u64].to_u64() << 16u64)
+            | (v[7u64].to_u64() << 8u64)
+            | v[8u64].to_u64()
         if plen > 4_194_304u64 {
             ds.rx_buf.clear()
             break
         }
-        if ds.rx_buf.len() < 8u64 + plen { break }
-        if w == 0u16 {
-            let msg = std.text.from_utf8_slice(v[8u64..8u64 + plen]) catch { std.Malformed { .. } => "" }
+        if ds.rx_buf.len() < 9u64 + plen { break }
+        if kind == 0u8 {
+            let msg = std.text.from_utf8_slice(v[9u64..9u64 + plen]) catch { std.Malformed { .. } => "" }
             if h == 0u16 && !msg.is_empty() {
                 ds.backend_name = msg
                 ds.info_dirty = true
             }
-            consume_bytes(mut ds.rx_buf, 8u64 + plen)
+            consume_bytes(mut ds.rx_buf, 9u64 + plen)
         } else {
-            let jpg: Vec<u8> = Vec.with_capacity<u8>(plen)
-            for i in 0u64..plen { jpg.push(v[8u64 + i]) }
-            consume_bytes(mut ds.rx_buf, 8u64 + plen)
+            let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+            for i in 0u64..plen { payload.push(v[9u64 + i]) }
+            consume_bytes(mut ds.rx_buf, 9u64 + plen)
             ds.width = w
             ds.height = h
-            ds.last_jpeg = jpg.clone()
-            latest_frame = .Some((w, h, move jpg))
+            if kind == 1u8 {
+                ds.last_key_kind = 1u8
+                ds.last_key_bytes = payload.clone()
+                latest_jpeg = .Some(PolledDesktopFrame { kind: 1u8, width: w, height: h, bytes: move payload })
+            } else if kind == 2u8 || kind == 3u8 {
+                if kind == 3u8 {
+                    ds.last_key_kind = 3u8
+                    ds.last_key_bytes = payload.clone()
+                }
+                out.push(PolledDesktopFrame { kind, width: w, height: h, bytes: move payload })
+            }
         }
+    }
+    if latest_jpeg is .Some(jf) {
+        out.push(move jf)
     }
 
     if helper_eof {
@@ -1065,9 +1227,10 @@ pub fn desktop_poll_frame(mut ds: DesktopSession, now_ms: u64) -> Option<(u16, u
         }
         ds.test_mode = true
         ds.backend_name = "test-pattern (fallback)"
+        ds.info_dirty = true
         ds.width = 640u16
         ds.height = 360u16
     }
 
-    latest_frame
+    out
 }

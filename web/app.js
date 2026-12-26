@@ -14,6 +14,7 @@ const TAG_DATA_CHUNK = 0x12;
 const DTAG_INFO = 0x20;
 const DTAG_FRAME_JPEG = 0x21;
 const DTAG_STATUS = 0x22;
+const DTAG_FRAME_H264 = 0x23;
 const DTAG_ATTACH = 0x30;
 const DTAG_POINTER_MOVE = 0x31;
 const DTAG_POINTER_BTN = 0x32;
@@ -130,14 +131,15 @@ function encodeResize(cols, rows, pxW, pxH) {
   return encodeFrame(TAG_RESIZE, payload);
 }
 
-function encodeDesktopAttach(token16, maxW, maxH, fps) {
-  const out = new Uint8Array(22);
+function encodeDesktopAttach(token16, maxW, maxH, fps, wantH264) {
+  const out = new Uint8Array(23);
   out[0] = DTAG_ATTACH;
   out.set(token16, 1);
   const dv = new DataView(out.buffer);
   dv.setUint16(17, maxW, false);
   dv.setUint16(19, maxH, false);
   out[21] = fps;
+  out[22] = wantH264 ? 1 : 0;
   return out;
 }
 
@@ -241,6 +243,7 @@ class ZukoWebApp {
     this.titleEl = document.getElementById('term-title');
     this.overlay = document.getElementById('overlay-banner');
     this.overlayMsg = document.getElementById('overlay-message');
+    this.lanBtn = document.getElementById('btn-lan');
     this.pairBtn = document.getElementById('btn-pair');
     this.takeoverBtn = document.getElementById('btn-takeover');
     this.readonlyBanner = document.getElementById('readonly-banner');
@@ -269,6 +272,9 @@ class ZukoWebApp {
     this.deskWs = null;
     this.deskSeq = 0;
     this.deskRendering = false;
+    this.h264Decoder = null;
+    this.h264NeedKey = true;
+    this.h264Ts = 0;
     this.deskRect = { x: 0, y: 0, w: 1, h: 1 };
     this.deskCursor = { nx: 32768, ny: 32768 };
     this.deskInputMode = 'pad'; // 'pad' | 'steam' | 'touch'
@@ -344,18 +350,27 @@ class ZukoWebApp {
 
     await this.fetchHostInfo();
 
-    // Auto-handle QR code fragment `#pair=<code>` and immediately scrub it from the address bar.
+    // Auto-handle `#pair=<code>` OR `#token=<32hex>&mode=desktop` (seamless LAN handoff) and scrub hash.
     const hash = location.hash || '';
-    const match = hash.match(/pair=([a-zA-Z0-9-]+)/);
-    if (match) {
+    const pairMatch = hash.match(/pair=([a-zA-Z0-9-]+)/);
+    if (pairMatch) {
       history.replaceState(null, '', location.pathname + location.search);
-      this.pairCodeInput.value = match[1];
-      await this.submitPairing(match[1], this.defaultDeviceLabel());
+      this.pairCodeInput.value = pairMatch[1];
+      await this.submitPairing(pairMatch[1], this.defaultDeviceLabel());
       return;
+    }
+    const tokMatch = hash.match(/token=([0-9a-f]{32})/i);
+    const modeMatch = hash.match(/mode=(desktop|term)/i);
+    if (tokMatch) {
+      history.replaceState(null, '', location.pathname + location.search);
+      this.saveToken(hexToBytes(tokMatch[1].toLowerCase()));
     }
 
     if (this.getSavedToken()) {
       this.connect();
+      if (modeMatch && modeMatch[1].toLowerCase() === 'desktop') {
+        this.setMode('desktop');
+      }
     } else {
       this.setStatus('disconnected', 'unpaired');
       this.showOverlay('Scan a Zuko QR code or enter a pairing code to connect.');
@@ -375,8 +390,25 @@ class ZukoWebApp {
       if (resp.ok) {
         this.hostInfo = await resp.json();
         if (this.hostInfo.label) this.titleEl.textContent = this.hostInfo.label;
+        this.updateLanButton();
       }
     } catch {}
+  }
+
+  updateLanButton() {
+    if (!this.lanBtn || !this.hostInfo) return;
+    const isRemote = location.protocol === 'https:';
+    if (isRemote && this.hostInfo.lan_url) {
+      this.lanBtn.textContent = 'LAN';
+      this.lanBtn.dataset.targetUrl = this.hostInfo.lan_url;
+      this.lanBtn.hidden = false;
+    } else if (!isRemote && this.hostInfo.remote_url && this.hostInfo.remote_url.startsWith('https://')) {
+      this.lanBtn.textContent = 'Remote';
+      this.lanBtn.dataset.targetUrl = this.hostInfo.remote_url;
+      this.lanBtn.hidden = false;
+    } else {
+      this.lanBtn.hidden = true;
+    }
   }
 
   async submitPairing(code, label) {
@@ -704,8 +736,60 @@ class ZukoWebApp {
     }
   }
 
+  closeH264Decoder() {
+    if (this.h264Decoder) {
+      try { this.h264Decoder.close(); } catch {}
+      this.h264Decoder = null;
+    }
+    this.h264NeedKey = true;
+  }
+
+  drawDesktopImage(img, iw, ih) {
+    const rect = this.deskVideoWrap.getBoundingClientRect();
+    const sw = Math.max(120, Math.floor(rect.width));
+    const sh = Math.max(80, Math.floor(rect.height));
+    const scale = Math.min(sw / iw, sh / ih);
+    const dw = Math.floor(iw * scale);
+    const dh = Math.floor(ih * scale);
+    const dx = Math.floor((sw - dw) / 2);
+    const dy = Math.floor((sh - dh) / 2);
+    this.deskRect = { x: dx, y: dy, w: Math.max(1, dw), h: Math.max(1, dh) };
+    this.deskCtx.fillStyle = '#000000';
+    this.deskCtx.fillRect(0, 0, sw, sh);
+    this.deskCtx.drawImage(img, dx, dy, dw, dh);
+    this.updateDeskCursorVisual();
+    if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
+  }
+
+  ensureH264Decoder() {
+    if (this.h264Decoder && this.h264Decoder.state !== 'closed') return this.h264Decoder;
+    if (typeof VideoDecoder === 'undefined') return null;
+    this.h264NeedKey = true;
+    const dec = new VideoDecoder({
+      output: (frame) => {
+        try {
+          this.drawDesktopImage(frame, frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight);
+        } finally {
+          frame.close();
+        }
+      },
+      error: () => {
+        this.closeH264Decoder();
+        this.sendDesk(new Uint8Array([DTAG_KEYFRAME]));
+      },
+    });
+    dec.configure({
+      codec: 'avc1.42c01f',
+      optimizeForLatency: true,
+      hardwareAcceleration: 'prefer-hardware',
+    });
+    this.h264Decoder = dec;
+    return dec;
+  }
+
   disconnectDesktop() {
     this.deskSeq++;
+    this.closeH264Decoder();
     if (this.deskWs) {
       this.deskWs.onclose = null;
       this.deskWs.close();
@@ -752,7 +836,8 @@ class ZukoWebApp {
       const narrow = window.innerWidth < 700;
       const maxW = narrow ? 960 : 1280;
       const maxH = narrow ? 540 : 720;
-      ws.send(encodeDesktopAttach(token, maxW, maxH, 15));
+      const wantH264 = typeof VideoDecoder !== 'undefined';
+      ws.send(encodeDesktopAttach(token, maxW, maxH, 24, wantH264));
     };
 
     ws.onmessage = async (ev) => {
@@ -781,27 +866,31 @@ class ZukoWebApp {
         } else if (msg) {
           this.deskHud.textContent = msg;
         }
+      } else if (tag === DTAG_FRAME_H264 && buf.length > 6) {
+        const isKey = (buf[1] & 1) !== 0;
+        const dec = this.ensureH264Decoder();
+        if (!dec) return;
+        if (this.h264NeedKey && !isKey) return;
+        if (!isKey && dec.decodeQueueSize > 2) return;
+        this.h264NeedKey = false;
+        this.h264Ts += 33333;
+        try {
+          dec.decode(new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: this.h264Ts,
+            data: buf.subarray(6),
+          }));
+        } catch {
+          this.closeH264Decoder();
+        }
       } else if (tag === DTAG_FRAME_JPEG && buf.length > 9) {
         if (this.deskRendering) return;
         this.deskRendering = true;
         try {
           const blob = new Blob([buf.subarray(9)], { type: 'image/jpeg' });
           const bmp = await createImageBitmap(blob);
-          const rect = this.deskVideoWrap.getBoundingClientRect();
-          const sw = Math.max(120, Math.floor(rect.width));
-          const sh = Math.max(80, Math.floor(rect.height));
-          const scale = Math.min(sw / bmp.width, sh / bmp.height);
-          const dw = Math.floor(bmp.width * scale);
-          const dh = Math.floor(bmp.height * scale);
-          const dx = Math.floor((sw - dw) / 2);
-          const dy = Math.floor((sh - dh) / 2);
-          this.deskRect = { x: dx, y: dy, w: Math.max(1, dw), h: Math.max(1, dh) };
-          this.deskCtx.fillStyle = '#000000';
-          this.deskCtx.fillRect(0, 0, sw, sh);
-          this.deskCtx.drawImage(bmp, dx, dy, dw, dh);
+          this.drawDesktopImage(bmp, bmp.width, bmp.height);
           bmp.close();
-          this.updateDeskCursorVisual();
-          if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
         } catch {}
         this.deskRendering = false;
       }
@@ -859,6 +948,15 @@ class ZukoWebApp {
   bindEvents() {
     this.modeTermBtn.addEventListener('click', () => this.setMode('term'));
     this.modeDeskBtn.addEventListener('click', () => this.setMode('desktop'));
+    if (this.lanBtn) {
+      this.lanBtn.addEventListener('click', () => {
+        const base = this.lanBtn.dataset.targetUrl;
+        if (!base) return;
+        const tok = this.getSavedToken();
+        const frag = tok ? `#token=${bytesToHex(tok)}&mode=${this.mode}` : '';
+        location.href = `${base}/${frag}`;
+      });
+    }
     document.getElementById('btn-reconnect').addEventListener('click', () => {
       if (this.mode === 'desktop') this.connectDesktop();
       else this.connect({ passive: false });

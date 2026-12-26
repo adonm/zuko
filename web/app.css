@@ -221,6 +221,13 @@ p, li {
   font-weight: 600;
 }
 
+.btn-lan {
+  background: transparent;
+  color: var(--ok);
+  border-color: var(--ok);
+  font-weight: 600;
+}
+
 .btn-danger {
   background: transparent;
   color: var(--err);

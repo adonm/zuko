@@ -313,6 +313,7 @@ pub fn run_bridge_session(
 
     let last_ping_ms: u64 = now_ms()
     let target_addr = std.sys.SocketAddr.localhost(target_port)
+    let prev_busy: bool = false
 
     while !stop.is_cancelled() {
         let cur_ms = now_ms()
@@ -322,87 +323,97 @@ pub fn run_bridge_session(
             last_ping_ms = cur_ms
         }
 
-        // Poll bridge WebSocket briefly (5ms) so we interleave smoothly with local TCP sockets.
-        let poll_dl = http.read_deadline(std.sys.Clock.now(), 5u64)
-        let ev_res = try ws.next_event(poll_dl)
-        match move ev_res {
-            .Ok(.Some(ev)) => {
-                match move ev {
-                    http.WsEvent.Message(http.WsMessage.Text(txt)) => {
-                        let ctrl = decode_server_control(txt) catch { _ => ServerControl.Unknown { kind: "" } }
-                        match move ctrl {
-                            ServerControl.Open { conn, sni, .. } => {
-                                let matched = resolve_route_for_sni(sni, identity.hostname)
-                                let ok_route = match matched {
-                                    .Some(r) => r == route_name,
-                                    .None => false,
-                                }
-                                if !ok_route {
-                                    let _ = try ws.send_text(encode_reset(conn, "unknown_route"), io_deadline)
-                                } else if conns.len() >= 64u64 {
-                                    let _ = try ws.send_text(encode_reset(conn, "too_many_connections"), io_deadline)
-                                } else {
-                                    let seed = random_seed32()?
-                                    let hs = tls_srv.handshake(seed)
-                                    conns.push(BridgeConn {
-                                        id: conn,
-                                        tls_state: ConnTls.Handshaking { hs },
-                                        upstream: .None,
-                                        rx_cipher: std.bytes.Bytes.new(),
-                                        tx_cipher: std.bytes.Bytes.new(),
-                                        tx_plain: std.bytes.Bytes.new(),
-                                        peer_eof: false,
-                                        local_eof: false,
-                                    })
-                                }
-                            },
-                            ServerControl.Ping { time_sent } => {
-                                let _ = try ws.send_text(encode_pong(time_sent), io_deadline)
-                            },
-                            ServerControl.Drain { .. } => break,
-                            ServerControl.End { conn } => {
-                                for i in 0u64..conns.len() {
-                                    if conns[i].id == conn {
-                                        conns[i].peer_eof = true
+        // Keep latency low: 0ms poll when busy, 1ms when connections are active, 5ms when idle.
+        let poll_ms: u64 = if prev_busy { 0u64 } else if !conns.is_empty() { 1u64 } else { 5u64 }
+        let did_work: bool = false
+        let ev_count: u64 = 0u64
+        while ev_count < 8u64 {
+            let slice_ms: u64 = if ev_count == 0u64 { poll_ms } else { 0u64 }
+            let poll_dl = http.read_deadline(std.sys.Clock.now(), slice_ms)
+            let ev_res = try ws.next_event(poll_dl)
+            let stop_bridge: bool = false
+            match move ev_res {
+                .Ok(.Some(ev)) => {
+                    did_work = true
+                    ev_count += 1u64
+                    match move ev {
+                        http.WsEvent.Message(http.WsMessage.Text(txt)) => {
+                            let ctrl = decode_server_control(txt) catch { _ => ServerControl.Unknown { kind: "" } }
+                            match move ctrl {
+                                ServerControl.Open { conn, sni, .. } => {
+                                    let matched = resolve_route_for_sni(sni, identity.hostname)
+                                    let ok_route = match matched {
+                                        .Some(r) => r == route_name,
+                                        .None => false,
                                     }
-                                }
-                            },
-                            ServerControl.Reset { conn, .. } => {
-                                let idx_opt: Option<u64> = .None
-                                for i in 0u64..conns.len() {
-                                    if conns[i].id == conn { idx_opt = .Some(i); break }
-                                }
-                                if idx_opt is .Some(idx) {
-                                    let last = conns.len() - 1u64
-                                    let last_item = conns.pop() catch { NotFound { .. } => continue }
-                                    if idx < last {
-                                        let removed = std.mem.replace(mut conns[idx], move last_item)
-                                        close_bridge_conn(move removed)
+                                    if !ok_route {
+                                        let _ = try ws.send_text(encode_reset(conn, "unknown_route"), io_deadline)
+                                    } else if conns.len() >= 64u64 {
+                                        let _ = try ws.send_text(encode_reset(conn, "too_many_connections"), io_deadline)
                                     } else {
-                                        close_bridge_conn(move last_item)
+                                        let seed = random_seed32()?
+                                        let hs = tls_srv.handshake(seed)
+                                        conns.push(BridgeConn {
+                                            id: conn,
+                                            tls_state: ConnTls.Handshaking { hs },
+                                            upstream: .None,
+                                            rx_cipher: std.bytes.Bytes.new(),
+                                            tx_cipher: std.bytes.Bytes.new(),
+                                            tx_plain: std.bytes.Bytes.new(),
+                                            peer_eof: false,
+                                            local_eof: false,
+                                        })
                                     }
-                                }
-                            },
-                            _ => (),
-                        }
-                    },
-                    http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
-                        let cid = decode_data_frame_id(bin.view_of()) catch { _ => continue }
-                        let payload = bin.view_of()[4u64..bin.len()]
-                        for i in 0u64..conns.len() {
-                            if conns[i].id == cid {
-                                conns[i].rx_cipher.push_bytes(payload)
-                                break
+                                },
+                                ServerControl.Ping { time_sent } => {
+                                    let _ = try ws.send_text(encode_pong(time_sent), io_deadline)
+                                },
+                                ServerControl.Drain { .. } => { stop_bridge = true },
+                                ServerControl.End { conn } => {
+                                    for i in 0u64..conns.len() {
+                                        if conns[i].id == conn {
+                                            conns[i].peer_eof = true
+                                        }
+                                    }
+                                },
+                                ServerControl.Reset { conn, .. } => {
+                                    let idx_opt: Option<u64> = .None
+                                    for i in 0u64..conns.len() {
+                                        if conns[i].id == conn { idx_opt = .Some(i); break }
+                                    }
+                                    if idx_opt is .Some(idx) {
+                                        let last = conns.len() - 1u64
+                                        let last_item = conns.pop() catch { NotFound { .. } => continue }
+                                        if idx < last {
+                                            let removed = std.mem.replace(mut conns[idx], move last_item)
+                                            close_bridge_conn(move removed)
+                                        } else {
+                                            close_bridge_conn(move last_item)
+                                        }
+                                    }
+                                },
+                                _ => (),
                             }
-                        }
-                    },
-                    http.WsEvent.Closed(_) => break,
-                    _ => (),
-                }
-            },
-            .Ok(.None) => (),
-            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
-            .Err(_) => break,
+                        },
+                        http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
+                            let cid = decode_data_frame_id(bin.view_of()) catch { _ => continue }
+                            let payload = bin.view_of()[4u64..bin.len()]
+                            for i in 0u64..conns.len() {
+                                if conns[i].id == cid {
+                                    conns[i].rx_cipher.push_bytes(payload)
+                                    break
+                                }
+                            }
+                        },
+                        http.WsEvent.Closed(_) => { stop_bridge = true },
+                        _ => (),
+                    }
+                },
+                .Ok(.None) => break,
+                .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => break,
+                .Err(_) => { stop_bridge = true },
+            }
+            if stop_bridge { return }
         }
 
         // Step TLS handshakes, decrypt incoming data, write to local TCP, and read local TCP back.
@@ -488,16 +499,20 @@ pub fn run_bridge_session(
                 }
             }
 
-            // Read upstream local TCP responses and encrypt via TLS Session.seal.
+            // Read upstream local TCP responses (drain up to 128 KiB per tick) and encrypt via TLS Session.seal.
             if !drop_conn && !conns[i].local_eof {
                 let upstream_data = std.bytes.Bytes.new()
                 if conns[i].upstream is .Some(fd) {
-                    let r = try std.sys.Net.recv_upto(fd, mut upstream_data, 16384u64)
-                    match r {
-                        .Ok(0u64) => { conns[i].local_eof = true },
-                        .Ok(_) => (),
-                        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
-                        .Err(_) => { drop_conn = true },
+                    let reads: u64 = 0u64
+                    while reads < 8u64 && upstream_data.len() < 131_072u64 {
+                        reads += 1u64
+                        let r = try std.sys.Net.recv_upto(fd, mut upstream_data, 32768u64)
+                        match r {
+                            .Ok(0u64) => { conns[i].local_eof = true; break },
+                            .Ok(_) => { did_work = true },
+                            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break,
+                            .Err(_) => { drop_conn = true; break },
+                        }
                     }
                 }
                 if !upstream_data.is_empty() {
@@ -518,6 +533,7 @@ pub fn run_bridge_session(
 
             // Flush encrypted ciphertext back to OpenTunnel WebSocket.
             if !conns[i].tx_cipher.is_empty() {
+                did_work = true
                 let flush_res = try send_cipher_chunks(mut ws, cid, mut conns[i].tx_cipher, io_deadline)
                 if flush_res is .Err(_) { return }
             }
@@ -549,5 +565,6 @@ pub fn run_bridge_session(
                 i += 1u64
             }
         }
+        prev_busy = did_work
     }
 }

@@ -22,6 +22,7 @@ pub const TAG_DATA_CHUNK: u8 = 0x12u8
 pub const DTAG_INFO: u8 = 0x20u8
 pub const DTAG_FRAME_JPEG: u8 = 0x21u8
 pub const DTAG_STATUS: u8 = 0x22u8
+pub const DTAG_FRAME_H264: u8 = 0x23u8
 pub const DTAG_ATTACH: u8 = 0x30u8
 pub const DTAG_POINTER_MOVE: u8 = 0x31u8
 pub const DTAG_POINTER_BTN: u8 = 0x32u8
@@ -468,7 +469,7 @@ pub fn strip_trailing_slash(s: str) -> str {
 /// Decoded client-to-host message on `/ws/desktop`.
 @derive(Eq, Show)
 pub enum DesktopClientMsg {
-    Attach { token: [u8; 16], max_width: u16, max_height: u16, fps: u8 },
+    Attach { token: [u8; 16], max_width: u16, max_height: u16, fps: u8, want_h264: bool },
     PointerMove { nx: u16, ny: u16 },
     PointerButton { nx: u16, ny: u16, button: u8, pressed: bool },
     PointerScroll { dx: i16, dy: i16 },
@@ -494,12 +495,16 @@ pub fn decode_desktop_client_msg(buf: [u8]) -> DesktopClientMsg fails { WireErro
     if buf.len < 1u64 { fail WireError.Incomplete }
     let tag = buf[0u64]
     if tag == DTAG_ATTACH {
-        if buf.len != 22u64 { fail WireError.MalformedFrame { why: "DESKTOP_ATTACH must be 22 bytes" } }
+        if buf.len != 22u64 && buf.len != 23u64 {
+            fail WireError.MalformedFrame { why: "DESKTOP_ATTACH must be 22 or 23 bytes" }
+        }
+        let want_h264 = if buf.len == 23u64 { (buf[22u64] & 1u8) != 0u8 } else { false }
         DesktopClientMsg.Attach {
             token: read_16(buf, 1u64),
             max_width: read_u16_be(buf, 17u64),
             max_height: read_u16_be(buf, 19u64),
             fps: buf[21u64],
+            want_h264,
         }
     } else if tag == DTAG_POINTER_MOVE {
         if buf.len != 5u64 { fail WireError.MalformedFrame { why: "POINTER_MOVE must be 5 bytes" } }
@@ -551,5 +556,15 @@ pub fn encode_desktop_jpeg_frame(x: u16, y: u16, w: u16, h: u16, jpeg: [u8]) -> 
     out.push_u16_be(w)
     out.push_u16_be(h)
     out.push_bytes(jpeg)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_desktop_h264_frame(keyframe: bool, w: u16, h: u16, au: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64 + au.len)
+    out.push_byte(DTAG_FRAME_H264)
+    out.push_byte(if keyframe { 1u8 } else { 0u8 })
+    out.push_u16_be(w)
+    out.push_u16_be(h)
+    out.push_bytes(au)
     std.bytes.Bytes.into_vec(move out)
 }

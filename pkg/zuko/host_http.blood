@@ -33,6 +33,8 @@ pub struct HostInfoJson {
     pub version: str = "0.2.0",
     pub protocol: str = "zuko/3",
     pub desktop: bool = true,
+    pub lan_url: str = "",
+    pub remote_url: str = "",
 }
 
 @derive(std.Json, Eq, Show)
@@ -304,6 +306,35 @@ pub fn http_text(status: u16, reason: str, msg: str) -> Vec<u8> {
 
 pub fn http_json(status: u16, reason: str, json_body: str) -> Vec<u8> {
     build_http_response(status, reason, "application/json", "no-store", std.bytes.of_str(json_body).view_of())
+}
+
+/// Detects the host's primary RFC1918 LAN IPv4 address from `/proc/net/fib_trie` (Linux).
+pub fn detect_lan_ipv4() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/net/fib_trie") catch { _ => return .None }
+    let lines = text.split("\n")
+    let fallback: Option<str> = .None
+    for i in 1u64..lines.len() {
+        if lines[i].contains("/32 host LOCAL") {
+            let prev = lines[i - 1u64].trim()
+            if prev.starts_with("|-- ") {
+                let ip = prev[4u64..prev.len()].trim()
+                if ip.starts_with("192.168.") {
+                    return .Some(ip.clone())
+                }
+                if (ip.starts_with("10.") && !ip.starts_with("10.88.") && !ip.starts_with("10.89."))
+                    || (ip.starts_with("172.") && !ip.starts_with("172.17.")) {
+                    if fallback is .None { fallback = .Some(ip.clone()) }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+pub fn http_ping_cors() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(220u64)
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n{\"ok\":true}")
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn build_ws_upgrade_response(client_key: str) -> Option<Vec<u8>> {

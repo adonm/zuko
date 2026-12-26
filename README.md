@@ -35,9 +35,10 @@ blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release 
 ```sh
 ./zuko host                     # provisions/reuses ~/.local/share/opentunnel/zuko
                                 # serves https://zuko.<id>.opentunnel.xyz
+                                # AND direct LAN http://<lan-ip>:7654 simultaneously
 ```
 
-Or run locally on loopback:
+Or run locally only without OpenTunnel:
 
 ```sh
 ./zuko host --local --port 7654 --web-dir ./web
@@ -78,7 +79,8 @@ This prints a one-time pairing URL (`https://zuko.<id>.opentunnel.xyz/#pair=<adj
 - **Explicit resize/writer ownership:** Passive auto-reconnects join read-only when another client owns the session (preventing a waking phone from shrinking a laptop's terminal), with an explicit **Take Over** button in the Web PWA or keystroke takeover in the CLI.
 - **Hardened WebSocket upgrades:** Browser upgrades enforce strict same-origin `Origin` checks (`403` on mismatch) and single-use, 30-second, purpose-bound tickets minted via `POST /api/ticket`.
 - **Control priority, centralized VT queries & safe paste:** Control frames (`RESIZE`, `PING`/`PONG`, `OWNERSHIP`, `ERROR`) flush ahead of bounded 2 MiB output buffers; the host `pkg/vt` mirror answers terminal queries (DSR/DA1) centrally; and paste / `zuko send` strips ESC, C0/C1 controls, and Unicode BiDi overrides by default.
-- **Live Steam / Wayland / X11 desktop sharing (`/ws/desktop`):** Toggle **Term | Desktop** in the Web PWA to stream live JPEG frames over a purpose-bound `desktop` WebSocket ticket. Auto-detects Steam Game Mode / Gamescope (`pipewiresrc target-object=gamescope` + `/dev/uinput` virtual pointer/keyboard), Wayland desktops (`xdg-desktop-portal` `RemoteDesktop` + `ScreenCast` with persistent `restore_token` + PipeWire `gst-launch-1.0`), X11/Xwayland (`ffmpeg -f x11grab` + `libXtst`), or pure-Blood `pkg/image` `test` fallback (`--desktop-backend auto|gamescope|portal|x11|test`, `--desktop-fps 1..30`). Capture starts on demand for the first viewer and stops automatically when the last viewer leaves.
+- **Live Steam / Wayland / X11 desktop sharing (`/ws/desktop`):** Toggle **Term | Desktop** in the Web PWA to stream live desktop frames over a purpose-bound `desktop` WebSocket ticket. Negotiates GPU hardware **H.264** (`vapostproc` + `vah264enc` -> browser `WebCodecs` `VideoDecoder` over HTTPS/OpenTunnel) or GPU-scaled fast **JPEG** (`vapostproc` + `jpegenc` over plain-HTTP LAN / fallback). Auto-detects Steam Game Mode / Gamescope (`pipewiresrc target-object=gamescope` + `/dev/uinput` virtual pointer/keyboard), Wayland desktops (`xdg-desktop-portal` `RemoteDesktop` + `ScreenCast` with persistent `restore_token` + PipeWire `gst-launch-1.0`), X11/Xwayland (`ffmpeg -f x11grab` + `libXtst`), or pure-Blood `pkg/image` `test` fallback (`--desktop-backend auto|gamescope|portal|x11|test`, `--desktop-fps 1..30`). Capture starts on demand for the first viewer and stops automatically when the last viewer leaves.
+- **Automatic LAN fast-path:** `zuko host` binds `0.0.0.0:7654` alongside OpenTunnel and advertises both `lan_url` and `remote_url` via `/api/info` (with CORS `GET /api/ping`). The CLI probes `lan_url` automatically and switches to direct LAN when reachable; the Web PWA offers a one-tap **LAN / Remote** switcher that hands off your paired token seamlessly without re-pairing.
 
 ## License
 

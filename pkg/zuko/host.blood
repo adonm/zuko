@@ -184,6 +184,8 @@ priv fn handle_http_client(
     mut client: ClientConn,
     host_id: str,
     label: str,
+    lan_url: str,
+    remote_url: str,
     web_dir: str,
     auth_path: str,
     shares_path: str,
@@ -254,10 +256,20 @@ priv fn handle_http_client(
         return
     }
 
+    if req.method == "GET" && base_path == "/api/ping" {
+        let resp = http_ping_cors()
+        client.ctrl_tx.push_bytes(resp.view_of())
+        client.close_after_tx = true
+        consume_bytes(mut client.rx, hend)
+        return
+    }
+
     if req.method == "GET" && base_path == "/api/info" {
         let resp = http_json(200u16, "OK", std.json.encode<HostInfoJson>(HostInfoJson {
             host_id: host_id.clone(),
             label: label.clone(),
+            lan_url: lan_url.clone(),
+            remote_url: remote_url.clone(),
         }))
         client.ctrl_tx.push_bytes(resp.view_of())
         client.close_after_tx = true
@@ -517,7 +529,7 @@ priv fn handle_desktop_ws(
                     http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
                 } else if frame.opcode == http.WS_OPCODE_BINARY {
                     match try decode_desktop_client_msg(frame.payload.view_of()) {
-                        .Ok(DesktopClientMsg.Attach { token, max_width, max_height, fps }) => {
+                        .Ok(DesktopClientMsg.Attach { token, max_width, max_height, fps, want_h264 }) => {
                             let thex = token_to_hex(token)
                             if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket.clone(), thex) {
                                 let err_p = encode_desktop_status(1u8, "client token not authorized")
@@ -529,7 +541,7 @@ priv fn handle_desktop_ws(
                             cur_att = true
                             let eff_fps: u8 = if fps > 0u8 && fps <= 30u8 { fps } else { cfg.desktop_fps }
                             if desktop.is_empty() {
-                                let ds = start_desktop_session(cfg.desktop_backend, max_width, max_height, eff_fps, cid)
+                                let ds = start_desktop_session(cfg.desktop_backend, max_width, max_height, eff_fps, want_h264, cid)
                                 let info_p = encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name)
                                 http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, info_p.view_of(), .None)
                                 desktop.push(move ds)
@@ -537,15 +549,23 @@ priv fn handle_desktop_ws(
                                 desktop_add_viewer(mut desktop[0u64], cid)
                                 let info_p = encode_desktop_info(desktop[0u64].width, desktop[0u64].height, desktop[0u64].fps, desktop[0u64].backend_name)
                                 http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, info_p.view_of(), .None)
-                                if !desktop[0u64].last_jpeg.is_empty() {
-                                    let kf = encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_jpeg.view_of())
+                                if !desktop[0u64].last_key_bytes.is_empty() {
+                                    let kf = if desktop[0u64].last_key_kind == 3u8 {
+                                        encode_desktop_h264_frame(true, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_key_bytes.view_of())
+                                    } else {
+                                        encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_key_bytes.view_of())
+                                    }
                                     http.ws_encode_frame_into(mut client.data_tx, true, http.WS_OPCODE_BINARY, kf.view_of(), .None)
                                 }
                             }
                         },
                         .Ok(DesktopClientMsg.Keyframe) => {
-                            if cur_att && !desktop.is_empty() && !desktop[0u64].last_jpeg.is_empty() {
-                                let kf = encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_jpeg.view_of())
+                            if cur_att && !desktop.is_empty() && !desktop[0u64].last_key_bytes.is_empty() {
+                                let kf = if desktop[0u64].last_key_kind == 3u8 {
+                                    encode_desktop_h264_frame(true, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_key_bytes.view_of())
+                                } else {
+                                    encode_desktop_jpeg_frame(0u16, 0u16, desktop[0u64].width, desktop[0u64].height, desktop[0u64].last_key_bytes.view_of())
+                                }
                                 http.ws_encode_frame_into(mut client.data_tx, true, http.WS_OPCODE_BINARY, kf.view_of(), .None)
                             }
                         },
@@ -685,6 +705,7 @@ pub fn serve_listener(
     cfg: HostConfig,
     host_id: str,
     public_url: str,
+    lan_url: str,
     auth_path: str,
     shares_path: str,
     endpoint_path: str,
@@ -763,7 +784,7 @@ pub fn serve_listener(
 
             if !drop_client {
                 if clients[ci].role is ClientRole.Http {
-                    handle_http_client(mut clients[ci], host_id, label, web_dir, auth_path, shares_path, now_s, mut tickets, mut sessions)
+                    handle_http_client(mut clients[ci], host_id, label, lan_url, public_url, web_dir, auth_path, shares_path, now_s, mut tickets, mut sessions)
                 } else if clients[ci].role is ClientRole.DesktopWs {
                     drop_client = handle_desktop_ws(mut clients[ci], cfg, auth_path, mut desktop)
                 } else {
@@ -828,7 +849,7 @@ pub fn serve_listener(
         }
         if !desktop.is_empty() {
             let now_ms_val = std.sys.Clock.now() / 1_000_000u64
-            let polled = desktop_poll_frame(mut desktop[0u64], now_ms_val)
+            let polled = desktop_poll_frames(mut desktop[0u64], now_ms_val)
             if desktop[0u64].info_dirty {
                 desktop[0u64].info_dirty = false
                 let info_msg = encode_desktop_info(desktop[0u64].width, desktop[0u64].height, desktop[0u64].fps, desktop[0u64].backend_name)
@@ -842,9 +863,13 @@ pub fn serve_listener(
                     }
                 }
             }
-            if polled is .Some((fw, fh, jpg)) {
+            for fi in 0u64..polled.len() {
                 did_work = true
-                let frame_msg = encode_desktop_jpeg_frame(0u16, 0u16, fw, fh, jpg.view_of())
+                let frame_msg = if polled[fi].kind == 2u8 || polled[fi].kind == 3u8 {
+                    encode_desktop_h264_frame(polled[fi].kind == 3u8, polled[fi].width, polled[fi].height, polled[fi].bytes.view_of())
+                } else {
+                    encode_desktop_jpeg_frame(0u16, 0u16, polled[fi].width, polled[fi].height, polled[fi].bytes.view_of())
+                }
                 for vi in 0u64..desktop[0u64].viewer_ids.len() {
                     let vcid = desktop[0u64].viewer_ids[vi]
                     for ci2 in 0u64..clients.len() {
@@ -859,7 +884,8 @@ pub fn serve_listener(
             }
         }
         if !did_work {
-            std.sys.Clock.sleep(std.time.millis(5i64))
+            let sleep_ms: i64 = if !desktop.is_empty() || !sessions.is_empty() { 1i64 } else { 5i64 }
+            std.sys.Clock.sleep(std.time.millis(sleep_ms))
         }
     }
 }
@@ -877,10 +903,19 @@ pub fn run_host(cfg: HostConfig)
     let shares_path = pending_shares_path()
     let ep_path = current_endpoint_path()
 
-    let bind_port: u16 = if cfg.local_only && cfg.bind_port == 0u16 { 7654u16 } else { cfg.bind_port }
+    let bind_port: u16 = if cfg.bind_port == 0u16 { 7654u16 } else { cfg.bind_port }
     let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 }
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(bind_port), listen_opts) catch {
-        _ => fail ZukoError.Io { msg: "failed to listen on 127.0.0.1:$bind_port" },
+    let any_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), bind_port)
+    let listener = match try std.sys.Net.listen(any_addr, listen_opts) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            if cfg.bind_port != 0u16 {
+                fail ZukoError.Io { msg: "failed to listen on 0.0.0.0:$bind_port" }
+            }
+            std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0u32), 0u16), listen_opts) catch {
+                _ => fail ZukoError.Io { msg: "failed to listen on 0.0.0.0:0" },
+            }
+        },
     }
     let actual_port = std.sys.Net.local_port(listener) catch {
         _ => {
@@ -888,16 +923,20 @@ pub fn run_host(cfg: HostConfig)
             fail ZukoError.Io { msg: "failed to read bound port" }
         },
     }
+    let lan_url: str = match detect_lan_ipv4() {
+        .Some(ip) => "http://${ip}:${actual_port}",
+        .None => "",
+    }
 
     if cfg.local_only {
-        let local_url = "http://127.0.0.1:${actual_port}"
+        let local_url = if !lan_url.is_empty() { lan_url.clone() } else { "http://127.0.0.1:${actual_port}" }
         std.sys.Stdio.eprintln("zuko host listening locally at $local_url (host_id: $host_id, protocol: zuko/3)")
         std.sys.Stdio.eprintln("web PWA: $local_url/")
         std.sys.Stdio.eprintln("run `zuko share` in another terminal to pair devices.")
         let cs = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cs)
         let stop = cs.token()
-        serve_listener(move listener, cfg, host_id, local_url, auth_path, shares_path, ep_path, stop)?
+        serve_listener(move listener, cfg, host_id, local_url, lan_url, auth_path, shares_path, ep_path, stop)?
         return
     }
 
@@ -919,7 +958,10 @@ pub fn run_host(cfg: HostConfig)
     let public_url = zuko.opentunnel.route_public_url(route, identity.hostname)
     std.sys.Stdio.eprintln("zuko host online (protocol: zuko/3):")
     std.sys.Stdio.eprintln("  public PWA & WSS URL: $public_url")
-    std.sys.Stdio.eprintln("  local loopback port:  127.0.0.1:$actual_port")
+    if !lan_url.is_empty() {
+        std.sys.Stdio.eprintln("  direct LAN URL:       $lan_url")
+    }
+    std.sys.Stdio.eprintln("  local bind port:      0.0.0.0:$actual_port")
     std.sys.Stdio.eprintln("  host id:              $host_id")
     std.sys.Stdio.eprintln("run `zuko share` in another terminal to generate a pairing code & QR.")
 
@@ -959,7 +1001,7 @@ pub fn run_host(cfg: HostConfig)
                 }
             }
         }
-        let _ = try serve_listener(move listener, cfg, host_id, public_url, auth_path, shares_path, ep_path, stop)
+        let _ = try serve_listener(move listener, cfg, host_id, public_url, lan_url, auth_path, shares_path, ep_path, stop)
         cs.cancel()
         let _ = bg.join_ok()
     }

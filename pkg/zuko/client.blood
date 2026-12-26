@@ -455,7 +455,32 @@ priv fn run_single_connection(
     }
 }
 
-/// Connects to `host` with lossless byte-offset resume and passive auto-reconnect.
+priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
+    if host.url.starts_with("http://192.168.") || host.url.starts_with("http://10.") || host.url.starts_with("http://127.") {
+        return host.url.clone()
+    }
+    let info_req = http.ClientRequest.get("${host.url}/api/info")
+        .with_timeout(http.ClientTimeout { total_ms: 2_500u64 })
+    if (try http.Client.execute(info_req)) is .Ok(resp) {
+        if resp.status == 200u16 {
+            let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => "" }
+            if (try std.json.decode<HostInfoJson>(txt)) is .Ok(info) {
+                if !info.lan_url.is_empty() && info.host_id == host.host_id {
+                    let ping_req = http.ClientRequest.get("${info.lan_url}/api/ping")
+                        .with_timeout(http.ClientTimeout { total_ms: 300u64 })
+                    if (try http.Client.execute(ping_req)) is .Ok(presp) {
+                        if presp.status == 200u16 {
+                            return info.lan_url
+                        }
+                    }
+                }
+            }
+        }
+    }
+    host.url.clone()
+}
+
+/// Connects to `host` with automatic LAN fast-path, lossless byte-offset resume, and passive auto-reconnect.
 pub fn connect_host(host: SavedHost)
     needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
     fails { ZukoError } {
@@ -464,11 +489,16 @@ pub fn connect_host(host: SavedHost)
         _ => fail ZukoError.Store { msg: "failed to load/create client_key at $key_path" },
     }
     let token = derive_session_token(client_key, host.host_id)
+    let best_url = resolve_fastest_base_url(host)
+    let target = SavedHost { name: host.name.clone(), url: best_url.clone(), host_id: host.host_id.clone() }
+    if best_url != host.url {
+        std.sys.Stdio.eprintln("[zuko] local LAN reachable — switching to $best_url")
+    }
     let backoff_ms: u64 = 1000u64
     let last_rx_offset: u64 = 0u64
     let passive: bool = false
     loop {
-        match run_single_connection(host, token, mut last_rx_offset, passive) {
+        match run_single_connection(target, token, mut last_rx_offset, passive) {
             SessionOutcome.CleanExit => return,
             SessionOutcome.ForceExit => fail ZukoError.ForceExit,
             SessionOutcome.FatalError { msg } => fail ZukoError.Auth { msg },
