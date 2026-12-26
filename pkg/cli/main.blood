@@ -1,0 +1,422 @@
+/// `zuko`: private remote shells over OpenTunnel + WebSocket + installable Web PWA.
+namespace zuko
+
+priv const VERSION: str = "0.1.0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("""
+zuko ${VERSION} — private remote shells over OpenTunnel (pure Blood)
+
+Usage:
+  zuko                         Interactive host picker (or saved host list)
+  zuko <name|pair-url>         Connect to saved host, or claim a pairing URL
+  zuko host [options]          Serve PTYs + Web PWA over OpenTunnel (or --local)
+  zuko connect <name>          Connect to a saved host by name
+  zuko share [options]         Generate one-time pairing code, URL & QR code
+  zuko claim <url|code> [opts] Pair with a host and save it
+  zuko ls [--saved-only]       List saved hosts and authorized clients
+  zuko rm <name>               Remove a saved host and/or authorized client
+  zuko reset [--yes]           Rotate host key and clear authorized clients
+  zuko tunnel <port>           Forward host loopback port (run inside zuko shell)
+  zuko files                   Share current directory via dufs + tunnel
+  zuko install [options]       Install host daemon user service (systemd/launchd)
+  zuko uninstall               Remove host daemon user service
+  zuko doctor [--key PATH]     Inspect host state, endpoint, and OpenTunnel profile
+
+Host options:
+  --local                      Serve HTTP/WS on loopback instead of OpenTunnel
+  --port <PORT>                Local bind port (default: 7654 for --local, 0 for tunnel)
+  --profile <NAME>             OpenTunnel profile name (default: zuko)
+  --route <NAME>               OpenTunnel subdomain route (default: zuko, or @)
+  --web-dir <DIR>              Directory holding PWA assets (default: ./web)
+  --key <PATH>                 Host key path (default: ~/.config/zuko/key)
+  --shell <PATH>               Shell binary (default: $$SHELL or /bin/bash)
+  --cwd <DIR>                  Initial working directory for spawned shells
+  --label <NAME>               Host display label (default: hostname)
+""")
+}
+
+priv fn flag_val(args: Vec<str>, idx: u64, flag: str) -> str fails { zuko.client.ClientError } {
+    if idx + 1u64 >= args.len() {
+        fail zuko.client.ClientError.InvalidArg { msg: "missing value for $flag" }
+    }
+    args[idx + 1u64].clone()
+}
+
+priv fn parse_u16_arg(val: str, what: str) -> u16 fails { zuko.client.ClientError } {
+    let n = std.num.parse_u64(val) catch {
+        std.Malformed { .. } => fail zuko.client.ClientError.InvalidArg { msg: "invalid $what: $val" },
+        std.Overflow { .. } => fail zuko.client.ClientError.InvalidArg { msg: "$what out of range: $val" },
+    }
+    if n > 65535u64 {
+        fail zuko.client.ClientError.InvalidArg { msg: "$what out of range: $val" }
+    }
+    n.to_u16()
+}
+
+priv fn parse_u64_arg(val: str, what: str) -> u64 fails { zuko.client.ClientError } {
+    std.num.parse_u64(val) catch {
+        std.Malformed { .. } => fail zuko.client.ClientError.InvalidArg { msg: "invalid $what: $val" },
+        std.Overflow { .. } => fail zuko.client.ClientError.InvalidArg { msg: "$what out of range: $val" },
+    }
+}
+
+priv fn print_first_run_hint() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("""
+zuko — private remote shells over OpenTunnel.
+
+  Serve this machine (CLI + installable mobile Web PWA):
+    zuko host                       # expose via OpenTunnel HTTPS/WSS
+    zuko host --local               # or serve locally on 127.0.0.1:7654
+
+  Pair a phone (PWA) or another machine:
+    on the host:   zuko share       # prints pairing URL + scannable QR
+    on CLI client: zuko claim '<url>'
+    on mobile:     scan QR -> Add to Home Screen
+
+  see also: zuko ls · zuko rm <name> · zuko doctor · zuko --help
+""")
+}
+
+priv fn connect_by_name(name: str)
+    needs { zuko.client.PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup }
+    fails { zuko.client.ClientError } {
+    let host = zuko.store.lookup_host(zuko.store.hosts_path(), name) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "unknown host '$name' (run `zuko ls` to view saved hosts)" },
+    }
+    let _ = try zuko.store.touch_host(zuko.store.hosts_path(), name)
+    zuko.client.connect_host(host)?
+}
+
+priv fn cmd_host(args: Vec<str>)
+    needs { zuko.host.PosixPtySys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client }
+    fails { zuko.client.ClientError } {
+    let cfg = zuko.host.HostConfig {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--local" || a == "--no-tunnel" {
+            cfg.local_only = true
+            i += 1u64
+        } else if a == "--port" {
+            cfg.bind_port = parse_u16_arg(flag_val(args, i, "--port")?, "port")?
+            i += 2u64
+        } else if a == "--key" {
+            cfg.key_path = flag_val(args, i, "--key")?
+            i += 2u64
+        } else if a == "--shell" {
+            cfg.shell = flag_val(args, i, "--shell")?
+            i += 2u64
+        } else if a == "--cwd" {
+            cfg.cwd = flag_val(args, i, "--cwd")?
+            i += 2u64
+        } else if a == "--web-dir" {
+            cfg.web_dir = flag_val(args, i, "--web-dir")?
+            i += 2u64
+        } else if a == "--profile" {
+            cfg.opentunnel_profile = flag_val(args, i, "--profile")?
+            i += 2u64
+        } else if a == "--route" {
+            cfg.opentunnel_route = flag_val(args, i, "--route")?
+            i += 2u64
+        } else if a == "--label" {
+            cfg.label = flag_val(args, i, "--label")?
+            i += 2u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unknown flag for `zuko host`: $a" }
+        }
+    }
+    zuko.host.run_host(cfg) catch {
+        zuko.host.HostError.Io { msg } => fail zuko.client.ClientError.Io { msg },
+        zuko.host.HostError.Store { msg } => fail zuko.client.ClientError.Store { msg },
+        zuko.host.HostError.Tunnel { msg } => fail zuko.client.ClientError.Http { msg },
+        zuko.host.HostError.Pty { msg } => fail zuko.client.ClientError.Io { msg },
+    }
+}
+
+priv fn cmd_share(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { zuko.client.ClientError } {
+    let opts = zuko.client.ShareOptions {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--url" {
+            opts.url_override = flag_val(args, i, "--url")?
+            i += 2u64
+        } else if a == "--count" {
+            opts.count = parse_u64_arg(flag_val(args, i, "--count")?, "count")?
+            i += 2u64
+        } else if a == "--timeout" {
+            opts.timeout_secs = parse_u64_arg(flag_val(args, i, "--timeout")?, "timeout")?
+            i += 2u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unknown flag for `zuko share`: $a" }
+        }
+    }
+    zuko.client.run_share(opts)?
+}
+
+priv fn cmd_claim(args: Vec<str>, start_idx: u64)
+    needs { zuko.client.PosixTtySys, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { zuko.client.ClientError } {
+    if start_idx >= args.len() {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko claim <pair-url-or-code> [--url URL] [--as NAME] [--no-connect]" }
+    }
+    let opts = zuko.client.ClaimOptions { input: args[start_idx].clone() }
+    let i: u64 = start_idx + 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--url" {
+            opts.url_override = flag_val(args, i, "--url")?
+            i += 2u64
+        } else if a == "--as" {
+            opts.save_as = flag_val(args, i, "--as")?
+            i += 2u64
+        } else if a == "--label" {
+            opts.client_label = flag_val(args, i, "--label")?
+            i += 2u64
+        } else if a == "--no-connect" {
+            opts.no_connect = true
+            i += 1u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unknown flag for `zuko claim`: $a" }
+        }
+    }
+    let saved = zuko.client.run_claim(opts)?
+    if !opts.no_connect {
+        zuko.client.connect_host(saved)?
+    }
+}
+
+priv fn cmd_ls(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { zuko.client.ClientError } {
+    let saved_only: bool = args.len() > 1u64 && args[1u64] == "--saved-only"
+    let hosts = zuko.store.load_hosts(zuko.store.hosts_path()) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "failed to read hosts" },
+    }
+    if saved_only {
+        for i in 0u64..hosts.len() {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${hosts[i].name}\n").view_of())
+        }
+        return
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Saved hosts:\n").view_of())
+    if hosts.is_empty() {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  (none)\n").view_of())
+    } else {
+        for i in 0u64..hosts.len() {
+            let line = "  ${hosts[i].name}\t${hosts[i].url}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+        }
+    }
+    let clients = zuko.store.load_authorized_clients(zuko.store.authorized_clients_path()) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "failed to read authorized_clients" },
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Authorized clients:\n").view_of())
+    if clients.is_empty() {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  (none)\n").view_of())
+    } else {
+        for i in 0u64..clients.len() {
+            let line = "  ${clients[i].name}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+        }
+    }
+}
+
+priv fn cmd_rm(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { zuko.client.ClientError } {
+    if args.len() < 2u64 {
+        fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko rm <name>" }
+    }
+    let name = args[1u64]
+    let rh = zuko.store.remove_host(zuko.store.hosts_path(), name) catch { _ => false }
+    let rc = zuko.store.remove_authorized_client(zuko.store.authorized_clients_path(), name) catch { _ => false }
+    if !rh && !rc {
+        fail zuko.client.ClientError.Store { msg: "no saved host or authorized client named '$name'" }
+    }
+    if rh { std.sys.Stdio.eprintln("removed saved host: $name") }
+    if rc { std.sys.Stdio.eprintln("revoked authorized client: $name") }
+}
+
+priv fn cmd_reset(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { zuko.client.ClientError } {
+    let key_path = zuko.store.host_key_path()
+    let yes: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--yes" || args[i] == "-y" {
+            yes = true
+            i += 1u64
+        } else if args[i] == "--key" {
+            key_path = flag_val(args, i, "--key")?
+            i += 2u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unknown flag for `zuko reset`: ${args[i]}" }
+        }
+    }
+    if !yes {
+        fail zuko.client.ClientError.InvalidArg { msg: "pass `--yes` to confirm resetting host key and clearing all authorized clients" }
+    }
+    let _ = try zuko.store.remove_if_exists(key_path)
+    let _ = try zuko.store.remove_if_exists(zuko.store.current_endpoint_path())
+    let _ = try zuko.store.remove_if_exists(zuko.store.pending_shares_path())
+    zuko.store.reset_authorized_clients(zuko.store.authorized_clients_path()) catch {
+        _ => fail zuko.client.ClientError.Store { msg: "failed to clear authorized_clients" },
+    }
+    std.sys.Stdio.eprintln("reset host trust: removed host key, endpoint, pending shares, and authorized clients.")
+    std.sys.Stdio.eprintln("restart `zuko host`, then pair devices again with `zuko share`.")
+}
+
+priv fn cmd_install(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { zuko.client.ClientError } {
+    let opts = zuko.client.InstallOptions {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--local" {
+            opts.local_only = true
+            i += 1u64
+        } else if a == "--no-start" {
+            opts.no_start = true
+            i += 1u64
+        } else if a == "--port" {
+            opts.port = parse_u16_arg(flag_val(args, i, "--port")?, "port")?
+            i += 2u64
+        } else if a == "--key" {
+            opts.key_path = flag_val(args, i, "--key")?
+            i += 2u64
+        } else if a == "--shell" {
+            opts.shell = flag_val(args, i, "--shell")?
+            i += 2u64
+        } else if a == "--web-dir" {
+            opts.web_dir = flag_val(args, i, "--web-dir")?
+            i += 2u64
+        } else if a == "--profile" {
+            opts.profile = flag_val(args, i, "--profile")?
+            i += 2u64
+        } else if a == "--route" {
+            opts.route = flag_val(args, i, "--route")?
+            i += 2u64
+        } else if a == "--bin" {
+            opts.binary_path = flag_val(args, i, "--bin")?
+            i += 2u64
+        } else {
+            fail zuko.client.ClientError.InvalidArg { msg: "unknown flag for `zuko install`: $a" }
+        }
+    }
+    zuko.client.run_install(opts)?
+}
+
+priv fn dispatch(args: Vec<str>)
+    needs {
+        zuko.host.PosixPtySys,
+        zuko.client.PosixTtySys,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Process,
+        std.sys.Stdio,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+        http.Client,
+    }
+    fails { zuko.client.ClientError } {
+    if args.is_empty() {
+        let hosts = zuko.store.load_hosts(zuko.store.hosts_path()) catch { _ => [] }
+        if hosts.is_empty() {
+            print_first_run_hint()
+            return
+        }
+        if !zuko.client.is_interactive_tty() {
+            std.sys.Stdio.eprintln("saved hosts:")
+            for i in 0u64..hosts.len() {
+                std.sys.Stdio.eprintln("  ${hosts[i].name}")
+            }
+            std.sys.Stdio.eprintln("\nconnect with: zuko <name>")
+            return
+        }
+        if zuko.client.pick_host_interactive(hosts) is .Some(chosen) {
+            let _ = try zuko.store.touch_host(zuko.store.hosts_path(), chosen.name)
+            zuko.client.connect_host(chosen)?
+        }
+        return
+    }
+
+    let cmd = args[0u64]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+    } else if cmd == "--version" || cmd == "-V" {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("zuko ${VERSION}\n").view_of())
+    } else if cmd == "host" {
+        cmd_host(args)?
+    } else if cmd == "connect" {
+        if args.len() < 2u64 {
+            fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko connect <name>" }
+        }
+        connect_by_name(args[1u64])?
+    } else if cmd == "share" {
+        cmd_share(args)?
+    } else if cmd == "claim" {
+        cmd_claim(args, 1u64)?
+    } else if cmd == "ls" {
+        cmd_ls(args)?
+    } else if cmd == "rm" {
+        cmd_rm(args)?
+    } else if cmd == "reset" {
+        cmd_reset(args)?
+    } else if cmd == "tunnel" {
+        if args.len() < 2u64 {
+            fail zuko.client.ClientError.InvalidArg { msg: "usage: zuko tunnel <port>" }
+        }
+        let port = parse_u16_arg(args[1u64], "port")?
+        zuko.client.run_tunnel(port)?
+    } else if cmd == "files" {
+        zuko.client.run_files()?
+    } else if cmd == "install" {
+        cmd_install(args)?
+    } else if cmd == "uninstall" {
+        zuko.client.run_uninstall()?
+    } else if cmd == "doctor" {
+        let key_override: str = ""
+        let profile: str = "zuko"
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--key" {
+                key_override = flag_val(args, i, "--key")?
+                i += 2u64
+            } else if args[i] == "--profile" {
+                profile = flag_val(args, i, "--profile")?
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        zuko.client.run_doctor(key_override, profile)
+    } else if zuko.wire.parse_pair_url(cmd) is .Some(_) {
+        cmd_claim(args, 0u64)?
+    } else {
+        connect_by_name(cmd)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        zuko.host.PosixPtySys,
+        zuko.client.PosixTtySys,
+    } {
+        let args = std.os.args()
+        match try dispatch(args) {
+            .Ok(_) => 0u8,
+            .Err(zuko.client.ClientError.ForceExit) => 130u8,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

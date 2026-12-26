@@ -1,0 +1,37 @@
+/// `zuko.host`: Zuko host daemon serving WebSocket PTY sessions, OTP pairing,
+/// temporary TCP tunnels, and the mobile-first Web PWA over OpenTunnel or local HTTP.
+Package {
+    name: "zuko.host"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "zuko.wire", caps: [] }
+        Dep { name: "zuko.store", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "zuko.opentunnel", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "posix_openpt",
+            "grantpt",
+            "unlockpt",
+            "ptsname",
+            "open",
+            "close",
+            "read",
+            "write",
+            "fcntl",
+            "ioctl",
+            "fork",
+            "setsid",
+            "dup2",
+            "setenv",
+            "chdir",
+            "execl",
+            "waitpid",
+            "kill",
+            "_exit",
+        ]
+    }
+}

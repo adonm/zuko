@@ -1,0 +1,382 @@
+/// Interactive remote terminal client over WebSocket (Zuko v2 binary protocol).
+///
+/// Features:
+/// - Derives host-scoped `SessionToken` from persistent `~/.config/zuko/client_key`
+/// - Raw TTY pass-through + resize tracking (`TIOCGWINSZ`)
+/// - 3× Ctrl-C (`0x03`) within 1 second with no intervening remote output -> force-exit (130)
+/// - Automatic exponential-backoff reconnect (`1s -> 2s -> 4s -> 8s -> 15s`) on transient drops
+/// - Temporary TCP tunnel offer forwarding (`TUNNEL_OFFER` -> local loopback listener -> `/ws/tunnel`)
+namespace zuko.client
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn consume_bytes(mut buf: std.bytes.Bytes, n: u64) {
+    let total = buf.len()
+    if n >= total {
+        buf.clear()
+    } else if n > 0u64 {
+        let next = std.bytes.Bytes.with_capacity(total - n)
+        next.push_bytes(buf.view_of()[n..total])
+        buf = move next
+    }
+}
+
+priv linear struct LocalTunnelListener {
+    id: [u8; 16],
+    host_port: u16,
+    local_port: u16,
+    listener: std.os.Fd,
+}
+
+priv fn close_local_tunnel(move t: LocalTunnelListener) needs { std.sys.Net } {
+    let LocalTunnelListener { listener, .. } = t
+    let _ = try std.sys.Net.close(move listener)
+}
+
+priv linear struct ActiveTunnelProxy {
+    local_fd: std.os.Fd,
+    ws: http.WsConn,
+    attached: bool,
+    zuko_rx: std.bytes.Bytes,
+}
+
+priv fn close_tunnel_proxy(move p: ActiveTunnelProxy) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ActiveTunnelProxy { local_fd, ws, .. } = p
+    let _ = try std.sys.Net.close(move local_fd)
+    ws.abort()
+}
+
+priv enum SessionOutcome {
+    CleanExit,
+    FatalError { msg: str },
+    ForceExit,
+    Disconnected,
+}
+
+priv fn run_single_connection(
+    host: zuko.store.SavedHost,
+    token: [u8; 16],
+) -> SessionOutcome
+    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup } {
+    let ws_url = zuko.wire.ws_url_from_base(host.url, "/ws") catch {
+        _ => return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" },
+    }
+    let tunnel_ws_url = zuko.wire.ws_url_from_base(host.url, "/ws/tunnel") catch {
+        _ => "",
+    }
+    let allow_insecure = ws_url.starts_with("ws://")
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure,
+        allow_private_ips: allow_insecure || host.url.contains("127.0.0.1") || host.url.contains("localhost"),
+        connect_timeout_ms: 15_000u64,
+    }
+    let ws = http.WsConn.connect(ws_url, [], .None, dial_cfg) catch {
+        _ => return SessionOutcome.Disconnected,
+    }
+    defer ws.abort()
+
+    let init_size = query_tty_size()
+    let attach_bytes = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Attach {
+        token,
+        cols: init_size.ws_col,
+        rows: init_size.ws_row,
+        pixel_width: init_size.ws_xpixel,
+        pixel_height: init_size.ws_ypixel,
+    }) catch {
+        _ => return SessionOutcome.FatalError { msg: "failed to encode ATTACH" },
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    ws.send_binary(attach_bytes.view_of(), dl) catch {
+        _ => return SessionOutcome.Disconnected,
+    }
+
+    let zuko_rx = std.bytes.Bytes.new()
+    let attached: bool = false
+    while !attached {
+        let ev_opt = ws.next_event(dl) catch {
+            _ => return SessionOutcome.Disconnected,
+        }
+        let .Some(ev) = ev_opt else { return SessionOutcome.Disconnected }
+        match move ev {
+            http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
+                zuko_rx.push_bytes(bin.view_of())
+                while !zuko_rx.is_empty() {
+                    match try zuko.wire.decode_frame(zuko_rx.view_of()) {
+                        .Err(zuko.wire.WireError.Incomplete) => break,
+                        .Err(_) => return SessionOutcome.FatalError { msg: "malformed frame from host" },
+                        .Ok((f, used)) => {
+                            consume_bytes(mut zuko_rx, used)
+                            match move f {
+                                zuko.wire.Frame.Attached { .. } => { attached = true },
+                                zuko.wire.Frame.Error { message, .. } => {
+                                    return SessionOutcome.FatalError { msg: message }
+                                },
+                                _ => (),
+                            }
+                        },
+                    }
+                }
+            },
+            http.WsEvent.Closed(_) => return SessionOutcome.Disconnected,
+            _ => (),
+        }
+    }
+
+    let raw_tty = RawTty.enter()
+    defer RawTty.restore(move raw_tty)
+
+    let tunnels: Vec<LocalTunnelListener> = Vec.new()
+    defer { for t in move tunnels { close_local_tunnel(move t) } }
+    let proxies: Vec<ActiveTunnelProxy> = Vec.new()
+    defer { for p in move proxies { close_tunnel_proxy(move p) } }
+
+    let last_size = init_size
+    let last_resize_check_ms: u64 = now_ms()
+    let ctrl_c_count: u64 = 0u64
+    let ctrl_c_window_ms: u64 = 0u64
+    let stdin_buf = std.bytes.Bytes.new()
+
+    loop {
+        let cur_ms = now_ms()
+        let send_dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+        // 1. Poll stdin for user keystrokes + 3× Ctrl-C force-exit detection.
+        stdin_buf.clear()
+        let n_in = read_stdin_nonblock(mut stdin_buf)
+        if n_in > 0u64 {
+            let view = stdin_buf.view_of()
+            for i in 0u64..view.len {
+                if view[i] == 0x03u8 {
+                    if ctrl_c_count == 0u64 || cur_ms > ctrl_c_window_ms + 1000u64 {
+                        ctrl_c_count = 1u64
+                        ctrl_c_window_ms = cur_ms
+                    } else {
+                        ctrl_c_count += 1u64
+                    }
+                    if ctrl_c_count >= 3u64 {
+                        return SessionOutcome.ForceExit
+                    }
+                }
+            }
+            let chunk: Vec<u8> = Vec.with_capacity<u8>(view.len)
+            for i in 0u64..view.len { chunk.push(view[i]) }
+            let framed = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Data { bytes: move chunk }) catch { _ => [] }
+            if !framed.is_empty() {
+                ws.send_binary(framed.view_of(), send_dl) catch {
+                    _ => return SessionOutcome.Disconnected,
+                }
+            }
+        }
+
+        // 2. Check terminal resize every ~150ms.
+        if cur_ms >= last_resize_check_ms + 150u64 {
+            last_resize_check_ms = cur_ms
+            let cur_sz = query_tty_size()
+            if cur_sz.ws_col != last_size.ws_col || cur_sz.ws_row != last_size.ws_row {
+                last_size = cur_sz
+                let rf = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Resize {
+                    cols: cur_sz.ws_col,
+                    rows: cur_sz.ws_row,
+                    pixel_width: cur_sz.ws_xpixel,
+                    pixel_height: cur_sz.ws_ypixel,
+                }) catch { _ => [] }
+                if !rf.is_empty() {
+                    ws.send_binary(rf.view_of(), send_dl) catch {
+                        _ => return SessionOutcome.Disconnected,
+                    }
+                }
+            }
+        }
+
+        // 3. Poll main WebSocket (8ms slice).
+        let poll_dl = http.read_deadline(std.sys.Clock.now(), 8u64)
+        match try ws.next_event(poll_dl) {
+            .Ok(.Some(ev)) => {
+                match move ev {
+                    http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
+                        zuko_rx.push_bytes(bin.view_of())
+                        while !zuko_rx.is_empty() {
+                            match try zuko.wire.decode_frame(zuko_rx.view_of()) {
+                                .Err(zuko.wire.WireError.Incomplete) => break,
+                                .Err(_) => return SessionOutcome.FatalError { msg: "malformed frame" },
+                                .Ok((frame, used)) => {
+                                    consume_bytes(mut zuko_rx, used)
+                                    match move frame {
+                                        zuko.wire.Frame.Data { bytes } => {
+                                            ctrl_c_count = 0u64
+                                            write_stdout_all(bytes.view_of())
+                                        },
+                                        zuko.wire.Frame.Ping { nonce } => {
+                                            let pf = zuko.wire.encode_frame_bytes(zuko.wire.Frame.Pong { nonce }) catch { _ => [] }
+                                            if !pf.is_empty() {
+                                                let _ = try ws.send_binary(pf.view_of(), send_dl)
+                                            }
+                                        },
+                                        zuko.wire.Frame.Error { message, .. } => {
+                                            return SessionOutcome.FatalError { msg: message }
+                                        },
+                                        zuko.wire.Frame.TunnelOffer { id, host_port } => {
+                                            let lo = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32i32 }
+                                            match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), lo) {
+                                                .Ok(lfd) => {
+                                                    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+                                                    let lp = std.sys.Net.local_port(lfd) catch { _ => 0u16 }
+                                                    if lp > 0u16 {
+                                                        let banner = "\r\n[zuko tunnel] http://127.0.0.1:${lp}/ -> host 127.0.0.1:${host_port}\r\n"
+                                                        write_stdout_all(std.bytes.of_str(banner).view_of())
+                                                        tunnels.push(LocalTunnelListener {
+                                                            id,
+                                                            host_port,
+                                                            local_port: lp,
+                                                            listener: move lfd,
+                                                        })
+                                                    } else {
+                                                        let _ = try std.sys.Net.close(move lfd)
+                                                    }
+                                                },
+                                                .Err(_) => (),
+                                            }
+                                        },
+                                        zuko.wire.Frame.TunnelClose { id } => {
+                                            let ti: u64 = 0u64
+                                            while ti < tunnels.len() {
+                                                if zuko.wire.token_ct_eq(tunnels[ti].id, id) {
+                                                    let last = tunnels.len() - 1u64
+                                                    let popped = tunnels.pop() catch { NotFound { .. } => break }
+                                                    if ti < last {
+                                                        let rem = std.mem.replace(mut tunnels[ti], move popped)
+                                                        close_local_tunnel(move rem)
+                                                    } else {
+                                                        close_local_tunnel(move popped)
+                                                    }
+                                                } else {
+                                                    ti += 1u64
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    http.WsEvent.Closed(http.WsClosed.Clean(_)) => return SessionOutcome.CleanExit,
+                    http.WsEvent.Closed(http.WsClosed.Abnormal) => return SessionOutcome.Disconnected,
+                    _ => (),
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => return SessionOutcome.Disconnected,
+        }
+
+        // 4. Accept connections on offered local tunnel listeners and open `/ws/tunnel`.
+        if !tunnel_ws_url.is_empty() {
+            for ti in 0u64..tunnels.len() {
+                match try std.sys.Net.accept_nonblocking(tunnels[ti].listener) {
+                    .Ok(cfd) => {
+                        let tws_res = try http.WsConn.connect(tunnel_ws_url, [], .None, dial_cfg)
+                        match move tws_res {
+                            .Ok(tws) => {
+                                let att = zuko.wire.encode_frame_bytes(zuko.wire.Frame.TunnelAttach {
+                                    token,
+                                    id: tunnels[ti].id,
+                                }) catch { _ => [] }
+                                let _ = try tws.send_binary(att.view_of(), send_dl)
+                                proxies.push(ActiveTunnelProxy {
+                                    local_fd: move cfd,
+                                    ws: move tws,
+                                    attached: false,
+                                    zuko_rx: std.bytes.Bytes.new(),
+                                })
+                            },
+                            .Err(_) => {
+                                let _ = try std.sys.Net.close(move cfd)
+                            },
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+
+        // 5. Pump active TCP <-> `/ws/tunnel` proxies.
+        let pi: u64 = 0u64
+        while pi < proxies.len() {
+            let drop_p: bool = false
+            let pdl = http.read_deadline(std.sys.Clock.now(), 1u64)
+            match try proxies[pi].ws.next_event(pdl) {
+                .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(bin)))) => {
+                    if !proxies[pi].attached {
+                        proxies[pi].zuko_rx.push_bytes(bin.view_of())
+                        match try zuko.wire.decode_frame(proxies[pi].zuko_rx.view_of()) {
+                            .Ok((zuko.wire.Frame.TunnelAttached { .. }, used)) => {
+                                consume_bytes(mut proxies[pi].zuko_rx, used)
+                                proxies[pi].attached = true
+                            },
+                            .Ok((zuko.wire.Frame.Error { .. }, _)) => { drop_p = true },
+                            .Err(zuko.wire.WireError.Incomplete) => (),
+                            _ => { drop_p = true },
+                        }
+                    } else {
+                        let _ = try std.sys.Net.send(proxies[pi].local_fd, bin.view_of())
+                    }
+                },
+                .Ok(.Some(http.WsEvent.Closed(_))) => { drop_p = true },
+                .Ok(_) => (),
+                .Err(_) => { drop_p = true },
+            }
+
+            if !drop_p && proxies[pi].attached {
+                let lbuf = std.bytes.Bytes.new()
+                match try std.sys.Net.recv_upto(proxies[pi].local_fd, mut lbuf, 16384u64) {
+                    .Ok(0u64) => { drop_p = true },
+                    .Ok(_) => {
+                        let _ = try proxies[pi].ws.send_binary(lbuf.view_of(), send_dl)
+                    },
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                    .Err(_) => { drop_p = true },
+                }
+            }
+
+            if drop_p {
+                let last = proxies.len() - 1u64
+                let popped = proxies.pop() catch { NotFound { .. } => break }
+                if pi < last {
+                    let rem = std.mem.replace(mut proxies[pi], move popped)
+                    close_tunnel_proxy(move rem)
+                } else {
+                    close_tunnel_proxy(move popped)
+                }
+            } else {
+                pi += 1u64
+            }
+        }
+    }
+}
+
+/// Connects to `host` with automatic exponential-backoff reconnect on transient disconnects.
+pub fn connect_host(host: zuko.store.SavedHost)
+    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup }
+    fails { ClientError } {
+    let key_path = zuko.store.client_key_path()
+    let client_key = zuko.store.load_or_create_key(key_path) catch {
+        _ => fail ClientError.Store { msg: "failed to load/create client_key at $key_path" },
+    }
+    let token = zuko.wire.derive_session_token(client_key, host.host_id)
+
+    let backoff_ms: u64 = 1000u64
+    loop {
+        match run_single_connection(host, token) {
+            SessionOutcome.CleanExit => return,
+            SessionOutcome.ForceExit => fail ClientError.ForceExit,
+            SessionOutcome.FatalError { msg } => fail ClientError.Auth { msg },
+            SessionOutcome.Disconnected => {
+                std.sys.Stdio.eprintln("\r\n[zuko] connection lost; reconnecting in ${backoff_ms / 1000u64}s...")
+                std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+                backoff_ms = if backoff_ms * 2u64 > 15_000u64 { 15_000u64 } else { backoff_ms * 2u64 }
+            },
+        }
+    }
+}

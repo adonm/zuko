@@ -1,0 +1,42 @@
+namespace zuko.client
+
+test "systemd unit and launchd plist render valid service files" {
+    let opts = InstallOptions {
+        binary_path: "/usr/local/bin/zuko",
+        key_path: "/home/alice/.config/zuko/key",
+        shell: "/bin/zsh",
+        web_dir: "/usr/local/share/zuko/web",
+        local_only: false,
+        port: 0u16,
+        profile: "zuko",
+        route: "shell",
+        no_start: true,
+    }
+    let unit = render_systemd_unit(opts)
+    assert unit.contains("ExecStart=/usr/local/bin/zuko host")
+    assert unit.contains("--route shell")
+    assert unit.contains("--shell /bin/zsh")
+
+    let plist = render_launchd_plist(opts, "/Users/alice/.config/zuko")
+    assert plist.contains("dev.adonm.zuko.host")
+    assert plist.contains("<string>/usr/local/bin/zuko</string>")
+    assert plist.contains("<string>shell</string>")
+}
+
+test "claim registers token via HTTP stub and saves host to MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio, http.Client.Stub(.empty()), std.sys.SystemEnv } {
+        http.ClientStubCtrl.on_get("/api/info", 200u16, r#"{"host_id":"00112233445566778899aabbccddeeff","label":"workstation","version":"0.1.0"}"#)
+        http.ClientStubCtrl.on_post("/api/pair", 200u16, r#"{"ok":true,"host_id":"00112233445566778899aabbccddeeff","label":"workstation"}"#)
+
+        let saved = run_claim(ClaimOptions {
+            input: "https://zuko.abc123.opentunnel.xyz/#pair=amber-alder-abcd",
+            save_as: "devbox",
+            client_label: "laptop",
+            no_connect: true,
+        })?
+        assert saved.name == "devbox"
+        assert saved.url == "https://zuko.abc123.opentunnel.xyz"
+        assert saved.host_id == "00112233445566778899aabbccddeeff"
+        assert zuko.store.lookup_host(zuko.store.hosts_path(), "devbox")?.url == "https://zuko.abc123.opentunnel.xyz"
+    }
+}

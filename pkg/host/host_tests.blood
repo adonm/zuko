@@ -1,0 +1,53 @@
+namespace zuko.host
+
+test "static web asset allowlist resolves PWA assets and rejects traversal" {
+    assert resolve_web_asset("/") is .Some(("index.html", _, _))
+    assert resolve_web_asset("/zuko_vt.wasm?v=1") is .Some(("zuko_vt.wasm", "application/wasm", _))
+    assert resolve_web_asset("/manifest.json") is .Some(("manifest.json", _, _))
+    assert resolve_web_asset("/sw.js") is .Some(("sw.js", _, _))
+    assert resolve_web_asset("/../etc/passwd") is .None
+    assert resolve_web_asset("/api/secret") is .None
+}
+
+test "HTTP and WebSocket upgrade response builders produce RFC-valid responses" {
+    let resp = build_http_response(200u16, "OK", "application/json", "no-store", std.bytes.of_str("{}").view_of())
+    let txt = std.text.from_utf8(resp)?
+    assert txt.starts_with("HTTP/1.1 200 OK\r\n")
+    assert txt.contains("Content-Length: 2\r\n")
+    assert txt.contains("Content-Security-Policy:")
+    assert txt.ends_with("\r\n\r\n{}")
+
+    let .Some(upg) = build_ws_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==") else {
+        assert false
+        return
+    }
+    let upg_str = std.text.from_utf8(upg)?
+    assert upg_str.contains("101 Switching Protocols")
+    assert upg_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "PosixPty spawns real shell and echoes output through PTY master" {
+    provide { PosixPtySys, std.sys.Clock.Live } {
+        let p = PosixPty.spawn(
+            "/bin/sh",
+            .Some("echo BLOOD_PTY_ALIVE"),
+            "",
+            [("TERM", "xterm-256color")],
+            PosixWinSize { ws_row: 24u16, ws_col: 80u16, ws_xpixel: 0u16, ws_ypixel: 0u16 },
+        )?
+        let out = std.bytes.Bytes.new()
+        for _ in 0u64..100u64 {
+            match try PosixPty.read_nonblock(mut p, mut out) {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(10i64)),
+            }
+            if PosixPty.has_exited(mut p) && out.len() > 0u64 {
+                break
+            }
+        }
+        PosixPty.kill_and_close(move p)
+        let txt = out.to_str()?
+        assert txt.contains("BLOOD_PTY_ALIVE")
+    }
+}

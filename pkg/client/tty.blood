@@ -1,0 +1,121 @@
+/// Zero-C POSIX raw TTY guard and window-size (`TIOCGWINSZ`) reader for Linux and macOS.
+namespace zuko.client
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct TtyWinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+/// Opaque 128-byte buffer large enough to hold `struct termios` on Linux (60B) and macOS (72B).
+@repr(C) @derive(Copy)
+priv struct RawTermios {
+    bytes: [u8; 128],
+}
+
+pub shareable extern service PosixTtySys {
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn tcgetattr(fd: i32, mut term: RawTermios) -> i32 fails { std.os.Errno } = "tcgetattr";
+    fn tcsetattr(fd: i32, actions: i32, term: RawTermios) -> i32 fails { std.os.Errno } = "tcsetattr";
+    fn cfmakeraw(mut term: RawTermios) = "cfmakeraw";
+    fn ioctl_winsize(fd: i32, req: u64, ...mut ws: TtyWinSize) -> i32 fails { std.os.Errno } = "ioctl";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+}
+
+priv fn tty_tiocgwinsz() -> u64 {
+    if std.os.target() is .MacOs { 0x4008_7468u64 } else { 0x5413u64 }
+}
+
+priv fn tty_o_nonblock() -> i32 {
+    if std.os.target() is .MacOs { 0x0004i32 } else { 0x800i32 }
+}
+
+/// Returns `true` when both stdin (0) and stdout (1) are TTYs.
+pub fn is_interactive_tty() -> bool needs { PosixTtySys } {
+    PosixTtySys.isatty(0i32) == 1i32 && PosixTtySys.isatty(1i32) == 1i32
+}
+
+/// Reads the current terminal window size in cells and pixels via `TIOCGWINSZ`.
+pub fn query_tty_size() -> TtyWinSize needs { PosixTtySys } {
+    let ws = TtyWinSize { ws_row: 24u16, ws_col: 80u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    let _ = try PosixTtySys.ioctl_winsize(1i32, tty_tiocgwinsz(), mut ws)
+    if ws.ws_col == 0u16 { ws.ws_col = 80u16 }
+    if ws.ws_row == 0u16 { ws.ws_row = 24u16 }
+    ws
+}
+
+/// Linear RAII-style raw-mode guard. Must be consumed via `RawTty.restore(move t)`.
+pub linear struct RawTty {
+    active: bool,
+    saved_termios: RawTermios,
+    saved_stdin_flags: i32,
+}
+
+/// Enters raw mode on stdin (if interactive TTY) and sets stdin non-blocking.
+pub fn RawTty.enter() -> RawTty needs { PosixTtySys } {
+    let empty = RawTermios { bytes: [0u8; 128] }
+    if PosixTtySys.isatty(0i32) != 1i32 {
+        return RawTty { active: false, saved_termios: empty, saved_stdin_flags: 0i32 }
+    }
+    let orig = empty
+    if (try PosixTtySys.tcgetattr(0i32, mut orig)) is .Err(_) {
+        return RawTty { active: false, saved_termios: empty, saved_stdin_flags: 0i32 }
+    }
+    let raw = orig
+    PosixTtySys.cfmakeraw(mut raw)
+    // TCSANOW = 0
+    if (try PosixTtySys.tcsetattr(0i32, 0i32, raw)) is .Err(_) {
+        return RawTty { active: false, saved_termios: orig, saved_stdin_flags: 0i32 }
+    }
+    let saved_flags = PosixTtySys.fcntl(0i32, 3i32, 0i32) catch { _ => 0i32 }
+    let _ = try PosixTtySys.fcntl(0i32, 4i32, saved_flags | tty_o_nonblock())
+    RawTty { active: true, saved_termios: orig, saved_stdin_flags: saved_flags }
+}
+
+/// Restores saved terminal attributes and blocking stdin flags.
+pub fn RawTty.restore(move t: RawTty) needs { PosixTtySys } {
+    let RawTty { active, saved_termios, saved_stdin_flags } = t
+    if active {
+        let _ = try PosixTtySys.fcntl(0i32, 4i32, saved_stdin_flags)
+        let _ = try PosixTtySys.tcsetattr(0i32, 0i32, saved_termios)
+    }
+}
+
+/// Non-blocking read from stdin (fd 0) into `out`. Returns byte count (0 if no bytes / WouldBlock).
+pub fn read_stdin_nonblock(mut out: std.bytes.Bytes) -> u64 needs { PosixTtySys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    match try PosixTtySys.read(0i32, mut buf.items.slice_mut(0u64, 4096u64)) {
+        .Ok(n) => {
+            if n > 0i64 {
+                let c = n.to_u64()
+                out.push_bytes(buf.view_of()[0u64..c])
+                c
+            } else {
+                0u64
+            }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Writes all `bytes` to stdout (fd 1).
+pub fn write_stdout_all(bytes: [u8]) needs { PosixTtySys } {
+    let off: u64 = 0u64
+    let tries: u64 = 0u64
+    while off < bytes.len && tries < 64u64 {
+        tries += 1u64
+        match try PosixTtySys.write(1i32, bytes[off..bytes.len]) {
+            .Ok(n) => {
+                if n > 0i64 { off += n.to_u64() } else { break }
+            },
+            .Err(std.os.Errno { code }) => {
+                if code == 4i32 || code == 11i32 || code == 35i32 { continue }
+                break
+            },
+        }
+    }
+}

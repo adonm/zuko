@@ -1,0 +1,886 @@
+/// Event-driven HTTP/1.1 + WebSocket host server for Zuko.
+///
+/// Serves:
+/// - `GET /`, `/app.css`, `/app.js`, `/vt_wasm.js`, `/zuko_vt.wasm`, `/manifest.json`, `/sw.js`, `/icon*` (mobile-first PWA)
+/// - `GET /api/info` (host metadata JSON)
+/// - `POST /api/pair` (one-time pairing code verification + client authorization)
+/// - `GET /ws` (Zuko v2 binary WebSocket terminal protocol)
+/// - `GET /ws/tunnel` (Zuko TCP tunnel WebSocket proxy)
+namespace zuko.host
+
+priv linear enum ClientRole {
+    Http,
+    TerminalWs {
+        token_hex: str,
+        attached: bool,
+        zuko_rx: std.bytes.Bytes,
+    },
+    TunnelWs {
+        attached: bool,
+        zuko_rx: std.bytes.Bytes,
+        upstream: Option<std.os.Fd>,
+    },
+}
+
+priv linear struct ClientConn {
+    id: u64,
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    close_after_tx: bool,
+    role: ClientRole,
+}
+
+priv fn close_role(move role: ClientRole) needs { std.sys.Net } {
+    match move role {
+        ClientRole.Http => (),
+        ClientRole.TerminalWs { .. } => (),
+        ClientRole.TunnelWs { upstream, .. } => {
+            match move upstream {
+                .Some(ufd) => { let _ = try std.sys.Net.close(move ufd) },
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn replace_role(mut slot: ClientRole, move next: ClientRole) needs { std.sys.Net } {
+    let old = std.mem.replace(mut slot, move next)
+    close_role(move old)
+}
+
+priv fn close_client(move c: ClientConn) needs { std.sys.Net } {
+    let ClientConn { fd, role, .. } = c
+    close_role(move role)
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn now_epoch_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000u64
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv struct ParsedHttpReq {
+    method: str,
+    path: str,
+    upgrade: str,
+    ws_key: str,
+    content_length: u64,
+    body_start: u64,
+}
+
+priv fn parse_http_head(raw: [u8], head_end: u64) -> Option<ParsedHttpReq> {
+    let head_str = std.text.from_utf8_slice(raw[0u64..head_end]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = head_str.split("\r\n")
+    if lines.len() == 0u64 { return .None }
+    let req_parts = lines[0u64].split(" ")
+    if req_parts.len() < 2u64 { return .None }
+    let method = req_parts[0u64].clone()
+    let path = req_parts[1u64].clone()
+    let upgrade: str = ""
+    let ws_key: str = ""
+    let content_length: u64 = 0u64
+
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        match try line.find(":") {
+            .Ok(colon) => {
+                let k = ascii_lower_str(line[0u64..colon].trim())
+                let v = line[colon + 1u64..line.len()].trim()
+                if k == "upgrade" {
+                    upgrade = ascii_lower_str(v)
+                } else if k == "sec-websocket-key" {
+                    ws_key = v.clone()
+                } else if k == "content-length" {
+                    content_length = std.num.parse_u64(v) catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    .Some(ParsedHttpReq { method, path, upgrade, ws_key, content_length, body_start: head_end })
+}
+
+priv fn queue_ws_binary(mut tx: std.bytes.Bytes, payload: [u8]) {
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, payload, .None)
+}
+
+priv fn queue_zuko_frame(mut tx: std.bytes.Bytes, frame: zuko.wire.Frame) {
+    let encoded = zuko.wire.encode_frame_bytes(frame) catch { _ => return }
+    queue_ws_binary(mut tx, encoded.view_of())
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    let total = buf.len()
+    if n >= total {
+        buf.clear()
+    } else if n > 0u64 {
+        let next = std.bytes.Bytes.with_capacity(total - n)
+        next.push_bytes(buf.view_of()[n..total])
+        buf = move next
+    }
+}
+
+priv fn resolve_default_shell(cfg: HostConfig) -> str needs { std.sys.Env } {
+    if !cfg.shell.is_empty() { return cfg.shell.clone() }
+    if std.sys.Env.var("SHELL") is .Some(sh) && !sh.is_empty() {
+        return sh
+    }
+    "/bin/bash"
+}
+
+priv fn resolve_host_label(cfg: HostConfig) -> str needs { std.sys.Env } {
+    if !cfg.label.is_empty() { return zuko.store.sanitize_name(cfg.label, "zuko-host") }
+    let hn = std.sys.Env.hostname() catch { _ => "zuko-host" }
+    zuko.store.sanitize_name(hn, "zuko-host")
+}
+
+priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs } {
+    if !cfg.web_dir.is_empty() { return cfg.web_dir.clone() }
+    let candidates: [str; 3] = ["./web", "../web", "/usr/local/share/zuko/web"]
+    for i in 0u64..3u64 {
+        let idx = std.path.join(candidates[i], "index.html")
+        let ok = std.sys.Fs.exists(idx) catch { _ => false }
+        if ok { return candidates[i].clone() }
+    }
+    "./web"
+}
+
+/// Runs the local HTTP/1.1 + WebSocket + PTY host server loop on an already-bound TCP listener
+/// until `stop` is cancelled. Separated from OpenTunnel setup so integration tests can bind an
+/// ephemeral loopback port and test the full stack cleanly.
+pub fn serve_listener(
+    move listener: std.os.Fd,
+    cfg: HostConfig,
+    host_id: str,
+    public_url: str,
+    auth_clients_path: str,
+    pending_shares_path: str,
+    current_ep_path: str,
+    stop: std.tasks.CancelToken,
+) needs { PosixPtySys, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+  fails { HostError } {
+    defer { let _ = try std.sys.Net.close(move listener) }
+
+    let shell = resolve_default_shell(cfg)
+    let label = resolve_host_label(cfg)
+    let web_dir = resolve_web_dir(cfg)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let clients: Vec<ClientConn> = Vec.new()
+    defer {
+        for c in move clients { close_client(move c) }
+    }
+    let sessions: Vec<PtySession> = Vec.new()
+    defer {
+        for s in move sessions { close_pty_session(move s) }
+    }
+
+    let next_client_id: u64 = 1u64
+    let last_ep_write: u64 = 0u64
+    let scratch_pty = std.bytes.Bytes.with_capacity(16384u64)
+
+    while !stop.is_cancelled() {
+        let now_s = now_epoch_secs()
+        if !current_ep_path.is_empty() && (last_ep_write == 0u64 || now_s >= last_ep_write + ENDPOINT_REFRESH_SECS) {
+            let _ = try zuko.store.write_current_endpoint(current_ep_path, zuko.store.CurrentEndpoint {
+                url: public_url.clone(),
+                host_id: host_id.clone(),
+                updated_epoch_secs: now_s,
+            })
+            last_ep_write = now_s
+        }
+
+        // 1. Accept incoming TCP connections.
+        let did_work: bool = false
+        loop {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => {
+                    did_work = true
+                    clients.push(ClientConn {
+                        id: next_client_id,
+                        fd: move fd,
+                        rx: std.bytes.Bytes.new(),
+                        tx: std.bytes.Bytes.new(),
+                        close_after_tx: false,
+                        role: ClientRole.Http,
+                    })
+                    next_client_id += 1u64
+                },
+                .Err(_) => break,
+            }
+        }
+
+        // 2. Service each client connection (read, HTTP/WS decode, write).
+        let ci: u64 = 0u64
+        while ci < clients.len() {
+            let drop_client: bool = false
+            let cid = clients[ci].id
+
+            // Non-blocking recv from client socket.
+            let tmp_rx = std.bytes.Bytes.new()
+            let rr = try std.sys.Net.recv_upto(clients[ci].fd, mut tmp_rx, 32768u64)
+            if !tmp_rx.is_empty() {
+                clients[ci].rx.push_bytes(tmp_rx.view_of())
+            }
+            match rr {
+                .Ok(0u64) => { drop_client = true },
+                .Ok(_) => { did_work = true },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                .Err(_) => { drop_client = true },
+            }
+
+            if !drop_client {
+                let role_now = std.mem.replace(mut clients[ci].role, ClientRole.Http)
+                match move role_now {
+                    ClientRole.Http => {
+                        if clients[ci].rx.len() > MAX_HTTP_HEAD + MAX_HTTP_BODY {
+                            let resp = build_http_response(413u16, "Payload Too Large", "text/plain", "no-store", std.bytes.of_str("payload too large").view_of())
+                            clients[ci].tx.push_bytes(resp.view_of())
+                            clients[ci].close_after_tx = true
+                        } else if find_header_end(clients[ci].rx.view_of()) is .Some(hend) {
+                            match parse_http_head(clients[ci].rx.view_of(), hend) {
+                                .None => {
+                                    let resp = build_http_response(400u16, "Bad Request", "text/plain", "no-store", std.bytes.of_str("bad request").view_of())
+                                    clients[ci].tx.push_bytes(resp.view_of())
+                                    clients[ci].close_after_tx = true
+                                },
+                                .Some(req) => {
+                                    if req.upgrade == "websocket" && (req.path == "/ws" || req.path == "/ws/tunnel") {
+                                        match build_ws_upgrade_response(req.ws_key) {
+                                            .Some(upg) => {
+                                                clients[ci].tx.push_bytes(upg.view_of())
+                                                consume_prefix(mut clients[ci].rx, hend)
+                                                if req.path == "/ws" {
+                                                    replace_role(mut clients[ci].role, ClientRole.TerminalWs {
+                                                        token_hex: "",
+                                                        attached: false,
+                                                        zuko_rx: std.bytes.Bytes.new(),
+                                                    })
+                                                } else {
+                                                    replace_role(mut clients[ci].role, ClientRole.TunnelWs {
+                                                        attached: false,
+                                                        zuko_rx: std.bytes.Bytes.new(),
+                                                        upstream: .None,
+                                                    })
+                                                }
+                                            },
+                                            .None => {
+                                                let resp = build_http_response(400u16, "Bad Request", "text/plain", "no-store", std.bytes.of_str("invalid websocket key").view_of())
+                                                clients[ci].tx.push_bytes(resp.view_of())
+                                                clients[ci].close_after_tx = true
+                                            },
+                                        }
+                                    } else if req.method == "GET" && req.path == "/api/info" {
+                                        let info = std.json.encode<HostInfoJson>(HostInfoJson {
+                                            host_id: host_id.clone(),
+                                            label: label.clone(),
+                                        })
+                                        let resp = build_http_response(200u16, "OK", "application/json", "no-store", std.bytes.of_str(info).view_of())
+                                        clients[ci].tx.push_bytes(resp.view_of())
+                                        clients[ci].close_after_tx = true
+                                        consume_prefix(mut clients[ci].rx, hend)
+                                    } else if req.method == "POST" && req.path == "/api/pair" {
+                                        if req.content_length > MAX_HTTP_BODY {
+                                            let resp = build_http_response(413u16, "Payload Too Large", "text/plain", "no-store", std.bytes.of_str("body too large").view_of())
+                                            clients[ci].tx.push_bytes(resp.view_of())
+                                            clients[ci].close_after_tx = true
+                                        } else if clients[ci].rx.len() >= hend + req.content_length {
+                                            let body_slice = clients[ci].rx.view_of()[hend..hend + req.content_length]
+                                            let body_str = std.text.from_utf8_slice(body_slice) catch { std.Malformed { .. } => "" }
+                                            let parsed_req = try std.json.decode<PairRequestJson>(body_str)
+                                            let resp = match parsed_req {
+                                                .Err(_) => build_http_response(400u16, "Bad Request", "text/plain", "no-store", std.bytes.of_str("invalid JSON").view_of()),
+                                                .Ok(pr) => {
+                                                    let tok_res = try zuko.wire.token_from_hex(pr.token_hex)
+                                                    match tok_res {
+                                                        .Err(_) => build_http_response(400u16, "Bad Request", "text/plain", "no-store", std.bytes.of_str("invalid token_hex").view_of()),
+                                                        .Ok(tok) => {
+                                                            let matched = zuko.store.consume_pending_share(pending_shares_path, pr.code, now_s) catch { _ => false }
+                                                            if !matched || zuko.wire.is_zero_token(tok) {
+                                                                build_http_response(403u16, "Forbidden", "text/plain", "no-store", std.bytes.of_str("invalid or expired pairing code").view_of())
+                                                            } else {
+                                                                let auth_res = try zuko.store.authorize_client(auth_clients_path, pr.label, tok)
+                                                                match auth_res {
+                                                                    .Ok(_) => {
+                                                                        let ok_json = std.json.encode<PairResponseJson>(PairResponseJson {
+                                                                            ok: true,
+                                                                            host_id: host_id.clone(),
+                                                                            label: label.clone(),
+                                                                        })
+                                                                        build_http_response(200u16, "OK", "application/json", "no-store", std.bytes.of_str(ok_json).view_of())
+                                                                    },
+                                                                    .Err(_) => build_http_response(500u16, "Internal Server Error", "text/plain", "no-store", std.bytes.of_str("failed to persist client").view_of()),
+                                                                }
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                            clients[ci].tx.push_bytes(resp.view_of())
+                                            clients[ci].close_after_tx = true
+                                            consume_prefix(mut clients[ci].rx, hend + req.content_length)
+                                        }
+                                    } else if req.method == "GET" || req.method == "HEAD" {
+                                        let is_head = req.method == "HEAD"
+                                        let resp = match resolve_web_asset(req.path) {
+                                            .Some((rel, ctype, cache)) => {
+                                                let full = std.path.join(web_dir, rel)
+                                                match try std.sys.Fs.read(full) {
+                                                    .Ok(bytes) => {
+                                                        if is_head {
+                                                            let hdr = std.bytes.Bytes.with_capacity(256u64)
+                                                            hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+                                                            hdr.push_str(ctype)
+                                                            hdr.push_str("\r\nContent-Length: ")
+                                                            hdr.push_u64(bytes.len())
+                                                            hdr.push_str("\r\nCache-Control: ")
+                                                            hdr.push_str(cache)
+                                                            hdr.push_str("\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; connect-src 'self' https: wss: ws:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'\r\nConnection: close\r\n\r\n")
+                                                            std.bytes.Bytes.into_vec(move hdr)
+                                                        } else {
+                                                            build_http_response(200u16, "OK", ctype, cache, bytes.view_of())
+                                                        }
+                                                    },
+                                                    .Err(_) => build_http_response(404u16, "Not Found", "text/plain", "no-store", std.bytes.of_str("asset not found: $rel").view_of()),
+                                                }
+                                            },
+                                            .None => build_http_response(404u16, "Not Found", "text/plain", "no-store", std.bytes.of_str("not found").view_of()),
+                                        }
+                                        clients[ci].tx.push_bytes(resp.view_of())
+                                        clients[ci].close_after_tx = true
+                                        consume_prefix(mut clients[ci].rx, hend)
+                                    } else {
+                                        let resp = build_http_response(405u16, "Method Not Allowed", "text/plain", "no-store", std.bytes.of_str("method not allowed").view_of())
+                                        clients[ci].tx.push_bytes(resp.view_of())
+                                        clients[ci].close_after_tx = true
+                                        consume_prefix(mut clients[ci].rx, hend)
+                                    }
+                                },
+                            }
+                        }
+                    },
+
+                    ClientRole.TerminalWs { token_hex, attached, zuko_rx } => {
+                        let cur_tok = token_hex
+                        let cur_att = attached
+                        let cur_zrx = move zuko_rx
+
+                        // Decode RFC 6455 WebSocket frames
+                        loop {
+                            let dec = http.ws_decode_frame(clients[ci].rx.view_of(), MAX_WS_FRAME)
+                            match move dec {
+                                http.WsDecoded.Incomplete => break,
+                                http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+                                    drop_client = true
+                                    break
+                                },
+                                http.WsDecoded.Frame { frame, consumed } => {
+                                    consume_prefix(mut clients[ci].rx, consumed)
+                                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                                        http.ws_encode_frame_into(mut clients[ci].tx, true, http.WS_OPCODE_CLOSE, [], .None)
+                                        clients[ci].close_after_tx = true
+                                        break
+                                    } else if frame.opcode == http.WS_OPCODE_PING {
+                                        http.ws_encode_frame_into(mut clients[ci].tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                                    } else if frame.opcode == http.WS_OPCODE_BINARY {
+                                        cur_zrx.push_bytes(frame.payload.view_of())
+                                    }
+                                },
+                            }
+                        }
+
+                        // Decode Zuko v2 frames from cur_zrx
+                        while !drop_client && !cur_zrx.is_empty() {
+                            match try zuko.wire.decode_frame(cur_zrx.view_of()) {
+                                .Err(zuko.wire.WireError.Incomplete) => break,
+                                .Err(_) => {
+                                    queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                        code: zuko.wire.ERR_PROTOCOL,
+                                        message: "malformed wire frame",
+                                    })
+                                    clients[ci].close_after_tx = true
+                                    break
+                                },
+                                .Ok((zframe, used)) => {
+                                    consume_prefix(mut cur_zrx, used)
+                                    match move zframe {
+                                        zuko.wire.Frame.Attach { token, cols, rows, pixel_width, pixel_height } => {
+                                            if !zuko.store.is_client_authorized(auth_clients_path, token) {
+                                                queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                                    code: zuko.wire.ERR_AUTH,
+                                                    message: "client token not authorized",
+                                                })
+                                                clients[ci].close_after_tx = true
+                                                break
+                                            }
+                                            let thex = zuko.wire.token_to_hex(token)
+                                            cur_tok = thex.clone()
+                                            cur_att = true
+
+                                            // Find existing session for this token or spawn a new PTY.
+                                            let found_idx: Option<u64> = .None
+                                            for si in 0u64..sessions.len() {
+                                                if sessions[si].token_hex == thex {
+                                                    found_idx = .Some(si)
+                                                    break
+                                                }
+                                            }
+                                            match found_idx {
+                                                .Some(si) => {
+                                                    sessions[si].attached_client_id = cid
+                                                    sessions[si].detached_at_secs = 0u64
+                                                    redraw_nudge(mut sessions[si], cols, rows, pixel_width, pixel_height)
+                                                    queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Attached { token })
+                                                    // Replay active tunnel offers
+                                                    for ti in 0u64..sessions[si].tunnel_conns.len() {
+                                                        if sessions[si].tunnel_conns[ti].registered {
+                                                            queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.TunnelOffer {
+                                                                id: sessions[si].tunnel_conns[ti].tunnel_id,
+                                                                host_port: sessions[si].tunnel_conns[ti].host_port,
+                                                            })
+                                                        }
+                                                    }
+                                                },
+                                                .None => {
+                                                    let spawned = try spawn_pty_session(
+                                                        thex,
+                                                        shell,
+                                                        cfg.shell_args.clone(),
+                                                        cfg.cwd,
+                                                        cols,
+                                                        rows,
+                                                        pixel_width,
+                                                        pixel_height,
+                                                        cid,
+                                                    )
+                                                    match move spawned {
+                                                        .Ok(new_s) => {
+                                                            sessions.push(move new_s)
+                                                            queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Attached { token })
+                                                        },
+                                                        .Err(_) => {
+                                                            queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                                                code: zuko.wire.ERR_PROTOCOL,
+                                                                message: "failed to spawn PTY shell",
+                                                            })
+                                                            clients[ci].close_after_tx = true
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                        zuko.wire.Frame.Data { bytes } => {
+                                            if cur_att {
+                                                for si in 0u64..sessions.len() {
+                                                    if sessions[si].attached_client_id == cid {
+                                                        PosixPty.write_all(mut sessions[si].pty_handle, bytes.view_of())
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        zuko.wire.Frame.Resize { cols, rows, pixel_width, pixel_height } => {
+                                            if cur_att {
+                                                for si in 0u64..sessions.len() {
+                                                    if sessions[si].attached_client_id == cid {
+                                                        let c_clamped = if cols == 0u16 { 80u16 } else { cols }
+                                                        let r_clamped = if rows == 0u16 { 24u16 } else { rows }
+                                                        PosixPty.resize(sessions[si].pty_handle, PosixWinSize {
+                                                            ws_row: r_clamped,
+                                                            ws_col: c_clamped,
+                                                            ws_xpixel: pixel_width,
+                                                            ws_ypixel: pixel_height,
+                                                        })
+                                                        sessions[si].cols = c_clamped
+                                                        sessions[si].rows = r_clamped
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        zuko.wire.Frame.Ping { nonce } => {
+                                            queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Pong { nonce })
+                                        },
+                                        _ => (),
+                                    }
+                                },
+                            }
+                        }
+
+                        replace_role(mut clients[ci].role, ClientRole.TerminalWs {
+                            token_hex: cur_tok,
+                            attached: cur_att,
+                            zuko_rx: move cur_zrx,
+                        })
+                    },
+
+                    ClientRole.TunnelWs { attached, zuko_rx, upstream } => {
+                        let cur_att = attached
+                        let cur_zrx = move zuko_rx
+                        let cur_up = move upstream
+
+                        loop {
+                            let dec = http.ws_decode_frame(clients[ci].rx.view_of(), MAX_WS_FRAME)
+                            match move dec {
+                                http.WsDecoded.Incomplete => break,
+                                http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+                                    drop_client = true
+                                    break
+                                },
+                                http.WsDecoded.Frame { frame, consumed } => {
+                                    consume_prefix(mut clients[ci].rx, consumed)
+                                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                                        http.ws_encode_frame_into(mut clients[ci].tx, true, http.WS_OPCODE_CLOSE, [], .None)
+                                        clients[ci].close_after_tx = true
+                                        break
+                                    } else if frame.opcode == http.WS_OPCODE_PING {
+                                        http.ws_encode_frame_into(mut clients[ci].tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                                    } else if frame.opcode == http.WS_OPCODE_BINARY {
+                                        if !cur_att {
+                                            cur_zrx.push_bytes(frame.payload.view_of())
+                                        } else if cur_up is .Some(ufd) {
+                                            let _ = try std.sys.Net.send(ufd, frame.payload.view_of())
+                                        }
+                                    }
+                                },
+                            }
+                        }
+
+                        if !cur_att && !cur_zrx.is_empty() {
+                            match try zuko.wire.decode_frame(cur_zrx.view_of()) {
+                                .Ok((zuko.wire.Frame.TunnelAttach { token, id }, used)) => {
+                                    consume_prefix(mut cur_zrx, used)
+                                    let thex = zuko.wire.token_to_hex(token)
+                                    if !zuko.store.is_client_authorized(auth_clients_path, token) {
+                                        queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                            code: zuko.wire.ERR_AUTH,
+                                            message: "unauthorized tunnel client",
+                                        })
+                                        clients[ci].close_after_tx = true
+                                    } else if lookup_session_tunnel_port(sessions, thex, id) is .Some(port) {
+                                        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) {
+                                            .Ok(ufd) => {
+                                                let _ = try std.sys.Net.set_nonblocking(ufd, true)
+                                                match move cur_up {
+                                                    .Some(old_u) => { let _ = try std.sys.Net.close(move old_u) },
+                                                    .None => (),
+                                                }
+                                                cur_up = .Some(move ufd)
+                                                cur_att = true
+                                                queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.TunnelAttached { id })
+                                            },
+                                            .Err(_) => {
+                                                queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                                    code: zuko.wire.ERR_PROTOCOL,
+                                                    message: "could not connect to host port $port",
+                                                })
+                                                clients[ci].close_after_tx = true
+                                            },
+                                        }
+                                    } else {
+                                        queue_zuko_frame(mut clients[ci].tx, zuko.wire.Frame.Error {
+                                            code: zuko.wire.ERR_PROTOCOL,
+                                            message: "unknown or closed tunnel",
+                                        })
+                                        clients[ci].close_after_tx = true
+                                    }
+                                },
+                                .Err(zuko.wire.WireError.Incomplete) => (),
+                                _ => { drop_client = true },
+                            }
+                        }
+
+                        // Read upstream TCP -> WebSocket binary frames.
+                        if cur_att && !drop_client {
+                            if cur_up is .Some(ufd) {
+                                let up_buf = std.bytes.Bytes.new()
+                                match try std.sys.Net.recv_upto(ufd, mut up_buf, 16384u64) {
+                                    .Ok(0u64) => {
+                                        http.ws_encode_frame_into(mut clients[ci].tx, true, http.WS_OPCODE_CLOSE, [], .None)
+                                        clients[ci].close_after_tx = true
+                                    },
+                                    .Ok(_) => {
+                                        did_work = true
+                                        queue_ws_binary(mut clients[ci].tx, up_buf.view_of())
+                                    },
+                                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                                    .Err(_) => { drop_client = true },
+                                }
+                            }
+                        }
+
+                        replace_role(mut clients[ci].role, ClientRole.TunnelWs {
+                            attached: cur_att,
+                            zuko_rx: move cur_zrx,
+                            upstream: move cur_up,
+                        })
+                    },
+                }
+            }
+
+            // Flush outbound bytes to client socket.
+            if !drop_client && !clients[ci].tx.is_empty() {
+                let total_tx = clients[ci].tx.len()
+                match try std.sys.Net.send_from(clients[ci].fd, clients[ci].tx, 0u64) {
+                    .Ok(n) => {
+                        if n > 0u64 {
+                            did_work = true
+                            consume_prefix(mut clients[ci].tx, n)
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                    .Err(_) => { drop_client = true },
+                }
+                let _ = total_tx
+            }
+
+            if clients[ci].close_after_tx && clients[ci].tx.is_empty() {
+                drop_client = true
+            }
+
+            if drop_client {
+                // Detach any PTY session bound to this client (starts 5-min detached lease).
+                for si in 0u64..sessions.len() {
+                    if sessions[si].attached_client_id == cid {
+                        sessions[si].attached_client_id = 0u64
+                        sessions[si].detached_at_secs = now_s
+                    }
+                }
+                let last = clients.len() - 1u64
+                let popped = clients.pop() catch { NotFound { .. } => break }
+                if ci < last {
+                    let removed = std.mem.replace(mut clients[ci], move popped)
+                    close_client(move removed)
+                } else {
+                    close_client(move popped)
+                }
+            } else {
+                ci += 1u64
+            }
+        }
+
+        // 3. Drain PTY output, poll tunnel control sockets, and reap expired detached leases.
+        let si: u64 = 0u64
+        while si < sessions.len() {
+            scratch_pty.clear()
+            let read_res = try PosixPty.read_nonblock(mut sessions[si].pty_handle, mut scratch_pty)
+            match read_res {
+                .Ok(0u64) => { sessions[si].exited = true },
+                .Ok(_) => {
+                    did_work = true
+                    let target_cid = sessions[si].attached_client_id
+                    if target_cid != 0u64 {
+                        for ci2 in 0u64..clients.len() {
+                            if clients[ci2].id == target_cid {
+                                let raw_out = scratch_pty.view_of()
+                                let off: u64 = 0u64
+                                while off < raw_out.len {
+                                    let take = if raw_out.len - off > 32768u64 { 32768u64 } else { raw_out.len - off }
+                                    let chunk: Vec<u8> = Vec.with_capacity<u8>(take)
+                                    for k in 0u64..take { chunk.push(raw_out[off + k]) }
+                                    queue_zuko_frame(mut clients[ci2].tx, zuko.wire.Frame.Data { bytes: move chunk })
+                                    off += take
+                                }
+                                break
+                            }
+                        }
+                    }
+                },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                .Err(_) => { sessions[si].exited = true },
+            }
+
+            if !sessions[si].exited {
+                if PosixPty.has_exited(mut sessions[si].pty_handle) && sessions[si].pty_handle.eof {
+                    sessions[si].exited = true
+                }
+            }
+
+            let (offered, closed_tids) = poll_session_tunnels(mut sessions[si])
+            let target_cid = sessions[si].attached_client_id
+            if target_cid != 0u64 && (!offered.is_empty() || !closed_tids.is_empty()) {
+                for ci2 in 0u64..clients.len() {
+                    if clients[ci2].id == target_cid {
+                        for oi in 0u64..offered.len() {
+                            let (tid, port) = offered[oi]
+                            queue_zuko_frame(mut clients[ci2].tx, zuko.wire.Frame.TunnelOffer { id: tid, host_port: port })
+                        }
+                        for xi in 0u64..closed_tids.len() {
+                            queue_zuko_frame(mut clients[ci2].tx, zuko.wire.Frame.TunnelClose { id: closed_tids[xi] })
+                        }
+                        break
+                    }
+                }
+            }
+
+            let lease_expired = sessions[si].attached_client_id == 0u64
+                && sessions[si].detached_at_secs > 0u64
+                && now_s >= sessions[si].detached_at_secs + DETACHED_LEASE_SECS
+
+            if sessions[si].exited || lease_expired {
+                // Close attached WebSocket cleanly when shell exits.
+                let ac = sessions[si].attached_client_id
+                if ac != 0u64 {
+                    for ci2 in 0u64..clients.len() {
+                        if clients[ci2].id == ac {
+                            http.ws_encode_frame_into(mut clients[ci2].tx, true, http.WS_OPCODE_CLOSE, [], .None)
+                            clients[ci2].close_after_tx = true
+                            break
+                        }
+                    }
+                }
+                let last = sessions.len() - 1u64
+                let popped = sessions.pop() catch { NotFound { .. } => break }
+                if si < last {
+                    let removed = std.mem.replace(mut sessions[si], move popped)
+                    close_pty_session(move removed)
+                } else {
+                    close_pty_session(move popped)
+                }
+            } else {
+                si += 1u64
+            }
+        }
+
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+}
+
+/// Runs the full Zuko host daemon (either over pure-Blood OpenTunnel HTTPS/WSS or `--local` HTTP/WS).
+pub fn run_host(cfg: HostConfig)
+    needs {
+        PosixPtySys,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+        http.Client,
+    }
+    fails { HostError } {
+    let key_path = if cfg.key_path.is_empty() { zuko.store.host_key_path() } else { cfg.key_path.clone() }
+    let host_key = zuko.store.load_or_create_key(key_path) catch {
+        _ => fail HostError.Store { msg: "failed to load/create host key at $key_path" },
+    }
+    let host_id = zuko.wire.derive_host_id(host_key)
+    let auth_path = zuko.store.authorized_clients_path()
+    let shares_path = zuko.store.pending_shares_path()
+    let ep_path = zuko.store.current_endpoint_path()
+
+    let bind_port: u16 = if cfg.local_only && cfg.bind_port == 0u16 { 7654u16 } else { cfg.bind_port }
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(bind_port), listen_opts) catch {
+        _ => fail HostError.Io { msg: "failed to listen on 127.0.0.1:$bind_port" },
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        _ => {
+            let _ = try std.sys.Net.close(move listener)
+            fail HostError.Io { msg: "failed to read bound port" }
+        },
+    }
+
+    if cfg.local_only {
+        let local_url = "http://127.0.0.1:${actual_port}"
+        std.sys.Stdio.eprintln("zuko host listening locally at $local_url (host_id: $host_id)")
+        std.sys.Stdio.eprintln("web PWA: $local_url/")
+        std.sys.Stdio.eprintln("run `zuko share` in another terminal to pair devices.")
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let stop = cs.token()
+        serve_listener(move listener, cfg, host_id, local_url, auth_path, shares_path, ep_path, stop)?
+        return
+    }
+
+    // Pure-Blood OpenTunnel mode: provision/load identity + run TLS 1.3 bridge alongside local server.
+    let api_base = zuko.opentunnel.api_base_url()
+    let prof_dir = zuko.opentunnel.profile_dir(cfg.opentunnel_profile) catch {
+        _ => {
+            let _ = try std.sys.Net.close(move listener)
+            fail HostError.Tunnel { msg: "invalid opentunnel profile '${cfg.opentunnel_profile}'" }
+        },
+    }
+    std.sys.Stdio.eprintln("zuko host: provisioning/loading OpenTunnel profile '${cfg.opentunnel_profile}'...")
+    let identity = zuko.opentunnel.ensure_provisioned(prof_dir, api_base, 45u64, 2000u64) catch {
+        _ => {
+            let _ = try std.sys.Net.close(move listener)
+            fail HostError.Tunnel { msg: "failed to provision OpenTunnel identity (pass --local to run without OpenTunnel)" }
+        },
+    }
+    let route = if cfg.opentunnel_route.is_empty() { "zuko" } else { cfg.opentunnel_route.clone() }
+    let public_url = zuko.opentunnel.route_public_url(route, identity.hostname)
+    std.sys.Stdio.eprintln("zuko host online:")
+    std.sys.Stdio.eprintln("  public PWA & WSS URL: $public_url")
+    std.sys.Stdio.eprintln("  local loopback port:  127.0.0.1:$actual_port")
+    std.sys.Stdio.eprintln("  host id:              $host_id")
+    std.sys.Stdio.eprintln("run `zuko share` in another terminal to generate a pairing code & QR.")
+
+    let cs = std.tasks.CancelSource.new()
+    let stop = cs.token()
+    let bridge_id = zuko.opentunnel.TunnelIdentity {
+        id: identity.id.clone(),
+        hostname: identity.hostname.clone(),
+        token: identity.token.clone(),
+        certificate_expiry: identity.certificate_expiry.clone(),
+        private_key_pem: identity.private_key_pem.clone(),
+        certificate_pem: identity.certificate_pem.clone(),
+        chain_pem: identity.chain_pem.clone(),
+    }
+    let bridge_route = route.clone()
+    let bridge_api = api_base.clone()
+
+    scope {
+        let bg = fork {
+            let backoff_ms: u64 = 250u64
+            while !stop.is_cancelled() {
+                let res = try zuko.opentunnel.run_bridge_session(bridge_id, bridge_route, actual_port, bridge_api, stop)
+                match res {
+                    .Err(zuko.opentunnel.TunnelError.FatalAttach { code }) => {
+                        std.sys.Stdio.eprintln("opentunnel fatal attach error: $code")
+                        break
+                    },
+                    _ => {
+                        if stop.is_cancelled() { break }
+                        std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+                        backoff_ms = if backoff_ms * 2u64 > 30_000u64 { 30_000u64 } else { backoff_ms * 2u64 }
+                    },
+                }
+            }
+        }
+        let _ = try serve_listener(move listener, cfg, host_id, public_url, auth_path, shares_path, ep_path, stop)
+        cs.cancel()
+        let _ = bg.join_ok()
+    }
+    std.tasks.CancelSource.close(move cs)
+}

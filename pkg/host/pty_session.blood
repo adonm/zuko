@@ -1,0 +1,251 @@
+/// Detached PTY lease manager and per-session loopback TCP tunnel control socket.
+namespace zuko.host
+
+pub const TUNNEL_CTRL_MAGIC: str = "ZTUNNEL1"
+
+@derive(Eq, Show)
+pub struct ActiveTunnel {
+    pub id: [u8; 16],
+    pub host_port: u16,
+    pub ctrl_conn_idx: u64,
+}
+
+/// One client-owned control TCP connection from `zuko tunnel <port>` running inside the PTY.
+pub linear struct TunnelCtrlConn {
+    pub fd: std.os.Fd,
+    pub rx: std.bytes.Bytes,
+    pub registered: bool,
+    pub tunnel_id: [u8; 16],
+    pub host_port: u16,
+}
+
+/// One active (attached or detached) PTY shell session keyed by client `SessionToken`.
+pub linear struct PtySession {
+    pub token_hex: str,
+    pub pty_handle: PosixPty,
+    pub cols: u16,
+    pub rows: u16,
+    pub attached_client_id: u64, // 0 when detached
+    pub detached_at_secs: u64,
+    pub exited: bool,
+    pub tunnel_secret: [u8; 32],
+    pub tunnel_listener: Option<std.os.Fd>,
+    pub tunnel_conns: Vec<TunnelCtrlConn>,
+}
+
+pub fn close_tunnel_ctrl_conn(move c: TunnelCtrlConn) needs { std.sys.Net } {
+    let TunnelCtrlConn { fd, .. } = c
+    let _ = try std.sys.Net.close(move fd)
+}
+
+pub fn close_pty_session(move s: PtySession) needs { PosixPtySys, std.sys.Net } {
+    let PtySession { pty_handle, tunnel_listener, tunnel_conns, .. } = s
+    for tc in move tunnel_conns {
+        close_tunnel_ctrl_conn(move tc)
+    }
+    match move tunnel_listener {
+        .Some(lfd) => { let _ = try std.sys.Net.close(move lfd) },
+        .None => (),
+    }
+    PosixPty.kill_and_close(move pty_handle)
+}
+
+priv fn make_random_bytes32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0u8; 32]
+    let raw = std.sys.Random.bytes(32u64) catch { _ => return out }
+    let n = if raw.len() < 32u64 { raw.len() } else { 32u64 }
+    for i in 0u64..n { out[i] = raw[i] }
+    out
+}
+
+priv fn make_random_bytes16() -> [u8; 16] needs { std.sys.Random } {
+    let out: [u8; 16] = [0u8; 16]
+    let raw = std.sys.Random.bytes(16u64) catch { _ => return out }
+    let n = if raw.len() < 16u64 { raw.len() } else { 16u64 }
+    for i in 0u64..n { out[i] = raw[i] }
+    out
+}
+
+/// Spawns a fresh PTY shell with `ZUKO_TUNNEL_CONTROL_ADDR` and `ZUKO_TUNNEL_CONTROL_SECRET`
+/// exported so `zuko tunnel <port>` / `zuko files` inside the shell can register temporary tunnels.
+pub fn spawn_pty_session(
+    token_hex: str,
+    shell: str,
+    shell_args: Vec<str>,
+    cwd: str,
+    cols: u16,
+    rows: u16,
+    pixel_width: u16,
+    pixel_height: u16,
+    attached_client_id: u64,
+) -> PtySession
+    needs { PosixPtySys, std.sys.Net, std.sys.Random }
+    fails { HostError } {
+    let secret = make_random_bytes32()
+    let secret_hex = std.enc.hex_str(secret)
+
+    // Bind per-session loopback tunnel control listener on 127.0.0.1:0
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 }
+    let ctrl_port: u16 = 0u16
+    let listener_opt: Option<std.os.Fd> = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts) {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            ctrl_port = std.sys.Net.local_port(fd) catch { _ => 0u16 }
+            .Some(move fd)
+        },
+        .Err(_) => .None,
+    }
+
+    let env_overlay: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("ZUKO_SESSION", "1"),
+    ]
+    if ctrl_port > 0u16 {
+        env_overlay.push(("ZUKO_TUNNEL_CONTROL_ADDR", "127.0.0.1:${ctrl_port}"))
+        env_overlay.push(("ZUKO_TUNNEL_CONTROL_SECRET", secret_hex))
+    }
+
+    let c_clamped: u16 = if cols == 0u16 { 80u16 } else { cols }
+    let r_clamped: u16 = if rows == 0u16 { 24u16 } else { rows }
+    let ws = PosixWinSize { ws_row: r_clamped, ws_col: c_clamped, ws_xpixel: pixel_width, ws_ypixel: pixel_height }
+    let shell_cmd: Option<str> = if shell_args.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(shell_args, " "))
+    }
+    let handle = PosixPty.spawn(shell, shell_cmd, cwd, env_overlay, ws) catch {
+        err => {
+            match move listener_opt {
+                .Some(lfd) => { let _ = try std.sys.Net.close(move lfd) },
+                .None => (),
+            }
+            fail err
+        },
+    }
+    PtySession {
+        token_hex: token_hex.clone(),
+        pty_handle: move handle,
+        cols: c_clamped,
+        rows: r_clamped,
+        attached_client_id,
+        detached_at_secs: 0u64,
+        exited: false,
+        tunnel_secret: secret,
+        tunnel_listener: move listener_opt,
+        tunnel_conns: Vec.new(),
+    }
+}
+
+/// Sends a two-step `SIGWINCH` redraw nudge (`cols - 1` then `cols`) on reattach so full-screen
+/// apps (`tmux`, `vim`, shell prompts) repaint immediately without needing a replay buffer.
+pub fn redraw_nudge(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { PosixPtySys } {
+    let c = if cols == 0u16 { 80u16 } else { cols }
+    let r = if rows == 0u16 { 24u16 } else { rows }
+    let nudge_c = if c > 1u16 { c - 1u16 } else { 2u16 }
+    PosixPty.resize(sess.pty_handle, PosixWinSize { ws_row: r, ws_col: nudge_c, ws_xpixel: px_w, ws_ypixel: px_h })
+    PosixPty.resize(sess.pty_handle, PosixWinSize { ws_row: r, ws_col: c, ws_xpixel: px_w, ws_ypixel: px_h })
+    sess.cols = c
+    sess.rows = r
+}
+
+/// Polls a session's loopback tunnel control socket for newly offered or closed tunnels.
+/// Returns `(newly_offered, closed_ids)` to notify the attached client over Zuko v2 frames.
+pub fn poll_session_tunnels(mut sess: PtySession)
+    -> (Vec<([u8; 16], u16)>, Vec<[u8; 16]>)
+    needs { std.sys.Net, std.sys.Random } {
+    let offered: Vec<([u8; 16], u16)> = Vec.new()
+    let closed: Vec<[u8; 16]> = Vec.new()
+
+    // Accept pending control connections.
+    if sess.tunnel_listener is .Some(lfd) {
+        loop {
+            match try std.sys.Net.accept_nonblocking(lfd) {
+                .Ok(cfd) => {
+                    if sess.tunnel_conns.len() < 64u64 {
+                        sess.tunnel_conns.push(TunnelCtrlConn {
+                            fd: move cfd,
+                            rx: std.bytes.Bytes.new(),
+                            registered: false,
+                            tunnel_id: [0u8; 16],
+                            host_port: 0u16,
+                        })
+                    } else {
+                        let _ = try std.sys.Net.close(move cfd)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+
+    // Read handshakes (`ZTUNNEL1` + secret[32] + port[u16 BE] = 42 bytes) & detect disconnects.
+    let i: u64 = 0u64
+    while i < sess.tunnel_conns.len() {
+        let drop_it: bool = false
+        let tmp_rx = std.bytes.Bytes.new()
+        let r = try std.sys.Net.recv_upto(sess.tunnel_conns[i].fd, mut tmp_rx, 256u64)
+        if !tmp_rx.is_empty() {
+            sess.tunnel_conns[i].rx.push_bytes(tmp_rx.view_of())
+        }
+        match r {
+            .Ok(0u64) => { drop_it = true },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+            .Err(_) => { drop_it = true },
+        }
+
+        if !drop_it && !sess.tunnel_conns[i].registered && sess.tunnel_conns[i].rx.len() >= 42u64 {
+            let v = sess.tunnel_conns[i].rx.view_of()
+            let magic_ok = std.bytes.eq(v[0u64..8u64], std.bytes.of_str(TUNNEL_CTRL_MAGIC).view_of())
+            let secret_ok = std.crypto.ct_eq(v[8u64..40u64], sess.tunnel_secret)
+            let port: u16 = (v[40u64].to_u16() << 8u16) | v[41u64].to_u16()
+            if magic_ok && secret_ok && port > 0u16 {
+                let tid = make_random_bytes16()
+                sess.tunnel_conns[i].registered = true
+                sess.tunnel_conns[i].tunnel_id = tid
+                sess.tunnel_conns[i].host_port = port
+                let ack: [u8; 1] = [0u8]
+                let _ = try std.sys.Net.send(sess.tunnel_conns[i].fd, ack)
+                offered.push((tid, port))
+            } else {
+                let nack: [u8; 1] = [1u8]
+                let _ = try std.sys.Net.send(sess.tunnel_conns[i].fd, nack)
+                drop_it = true
+            }
+        }
+
+        if drop_it {
+            if sess.tunnel_conns[i].registered {
+                closed.push(sess.tunnel_conns[i].tunnel_id)
+            }
+            let last = sess.tunnel_conns.len() - 1u64
+            let popped = sess.tunnel_conns.pop() catch { NotFound { .. } => break }
+            if i < last {
+                let removed = std.mem.replace(mut sess.tunnel_conns[i], move popped)
+                close_tunnel_ctrl_conn(move removed)
+            } else {
+                close_tunnel_ctrl_conn(move popped)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    (move offered, move closed)
+}
+
+/// Looks up an active offered host port for `(token_hex, tunnel_id)`.
+pub fn lookup_session_tunnel_port(sessions: Vec<PtySession>, token_hex: str, tid: [u8; 16]) -> Option<u16> {
+    for i in 0u64..sessions.len() {
+        if sessions[i].token_hex == token_hex {
+            for j in 0u64..sessions[i].tunnel_conns.len() {
+                if sessions[i].tunnel_conns[j].registered
+                    && zuko.wire.token_ct_eq(sessions[i].tunnel_conns[j].tunnel_id, tid) {
+                    return .Some(sessions[i].tunnel_conns[j].host_port)
+                }
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,175 @@
+/// One-time pairing (`zuko share` and `zuko claim`) with Unicode QR rendering for mobile PWAs.
+namespace zuko.client
+
+@derive(std.Json)
+priv struct RemoteInfo {
+    host_id: str,
+    label: str = "zuko",
+    version: str = "",
+}
+
+@derive(std.Json)
+priv struct PairPayload {
+    code: str,
+    token_hex: str,
+    label: str,
+}
+
+@derive(Eq, Show)
+pub struct ShareOptions {
+    pub url_override: str = "",
+    pub count: u64 = 1u64,
+    pub timeout_secs: u64 = 300u64,
+}
+
+@derive(Eq, Show)
+pub struct ClaimOptions {
+    pub input: str,
+    pub url_override: str = "",
+    pub save_as: str = "",
+    pub client_label: str = "",
+    pub no_connect: bool = false,
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000u64
+}
+
+/// Generates a one-time pairing code, registers its salted SHA-256 hash in `pending_shares`,
+/// prints the code, mobile pairing URL (`#pair=...`), and a scannable Unicode QR code.
+pub fn run_share(opts: ShareOptions)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { ClientError } {
+    let now_s = now_secs()
+    let base_url: str = if !opts.url_override.is_empty() {
+        zuko.wire.strip_trailing_slash(opts.url_override.trim())
+    } else {
+        let ep_opt = zuko.store.read_current_endpoint(zuko.store.current_endpoint_path()) catch {
+            _ => fail ClientError.Store { msg: "failed to read current_endpoint" },
+        }
+        let .Some(ep) = ep_opt else {
+            fail ClientError.InvalidArg { msg: "no running zuko host found (start `zuko host` or pass `--url <url>`)" }
+        }
+        if now_s > ep.updated_epoch_secs + zuko.store.ENDPOINT_STALE_SECS {
+            fail ClientError.InvalidArg { msg: "host endpoint is stale (>5 min old); restart `zuko host` or pass `--url <url>`" }
+        }
+        ep.url
+    }
+
+    let rand4 = std.sys.Random.bytes(4u64) catch {
+        _ => fail ClientError.Io { msg: "failed to read entropy for pairing code" },
+    }
+    let r4: [u8; 4] = [rand4[0u64], rand4[1u64], rand4[2u64], rand4[3u64]]
+    let code = zuko.wire.generate_pairing_code_from_bytes(r4)
+
+    let salt_vec = std.sys.Random.bytes(16u64) catch {
+        _ => fail ClientError.Io { msg: "failed to read entropy for OTP salt" },
+    }
+    let salt: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { salt[i] = salt_vec[i] }
+    let digest = zuko.wire.hash_pairing_code(code, salt)
+
+    let expires: u64 = if opts.timeout_secs == 0u64 { 0u64 } else { now_s + opts.timeout_secs }
+    let count: u64 = if opts.count == 0u64 { 1u64 } else { opts.count }
+    zuko.store.add_pending_share(zuko.store.pending_shares_path(), zuko.store.PendingShare {
+        salt_hex: std.enc.hex_str(salt),
+        hash_hex: std.enc.hex_str(digest),
+        expires_epoch_secs: expires,
+        remaining: count,
+    }, now_s) catch {
+        _ => fail ClientError.Store { msg: "failed to record pending share" },
+    }
+
+    let pair_url = zuko.wire.build_pair_url(base_url, code)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$pair_url\n").view_of())
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Pairing code: $code")
+    std.sys.Stdio.eprintln("Mobile PWA:   scan the QR code below or open the URL above")
+    std.sys.Stdio.eprintln("CLI client:   zuko claim '$pair_url'")
+    if opts.timeout_secs > 0u64 {
+        std.sys.Stdio.eprintln("Valid for ${opts.timeout_secs}s (${count} use(s)).")
+    }
+    match try zuko.wire.encode_qr(pair_url) {
+        .Ok(qr) => {
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln(zuko.wire.render_qr_unicode(qr))
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Claims a one-time pairing URL (`https://.../#pair=<code>`) or `<code>` + `--url`,
+/// registers this device's host-scoped token via `POST /api/pair`, and saves the host.
+pub fn run_claim(opts: ClaimOptions) -> zuko.store.SavedHost
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { ClientError } {
+    let (base_url, code): (str, str) = match zuko.wire.parse_pair_url(opts.input) {
+        .Some(parsed) => (parsed.base_url, parsed.code),
+        .None => {
+            if opts.url_override.is_empty() {
+                fail ClientError.InvalidArg { msg: "pass a full pairing URL (`https://.../#pair=<code>`) or specify `--url <host-url>`" }
+            }
+            (zuko.wire.strip_trailing_slash(opts.url_override.trim()), zuko.wire.normalize_code(opts.input))
+        },
+    }
+
+    let info_req = http.ClientRequest.get("${base_url}/api/info")
+        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
+    let info_resp = http.Client.execute(info_req) catch {
+        _ => fail ClientError.Http { msg: "failed to reach ${base_url}/api/info" },
+    }
+    if info_resp.status != 200u16 {
+        fail ClientError.Http { msg: "${base_url}/api/info returned HTTP ${info_resp.status}" }
+    }
+    let info_txt = std.text.from_utf8(info_resp.body) catch {
+        std.Malformed { .. } => fail ClientError.Http { msg: "invalid UTF-8 from /api/info" },
+    }
+    let info = std.json.decode<RemoteInfo>(info_txt) catch {
+        std.json.Bad { .. } => fail ClientError.Http { msg: "invalid JSON from /api/info" },
+    }
+
+    let client_key = zuko.store.load_or_create_key(zuko.store.client_key_path()) catch {
+        _ => fail ClientError.Store { msg: "failed to load/create client_key" },
+    }
+    let token = zuko.wire.derive_session_token(client_key, info.host_id)
+    let token_hex = zuko.wire.token_to_hex(token)
+
+    let my_label = if !opts.client_label.is_empty() {
+        zuko.store.sanitize_name(opts.client_label, "cli")
+    } else {
+        let hn = std.sys.Env.hostname() catch { _ => "cli" }
+        zuko.store.sanitize_name(hn, "cli")
+    }
+
+    let payload = std.json.encode<PairPayload>(PairPayload {
+        code,
+        token_hex,
+        label: my_label,
+    })
+    let pair_req = http.ClientRequest.post("${base_url}/api/pair")
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
+    let pair_resp = http.Client.execute(pair_req) catch {
+        _ => fail ClientError.Http { msg: "failed to POST ${base_url}/api/pair" },
+    }
+    if pair_resp.status != 200u16 {
+        let err_body = std.text.from_utf8(pair_resp.body) catch { std.Malformed { .. } => "" }
+        fail ClientError.Auth { msg: "pairing rejected (HTTP ${pair_resp.status}): $err_body" }
+    }
+
+    let save_name = if !opts.save_as.is_empty() {
+        zuko.store.sanitize_name(opts.save_as, "host")
+    } else {
+        zuko.store.sanitize_name(info.label, "host")
+    }
+    let saved = zuko.store.SavedHost {
+        name: save_name.clone(),
+        url: base_url,
+        host_id: info.host_id,
+    }
+    zuko.store.save_host(zuko.store.hosts_path(), saved) catch {
+        _ => fail ClientError.Store { msg: "failed to save host '$save_name'" },
+    }
+    std.sys.Stdio.eprintln("paired and saved host '$save_name' -> ${saved.url}")
+    saved
+}

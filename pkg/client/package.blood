@@ -1,0 +1,27 @@
+/// `zuko.client`: Blood CLI terminal client, pairing share/claim flows,
+/// TCP tunnel forwarding, dufs file sharing, interactive host picker, and service management.
+Package {
+    name: "zuko.client"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "zuko.wire", caps: [] }
+        Dep { name: "zuko.store", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "zuko.opentunnel", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "isatty",
+            "tcgetattr",
+            "tcsetattr",
+            "cfmakeraw",
+            "ioctl",
+            "fcntl",
+            "read",
+            "write",
+        ]
+    }
+}

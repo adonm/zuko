@@ -1,0 +1,123 @@
+/// `zuko.host`: Zuko host daemon serving WebSocket PTY sessions, OTP pairing (`/api/pair`),
+/// temporary TCP tunnels (`/ws/tunnel`), and the mobile-first Web PWA over OpenTunnel or local HTTP.
+namespace zuko.host
+
+pub const DETACHED_LEASE_SECS: u64 = 300u64
+pub const ENDPOINT_REFRESH_SECS: u64 = 30u64
+pub const MAX_HTTP_HEAD: u64 = 16384u64
+pub const MAX_HTTP_BODY: u64 = 65536u64
+pub const MAX_WS_FRAME: u64 = 131072u64
+
+@derive(Eq, Show)
+pub enum HostError {
+    Io { msg: str },
+    Store { msg: str },
+    Tunnel { msg: str },
+    Pty { msg: str },
+}
+
+@derive(Eq, Show)
+pub struct HostConfig {
+    pub key_path: str = "",
+    pub shell: str = "",
+    pub shell_args: Vec<str> = [],
+    pub cwd: str = "",
+    pub web_dir: str = "",
+    pub local_only: bool = false,
+    pub bind_port: u16 = 0u16,
+    pub opentunnel_profile: str = "zuko",
+    pub opentunnel_route: str = "zuko",
+    pub label: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HostInfoJson {
+    pub host_id: str,
+    pub label: str,
+    pub version: str = "0.1.0",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairRequestJson {
+    pub code: str,
+    pub token_hex: str,
+    pub label: str = "client",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PairResponseJson {
+    pub ok: bool,
+    pub host_id: str,
+    pub label: str,
+}
+
+/// Maps a static PWA URL path to `(relative_file, content_type, cache_control)` if allowlisted.
+/// Strict allowlist prevents any path-traversal attacks.
+pub fn resolve_web_asset(path: str) -> Option<(str, str, str)> {
+    let clean = match try path.find("?") {
+        .Ok(q) => path[0u64..q],
+        .Err(_) => path,
+    }
+    if clean == "/" || clean == "/index.html" {
+        return .Some(("index.html", "text/html; charset=utf-8", "no-cache"))
+    }
+    if clean == "/app.css" {
+        return .Some(("app.css", "text/css; charset=utf-8", "no-cache"))
+    }
+    if clean == "/app.js" {
+        return .Some(("app.js", "text/javascript; charset=utf-8", "no-cache"))
+    }
+    if clean == "/vt_wasm.js" {
+        return .Some(("vt_wasm.js", "text/javascript; charset=utf-8", "no-cache"))
+    }
+    if clean == "/zuko_vt.wasm" {
+        return .Some(("zuko_vt.wasm", "application/wasm", "public, max-age=3600"))
+    }
+    if clean == "/manifest.json" {
+        return .Some(("manifest.json", "application/manifest+json; charset=utf-8", "no-cache"))
+    }
+    if clean == "/sw.js" {
+        return .Some(("sw.js", "text/javascript; charset=utf-8", "no-cache"))
+    }
+    if clean == "/icon.svg" {
+        return .Some(("icon.svg", "image/svg+xml", "public, max-age=86400"))
+    }
+    if clean == "/icon-192.png" {
+        return .Some(("icon-192.png", "image/png", "public, max-age=86400"))
+    }
+    if clean == "/icon-512.png" {
+        return .Some(("icon-512.png", "image/png", "public, max-age=86400"))
+    }
+    .None
+}
+
+/// Builds a complete HTTP/1.1 response with security headers.
+pub fn build_http_response(status: u16, reason: str, content_type: str, cache_control: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 256u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len)
+    out.push_str("\r\nCache-Control: ")
+    out.push_str(cache_control)
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; connect-src 'self' https: wss: ws:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds an HTTP/1.1 `101 Switching Protocols` RFC 6455 WebSocket upgrade response.
+pub fn build_ws_upgrade_response(client_key: str) -> Option<Vec<u8>> {
+    let accept = http.websocket_accept_key(client_key)
+    if accept.is_empty() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n\r\n")
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
