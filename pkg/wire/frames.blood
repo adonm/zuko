@@ -22,6 +22,14 @@ pub const TAG_TUNNEL_OFFER: u8 = 0x0Au8
 pub const TAG_TUNNEL_CLOSE: u8 = 0x0Bu8
 pub const TAG_TUNNEL_ATTACH: u8 = 0x0Cu8
 pub const TAG_TUNNEL_ATTACHED: u8 = 0x0Du8
+pub const TAG_RESUME: u8 = 0x0Eu8
+pub const TAG_RESUMED: u8 = 0x0Fu8
+pub const TAG_TAKEOVER: u8 = 0x10u8
+pub const TAG_OWNERSHIP: u8 = 0x11u8
+pub const TAG_DATA_CHUNK: u8 = 0x12u8
+
+pub const RESUME_MODE_DELTA: u8 = 0x00u8
+pub const RESUME_MODE_REHYDRATE: u8 = 0x01u8
 
 pub const ERR_AUTH: u8 = 0x01u8
 pub const ERR_PROTOCOL: u8 = 0x02u8
@@ -49,6 +57,11 @@ pub enum Frame {
     TunnelClose { id: [u8; 16] },
     TunnelAttach { token: [u8; 16], id: [u8; 16] },
     TunnelAttached { id: [u8; 16] },
+    Resume { token: [u8; 16], last_offset: u64, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16, passive: bool },
+    Resumed { token: [u8; 16], base_offset: u64, mode: u8, is_owner: bool },
+    Takeover { cols: u16, rows: u16, pixel_width: u16, pixel_height: u16 },
+    Ownership { is_owner: bool },
+    DataChunk { offset: u64, bytes: Vec<u8> },
     Unknown { tag: u8, payload_len: u16 },
 }
 
@@ -167,6 +180,48 @@ pub fn encode_frame(frame: Frame, mut out: std.bytes.Bytes) fails { WireError } 
             out.push_byte(TAG_TUNNEL_ATTACHED)
             out.push_u16_be(16u16)
             push_16(mut out, id)
+        },
+        Frame.Resume { token, last_offset, cols, rows, pixel_width, pixel_height, passive } => {
+            out.push_byte(TAG_RESUME)
+            out.push_u16_be(33u16)
+            push_16(mut out, token)
+            out.push_u64_be(last_offset)
+            out.push_u16_be(cols)
+            out.push_u16_be(rows)
+            out.push_u16_be(pixel_width)
+            out.push_u16_be(pixel_height)
+            out.push_byte(if passive { 1u8 } else { 0u8 })
+        },
+        Frame.Resumed { token, base_offset, mode, is_owner } => {
+            out.push_byte(TAG_RESUMED)
+            out.push_u16_be(26u16)
+            push_16(mut out, token)
+            out.push_u64_be(base_offset)
+            out.push_byte(mode)
+            out.push_byte(if is_owner { 1u8 } else { 0u8 })
+        },
+        Frame.Takeover { cols, rows, pixel_width, pixel_height } => {
+            out.push_byte(TAG_TAKEOVER)
+            out.push_u16_be(8u16)
+            out.push_u16_be(cols)
+            out.push_u16_be(rows)
+            out.push_u16_be(pixel_width)
+            out.push_u16_be(pixel_height)
+        },
+        Frame.Ownership { is_owner } => {
+            out.push_byte(TAG_OWNERSHIP)
+            out.push_u16_be(1u16)
+            out.push_byte(if is_owner { 1u8 } else { 0u8 })
+        },
+        Frame.DataChunk { offset, bytes } => {
+            let total: u64 = 8u64 + bytes.len()
+            if total > MAX_PAYLOAD_LEN {
+                fail WireError.PayloadTooLarge { len: total }
+            }
+            out.push_byte(TAG_DATA_CHUNK)
+            out.push_u16_be(total.to_u16())
+            out.push_u64_be(offset)
+            out.push_bytes(bytes.view_of())
         },
         Frame.Unknown { tag, payload_len: _ } => {
             out.push_byte(tag)
@@ -292,6 +347,55 @@ pub fn decode_frame(buf: [u8]) -> (Frame, u64) fails { WireError } {
             fail WireError.MalformedFrame { why: "TUNNEL_ATTACHED payload must be 16 bytes" }
         }
         Frame.TunnelAttached { id: read_16(buf, body_at) }
+    } else if tag == TAG_RESUME {
+        if plen != 33u64 {
+            fail WireError.MalformedFrame { why: "RESUME payload must be 33 bytes" }
+        }
+        Frame.Resume {
+            token: read_16(buf, body_at),
+            last_offset: read_u64_be(buf, body_at + 16u64),
+            cols: read_u16_be(buf, body_at + 24u64),
+            rows: read_u16_be(buf, body_at + 26u64),
+            pixel_width: read_u16_be(buf, body_at + 28u64),
+            pixel_height: read_u16_be(buf, body_at + 30u64),
+            passive: buf[body_at + 32u64] != 0u8,
+        }
+    } else if tag == TAG_RESUMED {
+        if plen != 26u64 {
+            fail WireError.MalformedFrame { why: "RESUMED payload must be 26 bytes" }
+        }
+        Frame.Resumed {
+            token: read_16(buf, body_at),
+            base_offset: read_u64_be(buf, body_at + 16u64),
+            mode: buf[body_at + 24u64],
+            is_owner: buf[body_at + 25u64] != 0u8,
+        }
+    } else if tag == TAG_TAKEOVER {
+        if plen != 8u64 {
+            fail WireError.MalformedFrame { why: "TAKEOVER payload must be 8 bytes" }
+        }
+        Frame.Takeover {
+            cols: read_u16_be(buf, body_at),
+            rows: read_u16_be(buf, body_at + 2u64),
+            pixel_width: read_u16_be(buf, body_at + 4u64),
+            pixel_height: read_u16_be(buf, body_at + 6u64),
+        }
+    } else if tag == TAG_OWNERSHIP {
+        if plen != 1u64 {
+            fail WireError.MalformedFrame { why: "OWNERSHIP payload must be 1 byte" }
+        }
+        Frame.Ownership { is_owner: buf[body_at] != 0u8 }
+    } else if tag == TAG_DATA_CHUNK {
+        if plen < 8u64 {
+            fail WireError.MalformedFrame { why: "DATA_CHUNK payload must be at least 8 bytes" }
+        }
+        let offset = read_u64_be(buf, body_at)
+        let dlen = plen - 8u64
+        let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+        for i in 0u64..dlen {
+            data.push(buf[body_at + 8u64 + i])
+        }
+        Frame.DataChunk { offset, bytes: move data }
     } else {
         Frame.Unknown { tag, payload_len: plen.to_u16() }
     }
@@ -362,4 +466,33 @@ pub fn token_from_hex(s: str) -> [u8; 16] fails { WireError } {
         out[i] = decoded[i]
     }
     out
+}
+
+/// Sanitizes clipboard/pasted text before sending to a remote PTY:
+/// strips C0 controls (including ESC `0x1B`, keeping `\t`, `\n`, `\r`), DEL (`0x7F`),
+/// C1 controls (`U+0080..=U+009F`), and Unicode BiDi override/isolate controls
+/// (`U+061C`, `U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`).
+pub fn sanitize_paste_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let len = input.len()
+    while at < len {
+        let dec = std.text.decode_char(input, at)
+        let cp = dec.c
+        let next = at + dec.len
+        let keep_c0 = cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+        let is_bad_ctrl = (cp < 0x20u32 && !keep_c0)
+            || cp == 0x7Fu32
+            || (cp >= 0x80u32 && cp <= 0x9Fu32)
+        let is_bidi = cp == 0x061Cu32
+            || cp == 0x200Eu32
+            || cp == 0x200Fu32
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        if !is_bad_ctrl && !is_bidi {
+            out.push_str(input[at..next])
+        }
+        at = if next > at { next } else { at + 1u64 }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
 }
