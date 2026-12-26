@@ -505,6 +505,7 @@ pub fn run_bridge_session(
                     match move state {
                         ConnTls.Open { session } => {
                             let sess = move session
+                            conns[i].tx_cipher.reserve(tls.sealed_len(upstream_data.len()))
                             if sess.seal(upstream_data.view_of(), mut conns[i].tx_cipher) is .Err(_) {
                                 drop_conn = true
                             }
@@ -521,13 +522,17 @@ pub fn run_bridge_session(
                 if flush_res is .Err(_) { return }
             }
 
+            let clean_close: bool = false
             if conns[i].local_eof {
                 let _ = try ws.send_text(encode_end(cid), io_deadline)
+                clean_close = true
                 drop_conn = true
             }
 
             if drop_conn {
-                let _ = try ws.send_text(encode_reset(cid, "upstream_io_error"), io_deadline)
+                if !clean_close {
+                    let _ = try ws.send_text(encode_reset(cid, "upstream_io_error"), io_deadline)
+                }
                 let last = conns.len() - 1u64
                 let last_item = conns.pop() catch { NotFound { .. } => break }
                 if i < last {
