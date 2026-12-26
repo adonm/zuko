@@ -816,7 +816,173 @@ def run_ei_bridge():
     finally:
         dev.close()
 
+def run_gamescope_gst_appsink(out_w, out_h, use_va_post, use_h264, inp):
+    import gi
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+    Gst.init(None)
+
+    if use_h264:
+        scale_pipe = (
+            f"vapostproc ! video/x-raw,format=NV12,width={out_w},height={out_h}"
+            if use_va_post else
+            f"videoscale ! video/x-raw,width={out_w},height={out_h} ! videoconvert ! video/x-raw,format=NV12"
+        )
+        pipe_desc = (
+            f"pipewiresrc target-object=gamescope do-timestamp=true ! "
+            f"video/x-raw,format=BGRx ! {scale_pipe} ! "
+            f"vah264enc rate-control=cbr bitrate=2400 key-int-max=30 ! "
+            f"h264parse config-interval=-1 ! "
+            f"video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline ! "
+            f"appsink name=sink sync=false max-buffers=4 drop=false"
+        )
+    else:
+        scale_pipe = (
+            f"vapostproc ! video/x-raw,format=I420,width={out_w},height={out_h}"
+            if use_va_post else
+            f"videoscale ! video/x-raw,width={out_w},height={out_h} ! videoconvert"
+        )
+        pipe_desc = (
+            f"pipewiresrc target-object=gamescope do-timestamp=true ! "
+            f"video/x-raw,format=BGRx ! {scale_pipe} ! "
+            f"jpegenc quality=55 ! "
+            f"appsink name=sink sync=false max-buffers=2 drop=true"
+        )
+
+    pipeline = Gst.parse_launch(pipe_desc)
+    sink = pipeline.get_by_name("sink")
+    stop_ev = threading.Event()
+    cleaned = [False]
+    clean_lock = threading.Lock()
+
+    def safe_teardown():
+        with clean_lock:
+            if cleaned[0]:
+                return
+            cleaned[0] = True
+        stop_ev.set()
+        try:
+            # Pause first so Gamescope sets stream paused and stops paint_pipewire()
+            # BEFORE PipeWire destroys shared buffers on NULL (avoids Gamescope/RADV UAF).
+            pipeline.set_state(Gst.State.PAUSED)
+            pipeline.get_state(200 * Gst.MSECOND)
+            time.sleep(0.22)
+        except Exception:
+            pass
+        try:
+            pipeline.set_state(Gst.State.NULL)
+            pipeline.get_state(200 * Gst.MSECOND)
+        except Exception:
+            pass
+        if inp:
+            inp.close()
+
+    def on_term(_sig, _frame):
+        safe_teardown()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    def input_loop():
+        for raw_line in sys.stdin:
+            if stop_ev.is_set() or not inp:
+                continue
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            try:
+                if cmd == "M" and len(parts) >= 3:
+                    inp.move_abs(int(parts[1]), int(parts[2]))
+                elif cmd == "B" and len(parts) >= 5:
+                    inp.button(int(parts[1]), int(parts[2]), int(parts[3]), bool(int(parts[4])))
+                elif cmd == "S" and len(parts) >= 3:
+                    inp.scroll(int(parts[1]), int(parts[2]))
+                elif cmd == "K" and len(parts) >= 3:
+                    inp.key(int(parts[1]), bool(int(parts[2])))
+            except Exception:
+                pass
+        safe_teardown()
+        os._exit(0)
+
+    threading.Thread(target=input_loop, daemon=True).start()
+
+    pipeline.set_state(Gst.State.PLAYING)
+    if inp:
+        def nudge():
+            time.sleep(0.2)
+            if stop_ev.is_set():
+                return
+            try:
+                if hasattr(inp, "nudge"):
+                    inp.nudge()
+                else:
+                    inp._emit([(2, 0, 1)])
+                    time.sleep(0.03)
+                    inp._emit([(2, 0, -1)])
+            except Exception:
+                pass
+        threading.Thread(target=nudge, daemon=True).start()
+
+    min_iv = 1.0 / max(1, FPS)
+    last_t = 0.0
+    SC = b"\\x00\\x00\\x00\\x01"
+    try:
+        while not stop_ev.is_set():
+            sample = sink.emit("try-pull-sample", 150 * Gst.MSECOND)
+            if sample is None:
+                if sink.get_property("eos"):
+                    break
+                continue
+            buf = sample.get_buffer()
+            if buf is None:
+                continue
+            ok, mapinfo = buf.map(Gst.MapFlags.READ)
+            if not ok:
+                continue
+            try:
+                data = bytes(mapinfo.data)
+            finally:
+                buf.unmap(mapinfo)
+            if not data:
+                continue
+            if use_h264:
+                is_key = not bool(buf.get_flags() & Gst.BufferFlags.DELTA_UNIT)
+                if not is_key:
+                    pos = 0
+                    while True:
+                        idx = data.find(SC, pos)
+                        if idx < 0 or idx + 4 >= len(data):
+                            break
+                        nt = data[idx + 4] & 0x1F
+                        if nt == 5 or nt == 7:
+                            is_key = True
+                            break
+                        pos = idx + 4
+                emit_pkt(3 if is_key else 2, out_w, out_h, data)
+            else:
+                now = time.monotonic()
+                if now - last_t >= min_iv:
+                    last_t = now
+                    emit_frame(out_w, out_h, data)
+    finally:
+        safe_teardown()
+
 def run_gamescope():
+    # If running inside Distrobox without host GStreamer/libei, exec directly on the host
+    # so PyGObject Gst appsink + libei share one process with graceful PAUSED PipeWire teardown.
+    if "--gamescope-host" not in sys.argv and shutil.which("host-spawn") and not shutil.which("gst-launch-1.0"):
+        os.execvp("host-spawn", [
+            "host-spawn", "-no-pty", "env",
+            f"ZUKO_DESKTOP_BACKEND={BACKEND}",
+            f"ZUKO_DESKTOP_MAX_W={MAX_W}",
+            f"ZUKO_DESKTOP_MAX_H={MAX_H}",
+            f"ZUKO_DESKTOP_FPS={FPS}",
+            f"ZUKO_DESKTOP_H264={'1' if WANT_H264 else '0'}",
+            "python3", "-u", sys.argv[0], "--gamescope-host",
+        ])
+
     gst = find_gst_launch()
     if not gst:
         raise RuntimeError("gst-launch-1.0 not available")
@@ -843,15 +1009,31 @@ def run_gamescope():
     codec_tag = "h264-gpu" if use_h264 else ("jpeg-gpu" if use_va_post else "jpeg")
     emit_status(0, f"steam-gamescope:{codec_tag}:{inp_tag}:{out_w}x{out_h}")
 
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst as _GstCheck
+        has_py_gst = True
+    except Exception:
+        has_py_gst = False
+
+    if has_py_gst:
+        run_gamescope_gst_appsink(out_w, out_h, use_va_post, use_h264, inp)
+        return
+
     gst_ref = [None]
 
     def cleanup_all():
         p = gst_ref[0]
         if p is not None:
             try:
-                p.terminate()
+                p.send_signal(signal.SIGINT)
+                p.wait(timeout=0.5)
             except Exception:
-                pass
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
         if inp:
             inp.close()
 
@@ -891,7 +1073,7 @@ def run_gamescope():
             ["videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!", "videoconvert", "!", "video/x-raw,format=NV12"]
         )
         args = gst + [
-            "-q",
+            "-e", "-q",
             "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
             "video/x-raw,format=BGRx", "!",
             *scale_pipe, "!",
@@ -907,7 +1089,7 @@ def run_gamescope():
             ["videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!", "videoconvert"]
         )
         args = gst + [
-            "-q",
+            "-e", "-q",
             "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
             "video/x-raw,format=BGRx", "!",
             *scale_pipe, "!",
@@ -935,9 +1117,7 @@ def run_gamescope():
         else:
             stream_mjpeg_pipe(proc, FPS)
     finally:
-        proc.terminate()
-        if inp:
-            inp.close()
+        cleanup_all()
 
 def portal_has_screencast():
     try:
@@ -1209,6 +1389,13 @@ def main():
 if __name__ == "__main__":
     if "--ei-bridge" in sys.argv:
         run_ei_bridge()
+    elif "--gamescope-host" in sys.argv:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        try:
+            run_gamescope()
+        except Exception as e:
+            emit_status(1, str(e))
+            sys.exit(2)
     else:
         main()
 """

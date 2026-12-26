@@ -398,7 +398,7 @@ pub fn PosixPipeProc.kill_and_close(move p: PosixPipeProc) needs { PosixPtySys }
         let st: i32 = 0i32
         let done: bool = false
         let tries: u64 = 0u64
-        while tries < 20u64 {
+        while tries < 80u64 {
             let wp = PosixPtySys.waitpid(child_pid, mut st, 1i32)
             if wp == child_pid || wp < 0i32 {
                 done = true
