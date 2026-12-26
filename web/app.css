@@ -245,22 +245,256 @@ p, li {
 }
 
 .term-canvas[hidden],
-.desktop-canvas[hidden],
+.desktop-view[hidden],
+.desktop-controls[hidden],
+.trackpad-panel[hidden],
+.gamepad-panel[hidden],
+.desk-cursor[hidden],
 .desktop-hud[hidden],
 .extra-keys[hidden] {
   display: none;
 }
 
+.desktop-view {
+  position: relative;
+  inline-size: 100%;
+  block-size: 100%;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  background: #080b10;
+}
+
+.desktop-video-wrap {
+  position: relative;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  overflow: hidden;
+  background: #000000;
+}
+
+.desk-cursor {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inline-size: 14px;
+  block-size: 14px;
+  margin-block-start: -7px;
+  margin-inline-start: -7px;
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: rgba(239, 125, 60, 0.92);
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+  z-index: 6;
+  will-change: transform;
+}
+
+.desktop-controls {
+  display: none;
+}
+
+/* Portrait phone DS-style split: 16:9 video pinned to top, ergonomic Trackpad or Steam Gamepad below */
+@media (orientation: portrait) {
+  .desktop-view:not([data-dmode="touch"]) {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .desktop-view:not([data-dmode="touch"]) .desktop-video-wrap {
+    aspect-ratio: 16 / 9;
+    max-block-size: 52dvh;
+    block-size: auto;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+  .desktop-view:not([data-dmode="touch"]) .desktop-controls {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    padding: 0.65rem;
+    background: var(--bg-page);
+  }
+}
+
+/* Landscape mobile: translucent corner overlay when Steam gamepad mode is active */
+@media (orientation: landscape) and (pointer: coarse) {
+  .desktop-view[data-dmode="steam"] .desktop-controls {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: flex-end;
+    padding: 0.75rem max(0.75rem, env(safe-area-inset-right, 0px)) 0.75rem max(0.75rem, env(safe-area-inset-left, 0px));
+    pointer-events: none;
+    z-index: 7;
+  }
+  .desktop-view[data-dmode="steam"] .gamepad-panel {
+    inline-size: 100%;
+  }
+  .desktop-view[data-dmode="steam"] .dpad-grid,
+  .desktop-view[data-dmode="steam"] .gp-center,
+  .desktop-view[data-dmode="steam"] .abxy-grid {
+    pointer-events: auto;
+    opacity: 0.82;
+  }
+}
+
+.trackpad-panel {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 0.55rem;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.trackpad-surface {
+  display: grid;
+  place-content: center;
+  padding: 1rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--border-subtle);
+  background: radial-gradient(circle at 50% 45%, #161e2e 0%, #0e131f 100%);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.trackpad-hint {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-align: center;
+  pointer-events: none;
+  opacity: 0.72;
+}
+
+.trackpad-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.55rem;
+}
+
+.pad-click-btn {
+  min-block-size: 48px;
+  border-radius: 0.65rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.pad-click-btn:active,
+.pad-click-btn[data-active="true"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+}
+
+.gamepad-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  inline-size: 100%;
+  block-size: 100%;
+  padding-inline: 0.25rem;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dpad-grid,
+.abxy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(46px, 54px));
+  grid-template-rows: repeat(3, minmax(46px, 54px));
+  gap: 4px;
+  place-items: center;
+}
+
+.gp-up, .gp-y { grid-column: 2; grid-row: 1; }
+.gp-left, .gp-x { grid-column: 1; grid-row: 2; }
+.gp-right, .gp-b { grid-column: 3; grid-row: 2; }
+.gp-down, .gp-a { grid-column: 2; grid-row: 3; }
+
+.gp-btn {
+  inline-size: 100%;
+  block-size: 100%;
+  min-inline-size: 46px;
+  min-block-size: 46px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 1.05rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.gp-dpad {
+  border-radius: 0.65rem;
+}
+
+.gp-a { border-color: var(--ok); color: var(--ok); }
+.gp-b { border-color: var(--accent); color: var(--accent); }
+.gp-x { border-color: #58a6ff; color: #58a6ff; }
+.gp-y { border-color: var(--warn); color: var(--warn); }
+
+.gp-btn:active,
+.gp-btn[data-active="true"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+  transform: scale(0.93);
+}
+
+.gp-center {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.gp-pill {
+  min-block-size: 40px;
+  min-inline-size: 62px;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.gp-pill:active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: transparent;
+}
+
 .desktop-hud {
   position: absolute;
-  inset-block-end: 0.5rem;
-  inset-inline-end: 0.5rem;
-  padding: 0.2rem 0.55rem;
+  inset-block-end: 0.45rem;
+  inset-inline-end: 0.45rem;
+  padding: 0.18rem 0.5rem;
   border-radius: 999px;
   background: rgba(17, 22, 34, 0.82);
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   pointer-events: none;
   z-index: 4;

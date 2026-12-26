@@ -222,9 +222,15 @@ function decodeFrames(buf) {
 class ZukoWebApp {
   constructor() {
     this.canvas = document.getElementById('term-canvas');
+    this.deskView = document.getElementById('desktop-view');
+    this.deskVideoWrap = document.getElementById('desktop-video-wrap');
     this.deskCanvas = document.getElementById('desktop-canvas');
     this.deskCtx = this.deskCanvas.getContext('2d');
+    this.deskCursorEl = document.getElementById('desk-cursor');
     this.deskHud = document.getElementById('desktop-hud');
+    this.trackpadPanel = document.getElementById('trackpad-panel');
+    this.trackpadSurface = document.getElementById('trackpad-surface');
+    this.gamepadPanel = document.getElementById('gamepad-panel');
     this.extraKeysEl = document.getElementById('extra-keys');
     this.deskKeysEl = document.getElementById('desktop-keys');
     this.modeTermBtn = document.getElementById('btn-mode-term');
@@ -265,8 +271,12 @@ class ZukoWebApp {
     this.deskRendering = false;
     this.deskRect = { x: 0, y: 0, w: 1, h: 1 };
     this.deskCursor = { nx: 32768, ny: 32768 };
-    this.deskDragMode = false;
+    this.deskInputMode = 'pad'; // 'pad' | 'steam' | 'touch'
+    this.deskModeUserChosen = false;
     this.deskTouch = null;
+    this.padPointers = new Map();
+    this.padGesture = null;
+    this.gpRepeatTimers = new Map();
   }
 
   setStatus(state, label) {
@@ -639,15 +649,39 @@ class ZukoWebApp {
 
   fitDesktopCanvas() {
     const dpr = window.devicePixelRatio || 1;
-    const rect = this.stage.getBoundingClientRect();
+    const rect = this.deskVideoWrap.getBoundingClientRect();
     const w = Math.max(120, Math.floor(rect.width));
     const h = Math.max(80, Math.floor(rect.height));
     this.deskCanvas.width = Math.floor(w * dpr);
     this.deskCanvas.height = Math.floor(h * dpr);
     this.deskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.deskCtx.fillStyle = '#080b10';
+    this.deskCtx.fillStyle = '#000000';
     this.deskCtx.fillRect(0, 0, w, h);
+    this.updateDeskCursorVisual();
     return { w, h };
+  }
+
+  updateDeskCursorVisual() {
+    if (!this.deskCursorEl) return;
+    const show = this.mode === 'desktop' && this.deskInputMode === 'pad';
+    this.deskCursorEl.hidden = !show;
+    if (!show) return;
+    const px = this.deskRect.x + (this.deskCursor.nx / 65535) * this.deskRect.w;
+    const py = this.deskRect.y + (this.deskCursor.ny / 65535) * this.deskRect.h;
+    this.deskCursorEl.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
+  }
+
+  setDesktopInputMode(dmode, userChosen = true) {
+    if (userChosen) this.deskModeUserChosen = true;
+    this.deskInputMode = dmode;
+    this.deskView.dataset.dmode = dmode;
+    this.trackpadPanel.hidden = dmode !== 'pad';
+    this.gamepadPanel.hidden = dmode !== 'steam';
+    for (const btn of this.deskKeysEl.querySelectorAll('.key-btn[data-dmode]')) {
+      btn.setAttribute('aria-pressed', btn.dataset.dmode === dmode ? 'true' : 'false');
+    }
+    this.updateDeskCursorVisual();
+    requestAnimationFrame(() => this.fitDesktopCanvas());
   }
 
   setMode(nextMode) {
@@ -658,11 +692,10 @@ class ZukoWebApp {
     this.modeDeskBtn.setAttribute('aria-selected', isDesk ? 'true' : 'false');
     this.canvas.hidden = isDesk;
     this.extraKeysEl.hidden = isDesk;
-    this.deskCanvas.hidden = !isDesk;
-    this.deskHud.hidden = !isDesk;
+    this.deskView.hidden = !isDesk;
     this.deskKeysEl.hidden = !isDesk;
     if (isDesk) {
-      this.fitDesktopCanvas();
+      this.setDesktopInputMode(this.deskInputMode, false);
       this.connectDesktop();
     } else {
       this.disconnectDesktop();
@@ -735,6 +768,10 @@ class ZukoWebApp {
         const backend = textDec.decode(buf.subarray(6));
         this.setStatus('connected', 'desktop');
         this.deskHud.textContent = `${w}×${h} · ${fps}fps · ${backend}`;
+        // Auto-select Steam D-pad mode on touch screens when connected to Gamescope/Steam.
+        if (!this.deskModeUserChosen && backend.startsWith('steam-gamescope') && window.matchMedia('(pointer: coarse)').matches) {
+          this.setDesktopInputMode('steam', false);
+        }
       } else if (tag === DTAG_STATUS && buf.length >= 2) {
         const code = buf[1];
         const msg = textDec.decode(buf.subarray(2));
@@ -750,7 +787,7 @@ class ZukoWebApp {
         try {
           const blob = new Blob([buf.subarray(9)], { type: 'image/jpeg' });
           const bmp = await createImageBitmap(blob);
-          const rect = this.stage.getBoundingClientRect();
+          const rect = this.deskVideoWrap.getBoundingClientRect();
           const sw = Math.max(120, Math.floor(rect.width));
           const sh = Math.max(80, Math.floor(rect.height));
           const scale = Math.min(sw / bmp.width, sh / bmp.height);
@@ -759,10 +796,11 @@ class ZukoWebApp {
           const dx = Math.floor((sw - dw) / 2);
           const dy = Math.floor((sh - dh) / 2);
           this.deskRect = { x: dx, y: dy, w: Math.max(1, dw), h: Math.max(1, dh) };
-          this.deskCtx.fillStyle = '#080b10';
+          this.deskCtx.fillStyle = '#000000';
           this.deskCtx.fillRect(0, 0, sw, sh);
           this.deskCtx.drawImage(bmp, dx, dy, dw, dh);
           bmp.close();
+          this.updateDeskCursorVisual();
           if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
         } catch {}
         this.deskRendering = false;
@@ -884,11 +922,144 @@ class ZukoWebApp {
       this.vt.scroll(ev.deltaY < 0 ? 3 : -3);
     }, { passive: false });
 
-    // Desktop canvas pointer + touch + wheel + keyboard
+    // Desktop canvas: mouse works directly; touch uses trackpad in 'pad' mode and direct tap in 'touch' mode
+    const bindTrackpadSurface = (el, onlyWhenPadMode) => {
+      el.addEventListener('pointerdown', (ev) => {
+        if (ev.pointerType !== 'touch') return;
+        if (onlyWhenPadMode && this.deskInputMode !== 'pad') return;
+        ev.preventDefault();
+        try { el.setPointerCapture(ev.pointerId); } catch {}
+        this.padPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, startX: ev.clientX, startY: ev.clientY });
+        if (this.padPointers.size === 1) {
+          this.padGesture = { startTime: performance.now(), maxFingers: 1, moved: false, scrollAcc: 0 };
+        } else if (this.padGesture) {
+          this.padGesture.maxFingers = Math.max(this.padGesture.maxFingers, this.padPointers.size);
+        }
+      });
+
+      el.addEventListener('pointermove', (ev) => {
+        if (ev.pointerType !== 'touch') return;
+        const prev = this.padPointers.get(ev.pointerId);
+        if (!prev) return;
+        const dx = ev.clientX - prev.x;
+        const dy = ev.clientY - prev.y;
+        prev.x = ev.clientX;
+        prev.y = ev.clientY;
+        if (this.padGesture && Math.hypot(ev.clientX - prev.startX, ev.clientY - prev.startY) > 9) {
+          this.padGesture.moved = true;
+        }
+        if (this.padPointers.size === 1) {
+          const rect = el.getBoundingClientRect();
+          const scale = 65535 / Math.max(220, Math.min(rect.width, rect.height) * 0.85);
+          const nx = Math.max(0, Math.min(65535, Math.round(this.deskCursor.nx + dx * scale)));
+          const ny = Math.max(0, Math.min(65535, Math.round(this.deskCursor.ny + dy * scale)));
+          this.deskCursor = { nx, ny };
+          this.updateDeskCursorVisual();
+          this.sendDesk(encodePointerMove(nx, ny));
+        } else if (this.padPointers.size === 2 && this.padGesture) {
+          this.padGesture.scrollAcc += dy;
+          if (Math.abs(this.padGesture.scrollAcc) >= 22) {
+            const step = this.padGesture.scrollAcc > 0 ? -1 : 1;
+            this.padGesture.scrollAcc = 0;
+            this.sendDesk(encodePointerScroll(0, step));
+          }
+        }
+      });
+
+      const endPad = (ev) => {
+        if (!this.padPointers.has(ev.pointerId)) return;
+        this.padPointers.delete(ev.pointerId);
+        if (this.padPointers.size === 0 && this.padGesture) {
+          const g = this.padGesture;
+          this.padGesture = null;
+          const dt = performance.now() - g.startTime;
+          if (!g.moved && dt < 280) {
+            const btn = g.maxFingers >= 2 ? 2 : 0;
+            this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btn, true));
+            this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btn, false));
+          }
+        }
+      };
+      el.addEventListener('pointerup', endPad);
+      el.addEventListener('pointercancel', endPad);
+    };
+
+    bindTrackpadSurface(this.trackpadSurface, false);
+    bindTrackpadSurface(this.deskCanvas, true);
+
+    // Physical-feel Left/Right trackpad buttons (support press-and-hold for click+drag!)
+    const bindPadClickBtn = (id, btnNum) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        try { el.setPointerCapture(ev.pointerId); } catch {}
+        el.dataset.active = 'true';
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btnNum, true));
+      });
+      const rel = () => {
+        if (el.dataset.active !== 'true') return;
+        el.dataset.active = 'false';
+        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, btnNum, false));
+      };
+      el.addEventListener('pointerup', rel);
+      el.addEventListener('pointercancel', rel);
+    };
+    bindPadClickBtn('btn-pad-left', 0);
+    bindPadClickBtn('btn-pad-right', 2);
+
+    // Steam Big Picture Gamepad panel (D-pad with hold-to-repeat + ABXY + STEAM/QAM combos)
+    const sendCombo = (keysyms) => {
+      for (const k of keysyms) this.sendDesk(encodeDesktopKey(k, true));
+      for (let i = keysyms.length - 1; i >= 0; i--) this.sendDesk(encodeDesktopKey(keysyms[i], false));
+    };
+    const stopRepeat = (id) => {
+      const t = this.gpRepeatTimers.get(id);
+      if (t) {
+        clearTimeout(t.delay);
+        clearInterval(t.iv);
+        this.gpRepeatTimers.delete(id);
+      }
+    };
+    this.gamepadPanel.addEventListener('pointerdown', (ev) => {
+      const btn = ev.target.closest('[data-gp-key], [data-gp-combo]');
+      if (!btn) return;
+      ev.preventDefault();
+      try { btn.setPointerCapture(ev.pointerId); } catch {}
+      btn.dataset.active = 'true';
+      if (btn.dataset.gpCombo) {
+        if (btn.dataset.gpCombo === 'steam') sendCombo([0xffe3, 0x31]); // Ctrl+1 -> Steam Menu
+        else if (btn.dataset.gpCombo === 'qam') sendCombo([0xffe3, 0x32]); // Ctrl+2 -> Quick Access Menu
+        return;
+      }
+      const ks = keyToX11Keysym(btn.dataset.gpKey);
+      if (!ks) return;
+      this.sendDesktopTapKey(ks);
+      if (btn.classList.contains('gp-dpad')) {
+        stopRepeat(ev.pointerId);
+        const delay = setTimeout(() => {
+          const iv = setInterval(() => this.sendDesktopTapKey(ks), 115);
+          const cur = this.gpRepeatTimers.get(ev.pointerId);
+          if (cur) cur.iv = iv;
+        }, 280);
+        this.gpRepeatTimers.set(ev.pointerId, { delay, iv: null });
+      }
+    });
+    const endGp = (ev) => {
+      stopRepeat(ev.pointerId);
+      for (const el of this.gamepadPanel.querySelectorAll('[data-active="true"]')) {
+        el.dataset.active = 'false';
+      }
+    };
+    this.gamepadPanel.addEventListener('pointerup', endGp);
+    this.gamepadPanel.addEventListener('pointercancel', endGp);
+
+    // Desktop canvas direct mouse + direct touch (when in 'touch' mode)
     this.deskCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
     this.deskCanvas.addEventListener('pointerdown', (ev) => {
-      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
       if (ev.pointerType === 'touch') {
+        if (this.deskInputMode !== 'touch') return;
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         const longTimer = setTimeout(() => {
           if (this.deskTouch && !this.deskTouch.moved) {
             this.deskTouch.longFired = true;
@@ -897,12 +1068,9 @@ class ZukoWebApp {
           }
         }, 450);
         this.deskTouch = { startX: ev.clientX, startY: ev.clientY, moved: false, longFired: false, longTimer };
-        if (this.deskDragMode) {
-          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, true));
-        } else {
-          this.sendDesk(encodePointerMove(pt.nx, pt.ny));
-        }
+        this.sendDesk(encodePointerMove(pt.nx, pt.ny));
       } else {
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         this.deskCanvas.focus({ preventScroll: true });
         const btn = ev.button === 2 ? 2 : (ev.button === 1 ? 1 : 0);
         this.sendDesk(encodePointerBtn(pt.nx, pt.ny, btn, true));
@@ -910,33 +1078,33 @@ class ZukoWebApp {
     });
 
     this.deskCanvas.addEventListener('pointermove', (ev) => {
-      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
       if (ev.pointerType === 'touch') {
-        if (!this.deskTouch) return;
+        if (this.deskInputMode !== 'touch' || !this.deskTouch) return;
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         if (Math.hypot(ev.clientX - this.deskTouch.startX, ev.clientY - this.deskTouch.startY) > 8) {
           this.deskTouch.moved = true;
           clearTimeout(this.deskTouch.longTimer);
         }
         this.sendDesk(encodePointerMove(pt.nx, pt.ny));
       } else {
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         this.sendDesk(encodePointerMove(pt.nx, pt.ny));
       }
     });
 
     this.deskCanvas.addEventListener('pointerup', (ev) => {
-      const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
       if (ev.pointerType === 'touch') {
-        if (!this.deskTouch) return;
+        if (this.deskInputMode !== 'touch' || !this.deskTouch) return;
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         clearTimeout(this.deskTouch.longTimer);
         const t = this.deskTouch;
         this.deskTouch = null;
-        if (this.deskDragMode) {
-          this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, false));
-        } else if (!t.moved && !t.longFired) {
+        if (!t.moved && !t.longFired) {
           this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, true));
           this.sendDesk(encodePointerBtn(pt.nx, pt.ny, 0, false));
         }
       } else {
+        const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         const btn = ev.button === 2 ? 2 : (ev.button === 1 ? 1 : 0);
         this.sendDesk(encodePointerBtn(pt.nx, pt.ny, btn, false));
       }
@@ -1069,23 +1237,12 @@ class ZukoWebApp {
       const btn = ev.target.closest('.key-btn');
       if (!btn) return;
       const shouldKeepKbd = this.kbdOpen || document.activeElement === this.mobileInput;
+      if (btn.dataset.dmode) {
+        this.setDesktopInputMode(btn.dataset.dmode, true);
+        return;
+      }
       const act = btn.dataset.desk;
-      if (act === 'lclick') {
-        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 0, true));
-        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 0, false));
-      } else if (act === 'rclick') {
-        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 2, true));
-        this.sendDesk(encodePointerBtn(this.deskCursor.nx, this.deskCursor.ny, 2, false));
-      } else if (act === 'drag') {
-        this.deskDragMode = !this.deskDragMode;
-        btn.setAttribute('aria-pressed', this.deskDragMode ? 'true' : 'false');
-      } else if (act === 'scroll-up') {
-        this.sendDesk(encodePointerScroll(0, -3));
-      } else if (act === 'scroll-down') {
-        this.sendDesk(encodePointerScroll(0, 3));
-      } else if (act === 'enter') {
-        this.sendDesktopTapKey(0xff0d);
-      } else if (act === 'super') {
+      if (act === 'super') {
         this.sendDesktopTapKey(0xffeb);
       } else if (act === 'esc') {
         this.sendDesktopTapKey(0xff1b);
