@@ -235,6 +235,7 @@ class ZukoWebApp {
     this.titleEl = document.getElementById('term-title');
     this.overlay = document.getElementById('overlay-banner');
     this.overlayMsg = document.getElementById('overlay-message');
+    this.pairBtn = document.getElementById('btn-pair');
     this.takeoverBtn = document.getElementById('btn-takeover');
     this.readonlyBanner = document.getElementById('readonly-banner');
     this.pairDialog = document.getElementById('pair-dialog');
@@ -291,10 +292,12 @@ class ZukoWebApp {
   showOverlay(msg) {
     this.overlayMsg.textContent = msg;
     this.overlay.hidden = false;
+    if (this.pairBtn) this.pairBtn.hidden = false;
   }
 
   hideOverlay() {
     this.overlay.hidden = true;
+    if (this.pairBtn) this.pairBtn.hidden = Boolean(this.getSavedToken());
   }
 
   tokenKey() {
@@ -309,10 +312,12 @@ class ZukoWebApp {
 
   saveToken(token16) {
     localStorage.setItem(this.tokenKey(), bytesToHex(token16));
+    if (this.pairBtn) this.pairBtn.hidden = true;
   }
 
   clearToken() {
     localStorage.removeItem(this.tokenKey());
+    if (this.pairBtn) this.pairBtn.hidden = false;
   }
 
   async init() {
@@ -1078,6 +1083,8 @@ class ZukoWebApp {
         this.sendDesk(encodePointerScroll(0, -3));
       } else if (act === 'scroll-down') {
         this.sendDesk(encodePointerScroll(0, 3));
+      } else if (act === 'enter') {
+        this.sendDesktopTapKey(0xff0d);
       } else if (act === 'super') {
         this.sendDesktopTapKey(0xffeb);
       } else if (act === 'esc') {

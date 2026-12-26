@@ -30,7 +30,7 @@ Host options:
   --shell <PATH>               Shell binary (default: $$SHELL or /bin/bash)
   --cwd <DIR>                  Initial working directory for spawned shells
   --label <NAME>               Host display label (default: hostname)
-  --desktop-backend <MODE>     Desktop backend: auto, portal, x11, or test (default: auto)
+  --desktop-backend <MODE>     Desktop backend: auto, gamescope, portal, x11, or test (default: auto)
   --desktop-fps <FPS>          Desktop target frame rate 1..30 (default: 15)
 """)
 }

@@ -50,14 +50,17 @@ def parse_jpeg_size(jpg):
         i += 2 + seglen
     return MAX_W, MAX_H
 
-def stream_mjpeg_pipe(proc):
+def stream_mjpeg_pipe(proc, max_fps=15):
     buf = bytearray()
     fd = proc.stdout.fileno()
+    min_dt = 1.0 / float(max(1, max_fps))
+    last_emit = 0.0
     while True:
         chunk = os.read(fd, 65536)
         if not chunk:
             break
         buf.extend(chunk)
+        latest = None
         while True:
             soi = buf.find(b"\\xff\\xd8")
             if soi < 0:
@@ -70,10 +73,14 @@ def stream_mjpeg_pipe(proc):
                 if len(buf) > 4 * 1024 * 1024:
                     buf.clear()
                 break
-            jpg = bytes(buf[:eoi + 2])
+            latest = bytes(buf[:eoi + 2])
             del buf[:eoi + 2]
-            w, h = parse_jpeg_size(jpg)
-            emit_frame(w, h, jpg)
+        if latest is not None:
+            now = time.monotonic()
+            if last_emit == 0.0 or (now - last_emit) >= min_dt:
+                last_emit = now
+                w, h = parse_jpeg_size(latest)
+                emit_frame(w, h, latest)
 
 # --- Minimal stdlib D-Bus client (AF_UNIX + SCM_RIGHTS) for xdg-desktop-portal ---
 class DBusConn:
@@ -333,10 +340,181 @@ def find_gst_launch():
     if shutil.which("gst-launch-1.0"):
         return ["gst-launch-1.0"]
     if os.path.exists("/run/.containerenv") and shutil.which("host-spawn"):
-        r = subprocess.run(["host-spawn", "which", "gst-launch-1.0"], capture_output=True, text=True)
+        r = subprocess.run(["host-spawn", "-no-pty", "which", "gst-launch-1.0"], capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
-            return ["host-spawn", r.stdout.strip()]
+            return ["host-spawn", "-no-pty", r.stdout.strip().splitlines()[-1].strip()]
     return None
+
+def has_gamescope_pipewire():
+    cmd = ["pw-cli", "list-objects", "Node"]
+    if not shutil.which("pw-cli") and os.path.exists("/run/.containerenv") and shutil.which("host-spawn"):
+        cmd = ["host-spawn", "-no-pty", "pw-cli", "list-objects", "Node"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        return 'node.name = "gamescope"' in r.stdout
+    except Exception:
+        return False
+
+# --- Virtual Linux /dev/uinput pointer + keyboard (works in Steam/Gamescope & Wayland) ---
+class UInputDevice:
+    KEYSYM_TO_EVDEV = {
+        0xff1b: (1, False), 0xff08: (14, False), 0xff09: (15, False), 0xff0d: (28, False),
+        0x0020: (57, False), 0xff50: (102, False), 0xff52: (103, False), 0xff55: (104, False),
+        0xff51: (105, False), 0xff53: (106, False), 0xff57: (107, False), 0xff54: (108, False),
+        0xff56: (109, False), 0xff63: (110, False), 0xffff: (111, False),
+        0xffe1: (42, False), 0xffe2: (54, False), 0xffe3: (29, False), 0xffe4: (97, False),
+        0xffe9: (56, False), 0xffea: (100, False), 0xffeb: (125, False),
+        0xffbe: (59, False), 0xffbf: (60, False), 0xffc0: (61, False), 0xffc1: (62, False),
+        0xffc2: (63, False), 0xffc3: (64, False), 0xffc4: (65, False), 0xffc5: (66, False),
+        0xffc6: (67, False), 0xffc7: (68, False), 0xffc8: (87, False), 0xffc9: (88, False),
+    }
+    ASCII_MAP = {
+        "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+        "-": 12, "=": 13, "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22,
+        "i": 23, "o": 24, "p": 25, "[": 26, "]": 27, "a": 30, "s": 31, "d": 32, "f": 33,
+        "g": 34, "h": 35, "j": 36, "k": 37, "l": 38, ";": 39, "'": 40, "`": 41, "\\\\": 43,
+        "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50, ",": 51, ".": 52, "/": 53,
+    }
+    SHIFT_MAP = {
+        "!": 2, "@": 3, "#": 4, "$": 5, "%": 6, "^": 7, "&": 8, "*": 9, "(": 10, ")": 11,
+        "_": 12, "+": 13, "{": 26, "}": 27, ":": 39, '"': 40, "~": 41, "|": 43, "<": 51, ">": 52, "?": 53,
+    }
+
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        UI_SET_EVBIT = 0x40045564
+        UI_SET_KEYBIT = 0x40045565
+        UI_SET_RELBIT = 0x40045566
+        UI_SET_ABSBIT = 0x40045567
+        UI_DEV_SETUP = 0x405c5503
+        UI_ABS_SETUP = 0x401c5504
+        UI_DEV_CREATE = 0x5501
+        for ev in (1, 2, 3):  # EV_KEY, EV_REL, EV_ABS
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, ev)
+        for btn in (272, 273, 274):  # BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, btn)
+        for kc in range(1, 128):
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, kc)
+        for rel in (0, 1, 6, 8):  # REL_X, REL_Y, REL_HWHEEL, REL_WHEEL
+            fcntl.ioctl(self.fd, UI_SET_RELBIT, rel)
+        for ab in (0, 1):  # ABS_X, ABS_Y
+            fcntl.ioctl(self.fd, UI_SET_ABSBIT, ab)
+            # struct uinput_abs_setup { __u16 code; struct input_absinfo { value, min, max, fuzz, flat, res } }
+            fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("<Hxxiiiiii", ab, 0, 0, 65535, 0, 0, 0))
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("<HHHH80sI", 0x03, 0x1d6b, 0x0104, 1, b"zuko-steam-input", 0))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        time.sleep(0.08)
+
+    def _emit(self, events):
+        pkt = b"".join(struct.pack("llHHi", 0, 0, t, c, v) for (t, c, v) in events)
+        pkt += struct.pack("llHHi", 0, 0, 0, 0, 0)  # SYN_REPORT
+        os.write(self.fd, pkt)
+
+    def move_abs(self, nx, ny):
+        self._emit([(3, 0, max(0, min(65535, nx))), (3, 1, max(0, min(65535, ny)))])
+
+    def button(self, nx, ny, btn_idx, pressed):
+        code = {0: 272, 1: 274, 2: 273}.get(btn_idx, 272)
+        self._emit([(3, 0, max(0, min(65535, nx))), (3, 1, max(0, min(65535, ny))), (1, code, 1 if pressed else 0)])
+
+    def scroll(self, dx, dy):
+        evs = []
+        if dy != 0: evs.append((2, 8, -1 if dy > 0 else 1))
+        if dx != 0: evs.append((2, 6, 1 if dx > 0 else -1))
+        if evs: self._emit(evs)
+
+    def key(self, keysym, pressed):
+        st = 1 if pressed else 0
+        pair = self.KEYSYM_TO_EVDEV.get(keysym)
+        if pair is None and 0x20 <= keysym <= 0x7e:
+            ch = chr(keysym)
+            if "A" <= ch <= "Z":
+                pair = (self.ASCII_MAP.get(ch.lower(), 0), True)
+            elif ch in self.ASCII_MAP:
+                pair = (self.ASCII_MAP[ch], False)
+            elif ch in self.SHIFT_MAP:
+                pair = (self.SHIFT_MAP[ch], True)
+        if not pair or not pair[0]:
+            return
+        kc, need_shift = pair
+        evs = []
+        if need_shift and st: evs.append((1, 42, 1))
+        evs.append((1, kc, st))
+        if need_shift and not st: evs.append((1, 42, 0))
+        self._emit(evs)
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, 0x5502)  # UI_DEV_DESTROY
+        except Exception:
+            pass
+        try:
+            os.close(self.fd)
+        except Exception:
+            pass
+
+def run_gamescope():
+    gst = find_gst_launch()
+    if not gst:
+        raise RuntimeError("gst-launch-1.0 not available")
+    uinput = None
+    try:
+        uinput = UInputDevice()
+    except Exception:
+        uinput = None
+
+    # Keep 16:9 friendly dimensions (even width/height)
+    out_w = (MAX_W // 2) * 2
+    out_h = (MAX_H // 2) * 2
+    emit_status(0, f"steam-gamescope:{out_w}x{out_h}")
+
+    def uinput_loop():
+        if not uinput:
+            return
+        for raw_line in sys.stdin:
+            parts = raw_line.strip().split()
+            if not parts: continue
+            cmd = parts[0]
+            try:
+                if cmd == "M" and len(parts) >= 3:
+                    uinput.move_abs(int(parts[1]), int(parts[2]))
+                elif cmd == "B" and len(parts) >= 5:
+                    uinput.button(int(parts[1]), int(parts[2]), int(parts[3]), bool(int(parts[4])))
+                elif cmd == "S" and len(parts) >= 3:
+                    uinput.scroll(int(parts[1]), int(parts[2]))
+                elif cmd == "K" and len(parts) >= 3:
+                    uinput.key(int(parts[1]), bool(int(parts[2])))
+            except Exception:
+                pass
+
+    threading.Thread(target=uinput_loop, daemon=True).start()
+
+    args = gst + [
+        "-q",
+        "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
+        "video/x-raw,format=BGRx", "!",
+        "videoscale", "!", f"video/x-raw,width={out_w},height={out_h}", "!",
+        "videoconvert", "!",
+        "jpegenc", "quality=72", "!", "fdsink", "fd=1", "sync=false",
+    ]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        # Gentle 1px nudge right after startup so idle Steam screen paints an immediate frame.
+        if uinput:
+            def nudge():
+                time.sleep(0.25)
+                try:
+                    uinput._emit([(2, 0, 1)])
+                    time.sleep(0.03)
+                    uinput._emit([(2, 0, -1)])
+                except Exception:
+                    pass
+            threading.Thread(target=nudge, daemon=True).start()
+        stream_mjpeg_pipe(proc, FPS)
+    finally:
+        proc.terminate()
+        if uinput:
+            uinput.close()
 
 def portal_has_screencast():
     try:
@@ -483,15 +661,14 @@ def run_portal():
     args = gst + [
         "-q",
         *pw_arg.split(), "!",
-        "videorate", "!", f"video/x-raw,framerate={FPS}/1", "!",
         "videoconvert", "!", "videoscale", "!",
         f"video/x-raw,width=[1,{MAX_W}],height=[1,{MAX_H}]", "!",
-        "jpegenc", "quality=75", "!", "fdsink", "fd=1",
+        "jpegenc", "quality=75", "!", "fdsink", "fd=1", "sync=false",
     ]
     pass_fds = (pw_fd,) if (pw_fd >= 0 and gst[0] != "host-spawn") else ()
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=pass_fds)
     try:
-        stream_mjpeg_pipe(proc)
+        stream_mjpeg_pipe(proc, FPS)
     finally:
         proc.terminate()
 
@@ -574,7 +751,7 @@ def run_x11():
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     try:
-        stream_mjpeg_pipe(proc)
+        stream_mjpeg_pipe(proc, FPS)
     finally:
         proc.terminate()
         x11.XCloseDisplay(dpy)
@@ -582,11 +759,19 @@ def run_x11():
 def main():
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     try:
-        if BACKEND == "portal":
+        if BACKEND == "gamescope" or BACKEND == "steam":
+            run_gamescope()
+        elif BACKEND == "portal":
             run_portal()
         elif BACKEND == "x11":
             run_x11()
         else:
+            if has_gamescope_pipewire() and find_gst_launch():
+                try:
+                    run_gamescope()
+                    return
+                except Exception:
+                    pass
             if portal_has_screencast() and find_gst_launch():
                 try:
                     run_portal()
