@@ -1,9 +1,0 @@
-/// `zuko.wire`: pure-Blood Zuko v2 binary wire protocol, petname pairing codes,
-/// per-host session token derivation, and Unicode QR code encoder.
-Package {
-    name: "zuko.wire"
-    version: "0.1.0"
-    caps: []
-    test_caps: []
-    deps: []
-}

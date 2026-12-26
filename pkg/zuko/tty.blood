@@ -1,5 +1,5 @@
 /// Zero-C POSIX raw TTY guard and window-size (`TIOCGWINSZ`) reader for Linux and macOS.
-namespace zuko.client
+namespace zuko
 
 @repr(C) @derive(Copy, Eq, Show)
 pub struct TtyWinSize {
@@ -117,5 +117,55 @@ pub fn write_stdout_all(bytes: [u8]) needs { PosixTtySys } {
                 break
             },
         }
+    }
+}
+
+/// Interactive numbered/fuzzy host picker for bare `zuko` on a TTY.
+pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
+    needs { std.sys.Stdio } {
+    if hosts.is_empty() { return .None }
+    std.sys.Stdio.eprintln("Select a host to connect (enter number or name filter, empty to cancel):")
+    for i in 0u64..hosts.len() {
+        std.sys.Stdio.eprintln("  ${i + 1u64}) ${hosts[i].name}  (${hosts[i].url})")
+    }
+    std.sys.Stdio.eprintln("> ")
+    let line_buf = std.bytes.Bytes.new()
+    let _ = try std.sys.Stdio.read_in(mut line_buf)
+    let raw = line_buf.to_str() catch { std.Malformed { .. } => "" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+
+    let parsed_num: Option<u64> = try std.num.parse_u64(trimmed)
+    if parsed_num is .Some(num) {
+        if num >= 1u64 && num <= hosts.len() {
+            let h = hosts[num - 1u64]
+            return .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+        }
+    }
+
+    // Score using Blood's `pkg/fuzzy` matcher!
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let needle = std.bytes.of_str(trimmed)
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -1i64
+    for i in 0u64..hosts.len() {
+        if hosts[i].name == trimmed {
+            let h = hosts[i]
+            return .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+        }
+        let hay = std.bytes.of_str(hosts[i].name)
+        if matcher.score_only(needle.view_of(), hay.view_of()) is .Some(sc) {
+            if sc > best_score {
+                best_score = sc
+                best_idx = .Some(i)
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => {
+            let h = hosts[idx]
+            .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+        },
+        .None => .None,
     }
 }

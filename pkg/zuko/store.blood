@@ -7,7 +7,7 @@
 /// - `hosts`: `name\turl\thost_id` lines, most-recently-used first (`0600`)
 /// - `authorized_clients`: `name\ttoken_hex` lines (`0600`)
 /// - `pending_shares`: active pairing OTP tickets `salt_hex\thash_hex\texpires_epoch_secs\tremaining`
-namespace zuko.store
+namespace zuko
 
 pub const ENDPOINT_STALE_SECS: u64 = 300u64
 
@@ -356,15 +356,15 @@ pub fn load_authorized_clients(path: str) -> Vec<AuthorizedClient> needs { std.s
         if fields.len() < 2u64 {
             fail StoreError.InvalidData { why: "malformed authorized_clients entry: $line" }
         }
-        let tok = zuko.wire.token_from_hex(fields[1u64]) catch {
+        let tok = token_from_hex(fields[1u64]) catch {
             _ => fail StoreError.InvalidData { why: "invalid token hex in authorized_clients" },
         }
-        if zuko.wire.is_zero_token(tok) {
+        if is_zero_token(tok) {
             fail StoreError.InvalidData { why: "zero token in authorized_clients" }
         }
         out.push(AuthorizedClient {
             name: fields[0u64].clone(),
-            token_hex: zuko.wire.token_to_hex(tok),
+            token_hex: token_to_hex(tok),
         })
     }
     out
@@ -384,10 +384,10 @@ priv fn write_authorized_clients(path: str, clients: Vec<AuthorizedClient>) need
 
 /// Adds or replaces an authorized client (deduplicating by both name and token).
 pub fn authorize_client(path: str, name: str, token: [u8; 16]) needs { std.sys.Fs } fails { StoreError } {
-    if zuko.wire.is_zero_token(token) {
+    if is_zero_token(token) {
         fail StoreError.InvalidData { why: "refusing to authorize zero token" }
     }
-    let tok_hex = zuko.wire.token_to_hex(token)
+    let tok_hex = token_to_hex(token)
     let clean_name = sanitize_name(name, "client")
     let existing = load_authorized_clients(path)?
     let next: Vec<AuthorizedClient> = Vec.with_capacity<AuthorizedClient>(existing.len() + 1u64)
@@ -406,7 +406,7 @@ pub fn authorize_client(path: str, name: str, token: [u8; 16]) needs { std.sys.F
 /// Constant-time check that `token` is non-zero and present in `authorized_clients`.
 /// Fail-closed: returns `false` on missing/corrupt files.
 pub fn is_client_authorized(path: str, token: [u8; 16]) -> bool needs { std.sys.Fs } {
-    if zuko.wire.is_zero_token(token) {
+    if is_zero_token(token) {
         return false
     }
     let clients = load_authorized_clients(path) catch {
@@ -414,10 +414,10 @@ pub fn is_client_authorized(path: str, token: [u8; 16]) -> bool needs { std.sys.
     }
     let matched: bool = false
     for i in 0u64..clients.len() {
-        let parsed = zuko.wire.token_from_hex(clients[i].token_hex) catch {
+        let parsed = token_from_hex(clients[i].token_hex) catch {
             _ => continue,
         }
-        if zuko.wire.token_ct_eq(parsed, token) {
+        if token_ct_eq(parsed, token) {
             matched = true
         }
     }
@@ -553,7 +553,7 @@ pub fn consume_pending_share(path: str, code: str, now_secs: u64) -> bool needs 
         for j in 0u64..16u64 { salt[j] = salt_vec[j] }
         let expected: [u8; 32] = [0u8; 32]
         for j in 0u64..32u64 { expected[j] = hash_vec[j] }
-        let computed = zuko.wire.hash_pairing_code(code, salt)
+        let computed = hash_pairing_code(code, salt)
         if std.crypto.ct_eq(computed, expected) && matched_idx is .None {
             matched_idx = .Some(i)
         }

@@ -1,0 +1,42 @@
+/// `zuko`: private remote shells over OpenTunnel + WebSocket + installable Web PWA.
+Package {
+    name: "zuko"
+    version: "0.2.0"
+    entry: "zuko.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "posix_openpt",
+            "grantpt",
+            "unlockpt",
+            "ptsname",
+            "open",
+            "close",
+            "read",
+            "write",
+            "fcntl",
+            "ioctl",
+            "fork",
+            "setsid",
+            "dup2",
+            "setenv",
+            "chdir",
+            "execl",
+            "waitpid",
+            "kill",
+            "_exit",
+            "isatty",
+            "tcgetattr",
+            "tcsetattr",
+            "cfmakeraw",
+        ]
+    }
+}

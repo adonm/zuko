@@ -2,7 +2,7 @@
 ///
 /// Uses POSIX.1-2001 `posix_openpt` / `grantpt` / `unlockpt` / `ptsname` + `fork` / `setsid` /
 /// `TIOCSCTTY` / `TIOCSWINSZ` directly through libc with zero `.c` files and zero `unsafe`.
-namespace zuko.host
+namespace zuko
 
 @repr(C) @derive(Copy, Eq, Show)
 pub struct PosixWinSize {
@@ -73,29 +73,29 @@ pub fn PosixPty.spawn(
     cwd: str,
     env_pairs: Vec<(str, str)>,
     ws: PosixWinSize,
-) -> PosixPty needs { PosixPtySys } fails { HostError } {
+) -> PosixPty needs { PosixPtySys } fails { ZukoError } {
     let master = PosixPtySys.posix_openpt(2i32 | o_noctty()) catch {
-        _ => fail HostError.Pty { msg: "posix_openpt failed" },
+        _ => fail ZukoError.Pty { msg: "posix_openpt failed" },
     }
     if master < 0i32 {
-        fail HostError.Pty { msg: "posix_openpt returned negative fd" }
+        fail ZukoError.Pty { msg: "posix_openpt returned negative fd" }
     }
     let ok_g = try PosixPtySys.grantpt(master)
     let ok_u = try PosixPtySys.unlockpt(master)
     if ok_g is .Err(_) || ok_u is .Err(_) {
         let _ = PosixPtySys.close(master)
-        fail HostError.Pty { msg: "grantpt/unlockpt failed" }
+        fail ZukoError.Pty { msg: "grantpt/unlockpt failed" }
     }
     let slave_name = match PosixPtySys.ptsname(master) {
         .Some(c) => c.to_str() catch {
             std.Malformed { .. } => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "ptsname returned non-UTF-8" }
+                fail ZukoError.Pty { msg: "ptsname returned non-UTF-8" }
             },
         },
         .None => {
             let _ = PosixPtySys.close(master)
-            fail HostError.Pty { msg: "ptsname failed" }
+            fail ZukoError.Pty { msg: "ptsname failed" }
         },
     }
     let ws_copy = ws
@@ -105,19 +105,19 @@ pub fn PosixPty.spawn(
         let slave_c = std.ffi.CStr.from_str(slave_name) catch {
             std.Malformed { .. } => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "invalid slave PTY path" }
+                fail ZukoError.Pty { msg: "invalid slave PTY path" }
             },
         }
         let shell_c = std.ffi.CStr.from_str(shell) catch {
             std.Malformed { .. } => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "invalid shell path" }
+                fail ZukoError.Pty { msg: "invalid shell path" }
             },
         }
         let cwd_c = std.ffi.CStr.from_str(cwd) catch {
             std.Malformed { .. } => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "invalid cwd path" }
+                fail ZukoError.Pty { msg: "invalid cwd path" }
             },
         }
         let has_cmd = shell_cmd is .Some(_)
@@ -128,7 +128,7 @@ pub fn PosixPty.spawn(
         let cmd_c = std.ffi.CStr.from_str(cmd_str) catch {
             std.Malformed { .. } => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "invalid shell command" }
+                fail ZukoError.Pty { msg: "invalid shell command" }
             },
         }
         let dash_c = std.ffi.cstr_static("-c")
@@ -146,7 +146,7 @@ pub fn PosixPty.spawn(
         let pid = PosixPtySys.fork() catch {
             _ => {
                 let _ = PosixPtySys.close(master)
-                fail HostError.Pty { msg: "fork failed" }
+                fail ZukoError.Pty { msg: "fork failed" }
             },
         }
         if pid == 0i32 {

@@ -1,6 +1,6 @@
-/// `zuko.host`: Zuko host daemon DTOs, static PWA asset routing, strict WebSocket Origin
-/// validation, and single-use purpose-bound WebSocket ticket management.
-namespace zuko.host
+/// Shared HTTP/JSON DTOs, HTTP/1.1 framing, static PWA asset routing, strict same-origin
+/// WebSocket validation, and single-use purpose-bound WebSocket tickets.
+namespace zuko
 
 pub const DETACHED_LEASE_SECS: u64 = 300u64
 pub const ENDPOINT_REFRESH_SECS: u64 = 30u64
@@ -9,14 +9,6 @@ pub const MAX_HTTP_BODY: u64 = 65536u64
 pub const MAX_WS_FRAME: u64 = 131072u64
 pub const TICKET_TTL_SECS: u64 = 30u64
 pub const MAX_ACTIVE_TICKETS: u64 = 128u64
-
-@derive(Eq, Show)
-pub enum HostError {
-    Io { msg: str },
-    Store { msg: str },
-    Tunnel { msg: str },
-    Pty { msg: str },
-}
 
 @derive(Eq, Show)
 pub struct HostConfig {
@@ -35,7 +27,7 @@ pub struct HostConfig {
 @derive(std.Json, Eq, Show)
 pub struct HostInfoJson {
     pub host_id: str,
-    pub label: str,
+    pub label: str = "zuko",
     pub version: str = "0.2.0",
     pub protocol: str = "zuko/3",
 }
@@ -63,8 +55,8 @@ pub struct TicketRequestJson {
 @derive(std.Json, Eq, Show)
 pub struct TicketResponseJson {
     pub ticket: str,
-    pub purpose: str,
-    pub expires_in_secs: u64,
+    pub purpose: str = "terminal",
+    pub expires_in_secs: u64 = 30u64,
 }
 
 @derive(std.Json, Eq, Show)
@@ -75,25 +67,25 @@ pub struct CaptureRequestJson {
 
 @derive(std.Json, Eq, Show)
 pub struct CaptureResponseJson {
-    pub ok: bool,
+    pub ok: bool = true,
     pub text: str,
-    pub stream_offset: u64,
+    pub stream_offset: u64 = 0u64,
 }
 
 @derive(std.Json, Eq, Show)
 pub struct SendRequestJson {
     pub token_hex: str,
     pub text: str,
-    pub sanitize: bool = false,
+    pub sanitize: bool = true,
 }
 
 @derive(std.Json, Eq, Show)
 pub struct SendResponseJson {
-    pub ok: bool,
-    pub bytes_written: u64,
+    pub ok: bool = true,
+    pub bytes_written: u64 = 0u64,
 }
 
-/// One single-use, purpose-bound WebSocket connection ticket (inspired by Rex `data.connect`).
+/// One single-use, purpose-bound WebSocket connection ticket.
 @derive(Eq, Show)
 pub struct WsTicket {
     pub ticket_hex: str,
@@ -102,7 +94,16 @@ pub struct WsTicket {
     pub expires_at_secs: u64,
 }
 
-/// Strips query string from an HTTP request target (`"/ws?ticket=abc"` -> `"/ws"`).
+pub struct ParsedHttpReq {
+    pub method: str,
+    pub path: str,
+    pub content_length: u64,
+    pub upgrade: str,
+    pub ws_key: str,
+    pub origin: str,
+    pub host_hdr: str,
+}
+
 pub fn path_without_query(path: str) -> str {
     match try path.find("?") {
         .Ok(q) => path[0u64..q].clone(),
@@ -110,7 +111,6 @@ pub fn path_without_query(path: str) -> str {
     }
 }
 
-/// Extracts a single query parameter value (`extract_query_param("/ws?ticket=abc&x=1", "ticket")`).
 pub fn extract_query_param(path: str, key: str) -> Option<str> {
     let q = match try path.find("?") {
         .Ok(idx) => idx,
@@ -127,7 +127,7 @@ pub fn extract_query_param(path: str, key: str) -> Option<str> {
     .None
 }
 
-priv fn lower_ascii(s: str) -> str {
+pub fn lower_ascii(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0u64..s.len() {
         let b = s.byte(i)
@@ -136,19 +136,12 @@ priv fn lower_ascii(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-/// Strict same-origin check for WebSocket upgrades.
-/// - Non-browser clients (CLI, desktop) omit `Origin` -> allowed (`origin.is_empty()`).
-/// - Browser clients MUST supply an `http://` or `https://` `Origin` whose authority (`host[:port]`)
-///   exactly matches the request's `Host` header (case-insensitive), preventing cross-origin CSWSH.
+/// Strict same-origin check for WebSocket upgrades (empty `Origin` allowed for non-browser CLI).
 pub fn validate_ws_origin(origin: str, host_hdr: str) -> bool {
     let orig = origin.trim()
-    if orig.is_empty() {
-        return true
-    }
+    if orig.is_empty() { return true }
     let host = lower_ascii(host_hdr.trim())
-    if host.is_empty() {
-        return false
-    }
+    if host.is_empty() { return false }
     let low_orig = lower_ascii(orig)
     let rest: str = if low_orig.starts_with("https://") {
         low_orig[8u64..low_orig.len()].clone()
@@ -157,25 +150,14 @@ pub fn validate_ws_origin(origin: str, host_hdr: str) -> bool {
     } else {
         return false
     }
-    // Strip any trailing slash (Origin should not have a path, reject non-empty path).
     let authority: str = match try rest.find("/") {
-        .Ok(slash) => {
-            if slash + 1u64 == rest.len() { rest[0u64..slash].clone() } else { return false }
-        },
+        .Ok(slash) => if slash + 1u64 == rest.len() { rest[0u64..slash].clone() } else { return false },
         .Err(_) => rest,
     }
     authority == host
 }
 
-/// Mints a new single-use WebSocket ticket bound to `token_hex` and `purpose` (`"terminal"` or `"tunnel"`).
-pub fn mint_ws_ticket(
-    mut tickets: Vec<WsTicket>,
-    token_hex: str,
-    purpose: str,
-    now_s: u64,
-    rand16: [u8; 16],
-) -> WsTicket {
-    // Prune expired tickets first.
+pub fn prune_expired_tickets(mut tickets: Vec<WsTicket>, now_s: u64) {
     let i: u64 = 0u64
     while i < tickets.len() {
         if tickets[i].expires_at_secs < now_s {
@@ -184,10 +166,16 @@ pub fn mint_ws_ticket(
             i += 1u64
         }
     }
+}
+
+pub fn mint_ws_ticket(mut tickets: Vec<WsTicket>, token_hex: str, purpose: str, now_s: u64) -> WsTicket
+    needs { std.sys.Random } {
+    prune_expired_tickets(mut tickets, now_s)
     while tickets.len() >= MAX_ACTIVE_TICKETS {
         let _ = try tickets.remove(0u64)
     }
-    let ticket_hex = std.enc.hex_str(rand16)
+    let raw = std.sys.Random.bytes(16u64) catch { _ => [0u8; 16].to_vec() }
+    let ticket_hex = std.enc.hex_str(raw.view_of())
     let rec = WsTicket {
         ticket_hex: ticket_hex.clone(),
         token_hex: token_hex.clone(),
@@ -203,80 +191,93 @@ pub fn mint_ws_ticket(
     rec
 }
 
-/// Verifies and consumes a single-use ticket.
-/// Like Rex's `data.connect`, presenting a valid ticket with the WRONG purpose burns it
-/// immediately and returns `.None` so leaked tickets cannot be probed across endpoints.
-pub fn consume_ws_ticket(
-    mut tickets: Vec<WsTicket>,
-    ticket_hex: str,
-    expected_purpose: str,
-    now_s: u64,
-) -> Option<str> {
-    let want_bytes = std.bytes.of_str(ticket_hex.trim())
-    if want_bytes.len() != 32u64 {
-        return .None
-    }
+/// Verifies and consumes a single-use ticket. Wrong-purpose presentation burns it immediately.
+pub fn consume_ws_ticket(mut tickets: Vec<WsTicket>, ticket_hex: str, expected_purpose: str, now_s: u64) -> Option<str> {
+    let want = std.bytes.of_str(ticket_hex.trim())
+    if want.len() != 32u64 { return .None }
     let hit_idx: Option<u64> = .None
     for i in 0u64..tickets.len() {
         let cand = std.bytes.of_str(tickets[i].ticket_hex)
-        if cand.len() == 32u64 && std.crypto.ct_eq(cand.view_of(), want_bytes.view_of()) {
+        if cand.len() == 32u64 && std.crypto.ct_eq(cand.view_of(), want.view_of()) {
             hit_idx = .Some(i)
             break
         }
     }
-    let .Some(idx) = hit_idx else {
-        return .None
-    }
+    let .Some(idx) = hit_idx else { return .None }
     let found = tickets[idx]
-    let valid_purpose = found.purpose == expected_purpose
-    let not_expired = found.expires_at_secs >= now_s
+    let ok = found.purpose == expected_purpose && found.expires_at_secs >= now_s
     let owner_tok = found.token_hex.clone()
     let _ = try tickets.remove(idx)
-    if valid_purpose && not_expired {
-        .Some(owner_tok)
-    } else {
-        .None
-    }
+    if ok { .Some(owner_tok) } else { .None }
 }
 
-/// Maps a static PWA URL path to `(relative_file, content_type, cache_control)` if allowlisted.
-/// Strict allowlist prevents any path-traversal attacks.
-pub fn resolve_web_asset(path: str) -> Option<(str, str, str)> {
-    let clean = path_without_query(path)
-    if clean == "/" || clean == "/index.html" {
-        return .Some(("index.html", "text/html; charset=utf-8", "no-cache"))
-    }
-    if clean == "/app.css" {
-        return .Some(("app.css", "text/css; charset=utf-8", "no-cache"))
-    }
-    if clean == "/app.js" {
-        return .Some(("app.js", "text/javascript; charset=utf-8", "no-cache"))
-    }
-    if clean == "/vt_wasm.js" {
-        return .Some(("vt_wasm.js", "text/javascript; charset=utf-8", "no-cache"))
-    }
-    if clean == "/zuko_vt.wasm" {
-        return .Some(("zuko_vt.wasm", "application/wasm", "public, max-age=3600"))
-    }
-    if clean == "/manifest.json" {
-        return .Some(("manifest.json", "application/manifest+json; charset=utf-8", "no-cache"))
-    }
-    if clean == "/sw.js" {
-        return .Some(("sw.js", "text/javascript; charset=utf-8", "no-cache"))
-    }
-    if clean == "/icon.svg" {
-        return .Some(("icon.svg", "image/svg+xml", "public, max-age=86400"))
-    }
-    if clean == "/icon-192.png" {
-        return .Some(("icon-192.png", "image/png", "public, max-age=86400"))
-    }
-    if clean == "/icon-512.png" {
-        return .Some(("icon-512.png", "image/png", "public, max-age=86400"))
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
     }
     .None
 }
 
-/// Builds a complete HTTP/1.1 response with security headers.
+pub fn parse_http_head(raw: [u8], head_end: u64) -> Option<ParsedHttpReq> {
+    let head = std.text.from_utf8_slice(raw[0u64..head_end]) catch { std.Malformed { .. } => return .None }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0u64].split(" ")
+    if req_parts.len() < 2u64 { return .None }
+
+    let clen: u64 = 0u64
+    let upgrade: str = ""
+    let ws_key: str = ""
+    let origin: str = ""
+    let host_hdr: str = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        if (try line.find(":")) is .Ok(colon) {
+            let k = lower_ascii(line[0u64..colon].trim())
+            let v = line[colon + 1u64..line.len()].trim()
+            if k == "content-length" {
+                clen = std.num.parse_u64(v) catch { _ => 0u64 }
+            } else if k == "upgrade" {
+                upgrade = lower_ascii(v)
+            } else if k == "sec-websocket-key" {
+                ws_key = v.clone()
+            } else if k == "origin" {
+                origin = v.clone()
+            } else if k == "host" {
+                host_hdr = v.clone()
+            }
+        }
+    }
+    .Some(ParsedHttpReq {
+        method: req_parts[0u64].clone(),
+        path: req_parts[1u64].clone(),
+        content_length: clen,
+        upgrade,
+        ws_key,
+        origin,
+        host_hdr,
+    })
+}
+
+pub fn resolve_web_asset(path: str) -> Option<(str, str, str)> {
+    let clean = path_without_query(path)
+    if clean == "/" || clean == "/index.html" { return .Some(("index.html", "text/html; charset=utf-8", "no-cache")) }
+    if clean == "/app.css" { return .Some(("app.css", "text/css; charset=utf-8", "no-cache")) }
+    if clean == "/app.js" { return .Some(("app.js", "text/javascript; charset=utf-8", "no-cache")) }
+    if clean == "/vt_wasm.js" { return .Some(("vt_wasm.js", "text/javascript; charset=utf-8", "no-cache")) }
+    if clean == "/zuko_vt.wasm" { return .Some(("zuko_vt.wasm", "application/wasm", "public, max-age=3600")) }
+    if clean == "/manifest.json" { return .Some(("manifest.json", "application/manifest+json; charset=utf-8", "no-cache")) }
+    if clean == "/sw.js" { return .Some(("sw.js", "text/javascript; charset=utf-8", "no-cache")) }
+    if clean == "/icon.svg" { return .Some(("icon.svg", "image/svg+xml", "public, max-age=86400")) }
+    if clean == "/icon-192.png" { return .Some(("icon-192.png", "image/png", "public, max-age=86400")) }
+    if clean == "/icon-512.png" { return .Some(("icon-512.png", "image/png", "public, max-age=86400")) }
+    .None
+}
+
 pub fn build_http_response(status: u16, reason: str, content_type: str, cache_control: str, body: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(body.len + 256u64)
     out.push_str("HTTP/1.1 ")
@@ -294,12 +295,17 @@ pub fn build_http_response(status: u16, reason: str, content_type: str, cache_co
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Builds an HTTP/1.1 `101 Switching Protocols` RFC 6455 WebSocket upgrade response.
+pub fn http_text(status: u16, reason: str, msg: str) -> Vec<u8> {
+    build_http_response(status, reason, "text/plain", "no-store", std.bytes.of_str(msg).view_of())
+}
+
+pub fn http_json(status: u16, reason: str, json_body: str) -> Vec<u8> {
+    build_http_response(status, reason, "application/json", "no-store", std.bytes.of_str(json_body).view_of())
+}
+
 pub fn build_ws_upgrade_response(client_key: str) -> Option<Vec<u8>> {
     let accept = http.websocket_accept_key(client_key)
-    if accept.is_empty() {
-        return .None
-    }
+    if accept.is_empty() { return .None }
     let out = std.bytes.Bytes.with_capacity(160u64)
     out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
     out.push_str(accept)

@@ -4,8 +4,6 @@ const TAG_DATA = 0x00;
 const TAG_RESIZE = 0x01;
 const TAG_PING = 0x04;
 const TAG_PONG = 0x05;
-const TAG_ATTACH = 0x06;
-const TAG_ATTACHED = 0x07;
 const TAG_ERROR = 0x09;
 const TAG_RESUME = 0x0e;
 const TAG_RESUMED = 0x0f;
@@ -13,7 +11,6 @@ const TAG_TAKEOVER = 0x10;
 const TAG_OWNERSHIP = 0x11;
 const TAG_DATA_CHUNK = 0x12;
 
-const RESUME_MODE_DELTA = 0;
 const RESUME_MODE_REHYDRATE = 1;
 
 const STORAGE_CLIENT_KEY = 'zuko-pwa-client-key-v1';
@@ -90,17 +87,6 @@ function encodeFrame(tag, payload) {
   return frame;
 }
 
-function encodeAttach(token16, cols, rows, pxW, pxH) {
-  const payload = new Uint8Array(24);
-  payload.set(token16, 0);
-  const dv = new DataView(payload.buffer);
-  dv.setUint16(16, cols, false);
-  dv.setUint16(18, rows, false);
-  dv.setUint16(20, pxW, false);
-  dv.setUint16(22, pxH, false);
-  return encodeFrame(TAG_ATTACH, payload);
-}
-
 function encodeResume(token16, lastOffset, cols, rows, pxW, pxH, passive) {
   const payload = new Uint8Array(33);
   payload.set(token16, 0);
@@ -175,7 +161,6 @@ class ZukoWebApp {
     this.vt = null;
     this.ws = null;
     this.attached = false;
-    this.useV3 = true;
     this.isOwner = true;
     this.lastRxOffset = 0n;
     this.rxBuf = new Uint8Array(0);
@@ -428,17 +413,11 @@ class ZukoWebApp {
           const mode = f.payload[24];
           const isOwner = f.payload[25] !== 0;
           this.attached = true;
-          this.useV3 = true;
           this.reconnectDelay = 1000;
           this.setOwnership(isOwner);
           if (mode === RESUME_MODE_REHYDRATE) {
             needsRender = true;
           }
-        } else if (f.tag === TAG_ATTACHED) {
-          this.attached = true;
-          this.useV3 = false;
-          this.reconnectDelay = 1000;
-          this.setOwnership(true);
         } else if (f.tag === TAG_OWNERSHIP && f.payload.length >= 1) {
           this.setOwnership(f.payload[0] !== 0);
         } else if (f.tag === TAG_DATA_CHUNK && f.payload.length >= 8) {
@@ -449,12 +428,11 @@ class ZukoWebApp {
           const { dirty, title } = this.vt.feed(chunk);
           if (dirty) needsRender = true;
           if (title) this.titleEl.textContent = title;
-          // Host vt_mirror answers VT queries (DSR/DA1) centrally; do not echo browser replies.
         } else if (f.tag === TAG_DATA) {
-          const { dirty, replies, title } = this.vt.feed(f.payload);
+          // Non-offset-advancing VT rehydration snapshot; host vt_mirror answers VT queries centrally.
+          const { dirty, title } = this.vt.feed(f.payload);
           if (dirty) needsRender = true;
           if (title) this.titleEl.textContent = title;
-          if (!this.useV3 && replies && replies.length) this.sendBytes(replies);
         } else if (f.tag === TAG_PING) {
           ws.send(encodeFrame(TAG_PONG, f.payload));
         } else if (f.tag === TAG_ERROR) {
