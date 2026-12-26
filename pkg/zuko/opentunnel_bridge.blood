@@ -527,6 +527,10 @@ pub fn run_bridge_session(
                 let _ = try ws.send_text(encode_end(cid), io_deadline)
                 clean_close = true
                 drop_conn = true
+            } else if conns[i].peer_eof && conns[i].tx_plain.is_empty() && conns[i].tx_cipher.is_empty() {
+                let _ = try ws.send_text(encode_end(cid), io_deadline)
+                clean_close = true
+                drop_conn = true
             }
 
             if drop_conn {
