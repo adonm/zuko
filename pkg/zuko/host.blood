@@ -538,12 +538,37 @@ priv fn pump_sessions(
     did_work
 }
 
-priv fn resolve_default_shell(cfg: HostConfig) -> str needs { std.sys.Env } {
-    if !cfg.shell.is_empty() { return cfg.shell.clone() }
-    match std.sys.Env.var("SHELL") {
-        .Some(s) => if s.is_empty() { "/bin/bash" } else { s },
-        .None => "/bin/bash",
+priv fn resolve_shell_path(cand: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = cand.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("/") {
+        let ok = std.sys.Fs.exists(trimmed) catch { _ => false }
+        return if ok { .Some(trimmed.clone()) } else { .None }
     }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let dirs = path_env.split(":")
+        for i in 0u64..dirs.len() {
+            if !dirs[i].is_empty() {
+                let full = std.path.join(dirs[i], trimmed)
+                if std.sys.Fs.exists(full) catch { _ => false } {
+                    return .Some(full)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_default_shell(cfg: HostConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !cfg.shell.is_empty() {
+        if resolve_shell_path(cfg.shell) is .Some(p) { return p }
+        return cfg.shell.clone()
+    }
+    if std.sys.Env.var("SHELL") is .Some(s) {
+        if resolve_shell_path(s) is .Some(p) { return p }
+    }
+    if std.sys.Fs.exists("/bin/bash") catch { _ => false } { return "/bin/bash" }
+    "/bin/sh"
 }
 
 priv fn resolve_host_label(cfg: HostConfig) -> str needs { std.sys.Env } {
