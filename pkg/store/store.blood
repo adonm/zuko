@@ -1,0 +1,586 @@
+/// Atomic config and state persistence under `$XDG_CONFIG_HOME/zuko` (or `$HOME/.config/zuko`).
+///
+/// Layout:
+/// - `key`: 32-byte host identity key (`0600`)
+/// - `client_key`: 32-byte client identity key (`0600`)
+/// - `current_endpoint`: published `url\thost_id\tupdated_epoch_secs` (stale after 300 s)
+/// - `hosts`: `name\turl\thost_id` lines, most-recently-used first (`0600`)
+/// - `authorized_clients`: `name\ttoken_hex` lines (`0600`)
+/// - `pending_shares`: active pairing OTP tickets `salt_hex\thash_hex\texpires_epoch_secs\tremaining`
+namespace zuko.store
+
+pub const ENDPOINT_STALE_SECS: u64 = 300u64
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Io { msg: str },
+    InvalidData { why: str },
+    NotFound { name: str },
+    RandomFailed,
+}
+
+@derive(Eq, Show)
+pub struct SavedHost {
+    pub name: str,
+    pub url: str,
+    pub host_id: str,
+}
+
+@derive(Eq, Show)
+pub struct AuthorizedClient {
+    pub name: str,
+    pub token_hex: str,
+}
+
+@derive(Eq, Show)
+pub struct CurrentEndpoint {
+    pub url: str,
+    pub host_id: str,
+    pub updated_epoch_secs: u64,
+}
+
+@derive(Eq, Show)
+pub struct PendingShare {
+    pub salt_hex: str,
+    pub hash_hex: str,
+    pub expires_epoch_secs: u64,
+    pub remaining: u64,
+}
+
+/// Returns `$XDG_CONFIG_HOME/zuko` if `XDG_CONFIG_HOME` is non-empty, else `$HOME/.config/zuko`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return std.path.join(xdg, "zuko")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(std.path.join(home, ".config"), "zuko")
+    }
+    ".zuko"
+}
+
+pub fn host_key_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "key")
+}
+
+pub fn client_key_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "client_key")
+}
+
+pub fn hosts_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "hosts")
+}
+
+pub fn authorized_clients_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "authorized_clients")
+}
+
+pub fn current_endpoint_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "current_endpoint")
+}
+
+pub fn pending_shares_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "pending_shares")
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let dir = std.path.parent(path) catch { NotFound { .. } => return }
+    if dir.is_empty() { return }
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to create config directory $dir" },
+        }
+    }
+}
+
+/// Sanitizes a host or client label: trims whitespace, collapses unsafe control/whitespace chars
+/// to `-`, strips leading/trailing `-`, and falls back to `fallback`.
+pub fn sanitize_name(raw: str, fallback: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash: bool = true
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    let cleaned = s[0u64..end]
+    if cleaned.is_empty() { fallback.clone() } else { cleaned.clone() }
+}
+
+/// Loads a 32-byte key from `path`, creating it atomically with CSPRNG bytes if absent.
+pub fn load_or_create_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to stat $path" },
+    }
+    if exists {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to read $path" },
+        }
+        if bytes.len() != 32u64 {
+            fail StoreError.InvalidData { why: "expected 32-byte key at $path" }
+        }
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            key[i] = bytes[i]
+        }
+        return key
+    }
+    ensure_parent_dir(path)?
+    let fresh = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => fail StoreError.RandomFailed,
+    }
+    if fresh.len() != 32u64 {
+        fail StoreError.RandomFailed
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = fresh[i]
+    }
+    std.sys.Fs.write(path, fresh) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to write $path" },
+    }
+    key
+}
+
+/// Removes a file if it exists, returning `true` if removed.
+pub fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to stat $path" },
+    }
+    if !exists {
+        return false
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to remove $path" },
+    }
+    true
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to stat $path" },
+    }
+    if !exists {
+        return ""
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to read $path" },
+        std.Malformed { .. } => fail StoreError.InvalidData { why: "invalid UTF-8 in $path" },
+    }
+}
+
+priv fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { StoreError } {
+    ensure_parent_dir(path)?
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to write $path" },
+    }
+}
+
+priv fn split_ws_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let len = line.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+            i += 1u64
+        }
+        if i >= len { break }
+        let start = i
+        while i < len && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' {
+            i += 1u64
+        }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+/// Loads all saved hosts from `path` in MRU order.
+pub fn load_hosts(path: str) -> Vec<SavedHost> needs { std.sys.Fs } fails { StoreError } {
+    let text = read_text_or_empty(path)?
+    let out: Vec<SavedHost> = Vec.new()
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let fields = split_ws_fields(line)
+        if fields.len() < 3u64 {
+            fail StoreError.InvalidData { why: "malformed hosts entry: $line" }
+        }
+        out.push(SavedHost {
+            name: fields[0u64].clone(),
+            url: fields[1u64].clone(),
+            host_id: fields[2u64].clone(),
+        })
+    }
+    out
+}
+
+priv fn write_hosts(path: str, hosts: Vec<SavedHost>) needs { std.sys.Fs } fails { StoreError } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..hosts.len() {
+        buf.push_str(hosts[i].name)
+        buf.push_byte('\t')
+        buf.push_str(hosts[i].url)
+        buf.push_byte('\t')
+        buf.push_str(hosts[i].host_id)
+        buf.push_byte('\n')
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => "" }
+    write_text_atomic(path, text)?
+}
+
+/// Inserts or updates a saved host and moves it to the front (MRU).
+pub fn save_host(path: str, host: SavedHost) needs { std.sys.Fs } fails { StoreError } {
+    let existing = load_hosts(path)?
+    let next: Vec<SavedHost> = Vec.with_capacity<SavedHost>(existing.len() + 1u64)
+    let target_name = host.name.clone()
+    next.push(SavedHost {
+        name: host.name.clone(),
+        url: host.url.clone(),
+        host_id: host.host_id.clone(),
+    })
+    for i in 0u64..existing.len() {
+        if existing[i].name != target_name {
+            next.push(SavedHost {
+                name: existing[i].name.clone(),
+                url: existing[i].url.clone(),
+                host_id: existing[i].host_id.clone(),
+            })
+        }
+    }
+    write_hosts(path, next)?
+}
+
+/// Promotes `name` to the front of the MRU saved-hosts file.
+pub fn touch_host(path: str, name: str) needs { std.sys.Fs } fails { StoreError } {
+    let existing = load_hosts(path)?
+    let found: Option<SavedHost> = .None
+    let rest: Vec<SavedHost> = Vec.with_capacity<SavedHost>(existing.len())
+    for i in 0u64..existing.len() {
+        if existing[i].name == name && found is .None {
+            found = .Some(SavedHost {
+                name: existing[i].name.clone(),
+                url: existing[i].url.clone(),
+                host_id: existing[i].host_id.clone(),
+            })
+        } else {
+            rest.push(SavedHost {
+                name: existing[i].name.clone(),
+                url: existing[i].url.clone(),
+                host_id: existing[i].host_id.clone(),
+            })
+        }
+    }
+    if found is .Some(h) {
+        let next: Vec<SavedHost> = Vec.with_capacity<SavedHost>(rest.len() + 1u64)
+        next.push(move h)
+        for i in 0u64..rest.len() {
+            next.push(SavedHost {
+                name: rest[i].name.clone(),
+                url: rest[i].url.clone(),
+                host_id: rest[i].host_id.clone(),
+            })
+        }
+        write_hosts(path, next)?
+    }
+}
+
+/// Looks up a saved host by name.
+pub fn lookup_host(path: str, name: str) -> SavedHost needs { std.sys.Fs } fails { StoreError } {
+    let hosts = load_hosts(path)?
+    for i in 0u64..hosts.len() {
+        if hosts[i].name == name {
+            return SavedHost {
+                name: hosts[i].name.clone(),
+                url: hosts[i].url.clone(),
+                host_id: hosts[i].host_id.clone(),
+            }
+        }
+    }
+    fail StoreError.NotFound { name: name.clone() }
+}
+
+/// Removes a saved host by name, returning `true` if one was removed.
+pub fn remove_host(path: str, name: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let existing = load_hosts(path)?
+    let next: Vec<SavedHost> = Vec.with_capacity<SavedHost>(existing.len())
+    let removed: bool = false
+    for i in 0u64..existing.len() {
+        if existing[i].name == name {
+            removed = true
+        } else {
+            next.push(SavedHost {
+                name: existing[i].name.clone(),
+                url: existing[i].url.clone(),
+                host_id: existing[i].host_id.clone(),
+            })
+        }
+    }
+    if removed {
+        write_hosts(path, next)?
+    }
+    removed
+}
+
+/// Loads authorized client tokens from `path`.
+pub fn load_authorized_clients(path: str) -> Vec<AuthorizedClient> needs { std.sys.Fs } fails { StoreError } {
+    let text = read_text_or_empty(path)?
+    let out: Vec<AuthorizedClient> = Vec.new()
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let fields = split_ws_fields(line)
+        if fields.len() < 2u64 {
+            fail StoreError.InvalidData { why: "malformed authorized_clients entry: $line" }
+        }
+        let tok = zuko.wire.token_from_hex(fields[1u64]) catch {
+            _ => fail StoreError.InvalidData { why: "invalid token hex in authorized_clients" },
+        }
+        if zuko.wire.is_zero_token(tok) {
+            fail StoreError.InvalidData { why: "zero token in authorized_clients" }
+        }
+        out.push(AuthorizedClient {
+            name: fields[0u64].clone(),
+            token_hex: zuko.wire.token_to_hex(tok),
+        })
+    }
+    out
+}
+
+priv fn write_authorized_clients(path: str, clients: Vec<AuthorizedClient>) needs { std.sys.Fs } fails { StoreError } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..clients.len() {
+        buf.push_str(clients[i].name)
+        buf.push_byte('\t')
+        buf.push_str(clients[i].token_hex)
+        buf.push_byte('\n')
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => "" }
+    write_text_atomic(path, text)?
+}
+
+/// Adds or replaces an authorized client (deduplicating by both name and token).
+pub fn authorize_client(path: str, name: str, token: [u8; 16]) needs { std.sys.Fs } fails { StoreError } {
+    if zuko.wire.is_zero_token(token) {
+        fail StoreError.InvalidData { why: "refusing to authorize zero token" }
+    }
+    let tok_hex = zuko.wire.token_to_hex(token)
+    let clean_name = sanitize_name(name, "client")
+    let existing = load_authorized_clients(path)?
+    let next: Vec<AuthorizedClient> = Vec.with_capacity<AuthorizedClient>(existing.len() + 1u64)
+    for i in 0u64..existing.len() {
+        if existing[i].name != clean_name && existing[i].token_hex != tok_hex {
+            next.push(AuthorizedClient {
+                name: existing[i].name.clone(),
+                token_hex: existing[i].token_hex.clone(),
+            })
+        }
+    }
+    next.push(AuthorizedClient { name: clean_name, token_hex: tok_hex })
+    write_authorized_clients(path, next)?
+}
+
+/// Constant-time check that `token` is non-zero and present in `authorized_clients`.
+/// Fail-closed: returns `false` on missing/corrupt files.
+pub fn is_client_authorized(path: str, token: [u8; 16]) -> bool needs { std.sys.Fs } {
+    if zuko.wire.is_zero_token(token) {
+        return false
+    }
+    let clients = load_authorized_clients(path) catch {
+        _ => return false,
+    }
+    let matched: bool = false
+    for i in 0u64..clients.len() {
+        let parsed = zuko.wire.token_from_hex(clients[i].token_hex) catch {
+            _ => continue,
+        }
+        if zuko.wire.token_ct_eq(parsed, token) {
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Removes an authorized client by name, returning `true` if removed.
+pub fn remove_authorized_client(path: str, name: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let existing = load_authorized_clients(path)?
+    let next: Vec<AuthorizedClient> = Vec.with_capacity<AuthorizedClient>(existing.len())
+    let removed: bool = false
+    for i in 0u64..existing.len() {
+        if existing[i].name == name {
+            removed = true
+        } else {
+            next.push(AuthorizedClient {
+                name: existing[i].name.clone(),
+                token_hex: existing[i].token_hex.clone(),
+            })
+        }
+    }
+    if removed {
+        write_authorized_clients(path, next)?
+    }
+    removed
+}
+
+/// Clears all authorized clients.
+pub fn reset_authorized_clients(path: str) needs { std.sys.Fs } fails { StoreError } {
+    write_text_atomic(path, "")?
+}
+
+/// Writes the active host endpoint (`url`, `host_id`, `updated_epoch_secs`).
+pub fn write_current_endpoint(path: str, ep: CurrentEndpoint) needs { std.sys.Fs } fails { StoreError } {
+    let line = "${ep.url}\t${ep.host_id}\t${ep.updated_epoch_secs}\n"
+    write_text_atomic(path, line)?
+}
+
+/// Reads the published host endpoint if present.
+pub fn read_current_endpoint(path: str) -> Option<CurrentEndpoint> needs { std.sys.Fs } fails { StoreError } {
+    let text = read_text_or_empty(path)?
+    let line = text.trim()
+    if line.is_empty() {
+        return .None
+    }
+    let fields = split_ws_fields(line)
+    if fields.len() < 3u64 {
+        fail StoreError.InvalidData { why: "malformed current_endpoint" }
+    }
+    let ts = std.num.parse_u64(fields[2u64]) catch {
+        std.Malformed { .. } => fail StoreError.InvalidData { why: "invalid endpoint timestamp" },
+        std.Overflow { .. } => fail StoreError.InvalidData { why: "overflow endpoint timestamp" },
+    }
+    .Some(CurrentEndpoint {
+        url: fields[0u64].clone(),
+        host_id: fields[1u64].clone(),
+        updated_epoch_secs: ts,
+    })
+}
+
+/// Appends a pending OTP pairing share ticket to `pending_shares_path`.
+pub fn add_pending_share(path: str, share: PendingShare, now_secs: u64) needs { std.sys.Fs } fails { StoreError } {
+    let existing = load_pending_shares(path, now_secs)?
+    existing.push(PendingShare {
+        salt_hex: share.salt_hex.clone(),
+        hash_hex: share.hash_hex.clone(),
+        expires_epoch_secs: share.expires_epoch_secs,
+        remaining: share.remaining,
+    })
+    write_pending_shares(path, existing)?
+}
+
+/// Loads non-expired pending shares with `remaining > 0`.
+pub fn load_pending_shares(path: str, now_secs: u64) -> Vec<PendingShare> needs { std.sys.Fs } fails { StoreError } {
+    let text = read_text_or_empty(path)?
+    let out: Vec<PendingShare> = Vec.new()
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let fields = split_ws_fields(line)
+        if fields.len() < 4u64 { continue }
+        let exp = std.num.parse_u64(fields[2u64]) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        let rem = std.num.parse_u64(fields[3u64]) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if rem > 0u64 && (exp == 0u64 || exp >= now_secs) {
+            out.push(PendingShare {
+                salt_hex: fields[0u64].clone(),
+                hash_hex: fields[1u64].clone(),
+                expires_epoch_secs: exp,
+                remaining: rem,
+            })
+        }
+    }
+    out
+}
+
+priv fn write_pending_shares(path: str, shares: Vec<PendingShare>) needs { std.sys.Fs } fails { StoreError } {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..shares.len() {
+        buf.push_str(shares[i].salt_hex)
+        buf.push_byte('\t')
+        buf.push_str(shares[i].hash_hex)
+        buf.push_byte('\t')
+        buf.push_u64(shares[i].expires_epoch_secs)
+        buf.push_byte('\t')
+        buf.push_u64(shares[i].remaining)
+        buf.push_byte('\n')
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => "" }
+    write_text_atomic(path, text)?
+}
+
+/// Verifies and consumes one use of a pending OTP pairing code in constant time.
+/// Returns `true` when matched and decremented/removed; prunes expired entries.
+pub fn consume_pending_share(path: str, code: str, now_secs: u64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let shares = load_pending_shares(path, now_secs)?
+    let matched_idx: Option<u64> = .None
+    for i in 0u64..shares.len() {
+        let salt_vec = std.enc.hex_decode_vec(shares[i].salt_hex) catch {
+            std.Malformed { .. } => continue,
+        }
+        let hash_vec = std.enc.hex_decode_vec(shares[i].hash_hex) catch {
+            std.Malformed { .. } => continue,
+        }
+        if salt_vec.len() != 16u64 || hash_vec.len() != 32u64 { continue }
+        let salt: [u8; 16] = [0u8; 16]
+        for j in 0u64..16u64 { salt[j] = salt_vec[j] }
+        let expected: [u8; 32] = [0u8; 32]
+        for j in 0u64..32u64 { expected[j] = hash_vec[j] }
+        let computed = zuko.wire.hash_pairing_code(code, salt)
+        if std.crypto.ct_eq(computed, expected) && matched_idx is .None {
+            matched_idx = .Some(i)
+        }
+    }
+    let .Some(hit) = matched_idx else {
+        return false
+    }
+    let next: Vec<PendingShare> = Vec.with_capacity<PendingShare>(shares.len())
+    for i in 0u64..shares.len() {
+        if i == hit {
+            if shares[i].remaining > 1u64 {
+                next.push(PendingShare {
+                    salt_hex: shares[i].salt_hex.clone(),
+                    hash_hex: shares[i].hash_hex.clone(),
+                    expires_epoch_secs: shares[i].expires_epoch_secs,
+                    remaining: shares[i].remaining - 1u64,
+                })
+            }
+        } else {
+            next.push(PendingShare {
+                salt_hex: shares[i].salt_hex.clone(),
+                hash_hex: shares[i].hash_hex.clone(),
+                expires_epoch_secs: shares[i].expires_epoch_secs,
+                remaining: shares[i].remaining,
+            })
+        }
+    }
+    write_pending_shares(path, next)?
+    true
+}

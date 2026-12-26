@@ -1,0 +1,7 @@
+.blood/
+dist/
+target/
+*.o
+*.tmp
+zuko
+zuko-desktop

@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.23"
+    members: ["pkg/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["ui.terminal", "pty"], allow_ffi: true }
+    ]
+}

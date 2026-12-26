@@ -1,0 +1,172 @@
+/// Memorable two-word pairing codes (`adjective-noun`), pairing URL encoding/parsing,
+/// and constant-time OTP verification helpers.
+namespace zuko.wire
+
+priv const ADJECTIVES: [str; 128] = [
+    "amber", "ancient", "arctic", "astral", "autumn", "azure", "bold", "bright",
+    "brisk", "bronze", "calm", "cedar", "cinder", "clear", "clever", "cobalt",
+    "copper", "coral", "cosmic", "crisp", "crimson", "daring", "dawn", "deep",
+    "deft", "delta", "dusk", "eager", "echo", "ember", "emerald", "fable",
+    "fast", "fern", "fierce", "flint", "floral", "fluent", "frost", "gentle",
+    "gilded", "glacial", "gleam", "golden", "granite", "harbor", "hazel", "hollow",
+    "honey", "humble", "indigo", "iron", "ivory", "jade", "jasper", "jolly",
+    "keen", "kind", "lapis", "laurel", "light", "lively", "lunar", "lush",
+    "maple", "marine", "meadow", "mellow", "merry", "misty", "modern", "mossy",
+    "mystic", "nimble", "noble", "nordic", "ochre", "olive", "onyx", "opal",
+    "orchid", "pacific", "pebble", "pine", "placid", "polar", "prism", "proud",
+    "quartz", "quick", "quiet", "radiant", "rapid", "raven", "redwood", "regal",
+    "river", "robin", "ruby", "russet", "saffron", "sage", "scarlet", "serene",
+    "shadow", "sierra", "silent", "silver", "slate", "solar", "solid", "sonic",
+    "spruce", "starry", "steady", "steel", "still", "stormy", "summer", "sunny",
+    "swift", "timber", "topaz", "velvet", "verdant", "vivid", "warm", "winter",
+]
+
+priv const NOUNS: [str; 128] = [
+    "acorn", "alder", "alpaca", "anchor", "anvil", "arch", "aspen", "atlas",
+    "aurora", "badger", "banyan", "beacon", "beaver", "birch", "bison", "bluff",
+    "boulder", "breeze", "bridge", "brook", "canyon", "caribou", "cascade", "castle",
+    "cedar", "chamois", "cinder", "citadel", "cliff", "cloud", "clover", "comet",
+    "compass", "condor", "coral", "cougar", "cove", "crane", "creek", "crest",
+    "crow", "crystal", "cypress", "dagger", "delta", "dolphin", "dove", "dragon",
+    "dune", "eagle", "ember", "falcon", "fathom", "fennel", "fern", "finch",
+    "fjord", "flame", "flint", "forest", "forge", "fox", "gale", "garden",
+    "geyser", "glacier", "glade", "griffin", "grove", "gull", "harbor", "hawk",
+    "hearth", "heath", "heron", "hill", "horizon", "ibex", "island", "ivy",
+    "jackal", "jaguar", "jay", "juniper", "kestrel", "kettle", "kinglet", "knoll",
+    "lagoon", "larch", "lark", "lantern", "laurel", "ledge", "lemur", "leopard",
+    "lichen", "linden", "linnet", "lotus", "lynx", "magpie", "manta", "maple",
+    "marble", "marmot", "marsh", "martin", "meadow", "merlin", "mesa", "meteor",
+    "minnow", "monarch", "moose", "moraine", "moss", "narwhal", "nebula", "nettle",
+    "newt", "oak", "oasis", "ocelot", "orca", "osprey", "otter", "owl",
+]
+
+/// Formats a memorable pairing code `<adjective>-<noun>-<4-hex>` from 4 random bytes.
+/// Combines memorable two-word readability with 30 bits of entropy (`128 * 128 * 65536`? Wait:
+/// `128 * 128 * 4096 = 2^26` with 3 hex chars, or 4 hex chars = `2^30`).
+pub fn generate_pairing_code_from_bytes(rand_bytes: [u8; 4]) -> str {
+    let adj_idx: u64 = (rand_bytes[0u64] & 0x7Fu8).to_u64()
+    let noun_idx: u64 = (rand_bytes[1u64] & 0x7Fu8).to_u64()
+    let suffix_val: u64 = ((rand_bytes[2u64].to_u64() << 8u64) | rand_bytes[3u64].to_u64()) & 0xFFFFu64
+    let hex_suffix = std.text.fmt_hex_u64(suffix_val, 4u64)
+    "${ADJECTIVES[adj_idx]}-${NOUNS[noun_idx]}-${hex_suffix}"
+}
+
+/// Normalizes a pairing code: lowercase ASCII letters, digits, and `-`, trimmed of outer whitespace.
+pub fn normalize_code(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn word_in_128(words: [str; 128], needle: str) -> bool {
+    for i in 0u64..128u64 {
+        if words[i] == needle { return true }
+    }
+    false
+}
+
+/// Returns `true` when `raw` matches a `<word>-<word>` or `<word>-<word>-<hex>` pairing code.
+pub fn looks_like_code(raw: str) -> bool {
+    let norm = normalize_code(raw)
+    let parts = norm.split("-")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        return false
+    }
+    let a_ok = word_in_128(ADJECTIVES, parts[0u64])
+    let n_ok = word_in_128(NOUNS, parts[1u64])
+    if !a_ok || !n_ok {
+        return false
+    }
+    if parts.len() == 3u64 {
+        let suf = parts[2u64]
+        if suf.len() != 4u64 {
+            return false
+        }
+        for i in 0u64..4u64 {
+            let b = suf.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !is_hex { return false }
+        }
+    }
+    true
+}
+
+/// Computes a salted SHA-256 commitment of a pairing code so active pairing tickets can be
+/// matched in constant time without comparing raw code strings directly.
+pub fn hash_pairing_code(code: str, salt: [u8; 16]) -> [u8; 32] {
+    let norm = normalize_code(code)
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("zuko-pair-otp-v1"))
+    h.update(salt)
+    h.update(std.bytes.of_str(norm))
+    h.finish()
+}
+
+/// Builds a mobile-friendly pairing URL using the fragment (`#pair=<code>`) so the one-time code
+/// stays out of HTTP server/proxy access logs while auto-filling when scanned into the Web PWA.
+pub fn build_pair_url(base_url: str, code: str) -> str {
+    let clean_base = strip_trailing_slash(base_url.trim())
+    let clean_code = normalize_code(code)
+    "${clean_base}/#pair=${clean_code}"
+}
+
+@derive(Eq, Show)
+pub struct ParsedPairInput {
+    pub base_url: str,
+    pub code: str,
+}
+
+/// Parses a pairing URL (`https://host/#pair=<code>` or `http://host:port/#pair=<code>`) into
+/// its base origin URL and normalized pairing code.
+pub fn parse_pair_url(input: str) -> Option<ParsedPairInput> {
+    let trimmed = input.trim()
+    let has_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://")
+    if !has_scheme {
+        return .None
+    }
+    let marker = "#pair="
+    let at = trimmed.find(marker) catch { NotFound { .. } => return .None }
+    let base_raw = trimmed[0u64..at]
+    let code_raw = trimmed[at + marker.len()..trimmed.len()]
+    let code = normalize_code(code_raw)
+    if code.is_empty() {
+        return .None
+    }
+    .Some(ParsedPairInput {
+        base_url: strip_trailing_slash(base_raw),
+        code,
+    })
+}
+
+/// Converts an `http://` or `https://` base URL into a WebSocket URL (`ws://` or `wss://`)
+/// appended with `path` (which must begin with `/`).
+pub fn ws_url_from_base(base_url: str, path: str) -> str fails { WireError } {
+    let clean = strip_trailing_slash(base_url.trim())
+    if clean.starts_with("https://") {
+        let rest = clean[8u64..clean.len()]
+        "wss://${rest}${path}"
+    } else if clean.starts_with("http://") {
+        let rest = clean[7u64..clean.len()]
+        "ws://${rest}${path}"
+    } else if clean.starts_with("wss://") || clean.starts_with("ws://") {
+        "${clean}${path}"
+    } else {
+        fail WireError.MalformedFrame { why: "host URL must start with http:// or https://" }
+    }
+}
+
+pub fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}

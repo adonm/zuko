@@ -1,0 +1,365 @@
+/// Zuko v2 binary wire protocol frames and session token derivation.
+///
+/// Frame layout (shared between Blood CLI WebSocket, Web PWA WebSocket, and TCP tunnels):
+///   `[type: u8][len: u16 BE][payload: len bytes]`
+///
+/// Unknown frame types are decoded as `Frame.Unknown` and ignored by receivers for forward
+/// compatibility.
+namespace zuko.wire
+
+pub const MAX_PAYLOAD_LEN: u64 = 65535u64
+pub const TOKEN_LEN: u64 = 16u64
+
+pub const TAG_DATA: u8 = 0x00u8
+pub const TAG_RESIZE: u8 = 0x01u8
+pub const TAG_PING: u8 = 0x04u8
+pub const TAG_PONG: u8 = 0x05u8
+pub const TAG_ATTACH: u8 = 0x06u8
+pub const TAG_ATTACHED: u8 = 0x07u8
+pub const TAG_AUTHORIZE: u8 = 0x08u8
+pub const TAG_ERROR: u8 = 0x09u8
+pub const TAG_TUNNEL_OFFER: u8 = 0x0Au8
+pub const TAG_TUNNEL_CLOSE: u8 = 0x0Bu8
+pub const TAG_TUNNEL_ATTACH: u8 = 0x0Cu8
+pub const TAG_TUNNEL_ATTACHED: u8 = 0x0Du8
+
+pub const ERR_AUTH: u8 = 0x01u8
+pub const ERR_PROTOCOL: u8 = 0x02u8
+
+@derive(Eq, Show)
+pub enum WireError {
+    Incomplete,
+    PayloadTooLarge { len: u64 },
+    MalformedFrame { why: str },
+    InvalidUtf8,
+    InvalidToken,
+}
+
+@derive(Eq, Show)
+pub enum Frame {
+    Data { bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16, pixel_width: u16, pixel_height: u16 },
+    Ping { nonce: u64 },
+    Pong { nonce: u64 },
+    Attach { token: [u8; 16], cols: u16, rows: u16, pixel_width: u16, pixel_height: u16 },
+    Attached { token: [u8; 16] },
+    Authorize { token: [u8; 16], label: str },
+    Error { code: u8, message: str },
+    TunnelOffer { id: [u8; 16], host_port: u16 },
+    TunnelClose { id: [u8; 16] },
+    TunnelAttach { token: [u8; 16], id: [u8; 16] },
+    TunnelAttached { id: [u8; 16] },
+    Unknown { tag: u8, payload_len: u16 },
+}
+
+priv fn read_u16_be(buf: [u8], at: u64) -> u16 {
+    let hi: u16 = buf[at].to_u16()
+    let lo: u16 = buf[at + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+priv fn read_u64_be(buf: [u8], at: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | buf[at + i].to_u64()
+    }
+    acc
+}
+
+priv fn read_16(buf: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = buf[at + i]
+    }
+    out
+}
+
+priv fn push_16(mut out: std.bytes.Bytes, arr: [u8; 16]) {
+    for i in 0u64..16u64 {
+        out.push_byte(arr[i])
+    }
+}
+
+/// Encodes `frame` onto the end of `out`.
+pub fn encode_frame(frame: Frame, mut out: std.bytes.Bytes) fails { WireError } {
+    match frame {
+        Frame.Data { bytes } => {
+            if bytes.len() > MAX_PAYLOAD_LEN {
+                fail WireError.PayloadTooLarge { len: bytes.len() }
+            }
+            out.push_byte(TAG_DATA)
+            out.push_u16_be(bytes.len().to_u16())
+            out.push_bytes(bytes.view_of())
+        },
+        Frame.Resize { cols, rows, pixel_width, pixel_height } => {
+            out.push_byte(TAG_RESIZE)
+            out.push_u16_be(8u16)
+            out.push_u16_be(cols)
+            out.push_u16_be(rows)
+            out.push_u16_be(pixel_width)
+            out.push_u16_be(pixel_height)
+        },
+        Frame.Ping { nonce } => {
+            out.push_byte(TAG_PING)
+            out.push_u16_be(8u16)
+            out.push_u64_be(nonce)
+        },
+        Frame.Pong { nonce } => {
+            out.push_byte(TAG_PONG)
+            out.push_u16_be(8u16)
+            out.push_u64_be(nonce)
+        },
+        Frame.Attach { token, cols, rows, pixel_width, pixel_height } => {
+            out.push_byte(TAG_ATTACH)
+            out.push_u16_be(24u16)
+            push_16(mut out, token)
+            out.push_u16_be(cols)
+            out.push_u16_be(rows)
+            out.push_u16_be(pixel_width)
+            out.push_u16_be(pixel_height)
+        },
+        Frame.Attached { token } => {
+            out.push_byte(TAG_ATTACHED)
+            out.push_u16_be(16u16)
+            push_16(mut out, token)
+        },
+        Frame.Authorize { token, label } => {
+            let total: u64 = 16u64 + label.len()
+            if total > MAX_PAYLOAD_LEN {
+                fail WireError.PayloadTooLarge { len: total }
+            }
+            out.push_byte(TAG_AUTHORIZE)
+            out.push_u16_be(total.to_u16())
+            push_16(mut out, token)
+            out.push_str(label)
+        },
+        Frame.Error { code, message } => {
+            let total: u64 = 1u64 + message.len()
+            if total > MAX_PAYLOAD_LEN {
+                fail WireError.PayloadTooLarge { len: total }
+            }
+            out.push_byte(TAG_ERROR)
+            out.push_u16_be(total.to_u16())
+            out.push_byte(code)
+            out.push_str(message)
+        },
+        Frame.TunnelOffer { id, host_port } => {
+            if host_port == 0u16 {
+                fail WireError.MalformedFrame { why: "tunnel host_port must be nonzero" }
+            }
+            out.push_byte(TAG_TUNNEL_OFFER)
+            out.push_u16_be(18u16)
+            push_16(mut out, id)
+            out.push_u16_be(host_port)
+        },
+        Frame.TunnelClose { id } => {
+            out.push_byte(TAG_TUNNEL_CLOSE)
+            out.push_u16_be(16u16)
+            push_16(mut out, id)
+        },
+        Frame.TunnelAttach { token, id } => {
+            out.push_byte(TAG_TUNNEL_ATTACH)
+            out.push_u16_be(32u16)
+            push_16(mut out, token)
+            push_16(mut out, id)
+        },
+        Frame.TunnelAttached { id } => {
+            out.push_byte(TAG_TUNNEL_ATTACHED)
+            out.push_u16_be(16u16)
+            push_16(mut out, id)
+        },
+        Frame.Unknown { tag, payload_len: _ } => {
+            out.push_byte(tag)
+            out.push_u16_be(0u16)
+        },
+    }
+}
+
+/// Encodes `frame` into a fresh `Vec<u8>`.
+pub fn encode_frame_bytes(frame: Frame) -> Vec<u8> fails { WireError } {
+    let out = std.bytes.Bytes.new()
+    encode_frame(frame, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one frame from the front of `buf`, returning `(frame, bytes_consumed)`.
+pub fn decode_frame(buf: [u8]) -> (Frame, u64) fails { WireError } {
+    if buf.len < 3u64 {
+        fail WireError.Incomplete
+    }
+    let tag: u8 = buf[0u64]
+    let plen: u64 = read_u16_be(buf, 1u64).to_u64()
+    let total: u64 = 3u64 + plen
+    if buf.len < total {
+        fail WireError.Incomplete
+    }
+    let body_at: u64 = 3u64
+    let frame: Frame = if tag == TAG_DATA {
+        let data: Vec<u8> = Vec.with_capacity<u8>(plen)
+        for i in 0u64..plen {
+            data.push(buf[body_at + i])
+        }
+        Frame.Data { bytes: move data }
+    } else if tag == TAG_RESIZE {
+        if plen != 8u64 {
+            fail WireError.MalformedFrame { why: "RESIZE payload must be 8 bytes" }
+        }
+        Frame.Resize {
+            cols: read_u16_be(buf, body_at),
+            rows: read_u16_be(buf, body_at + 2u64),
+            pixel_width: read_u16_be(buf, body_at + 4u64),
+            pixel_height: read_u16_be(buf, body_at + 6u64),
+        }
+    } else if tag == TAG_PING {
+        if plen == 0u64 {
+            Frame.Ping { nonce: 0u64 }
+        } else if plen == 8u64 {
+            Frame.Ping { nonce: read_u64_be(buf, body_at) }
+        } else {
+            fail WireError.MalformedFrame { why: "PING payload must be 0 or 8 bytes" }
+        }
+    } else if tag == TAG_PONG {
+        if plen == 0u64 {
+            Frame.Pong { nonce: 0u64 }
+        } else if plen == 8u64 {
+            Frame.Pong { nonce: read_u64_be(buf, body_at) }
+        } else {
+            fail WireError.MalformedFrame { why: "PONG payload must be 0 or 8 bytes" }
+        }
+    } else if tag == TAG_ATTACH {
+        if plen != 24u64 {
+            fail WireError.MalformedFrame { why: "ATTACH payload must be 24 bytes" }
+        }
+        Frame.Attach {
+            token: read_16(buf, body_at),
+            cols: read_u16_be(buf, body_at + 16u64),
+            rows: read_u16_be(buf, body_at + 18u64),
+            pixel_width: read_u16_be(buf, body_at + 20u64),
+            pixel_height: read_u16_be(buf, body_at + 22u64),
+        }
+    } else if tag == TAG_ATTACHED {
+        if plen != 16u64 {
+            fail WireError.MalformedFrame { why: "ATTACHED payload must be 16 bytes" }
+        }
+        Frame.Attached { token: read_16(buf, body_at) }
+    } else if tag == TAG_AUTHORIZE {
+        if plen < 16u64 {
+            fail WireError.MalformedFrame { why: "AUTHORIZE payload must be at least 16 bytes" }
+        }
+        let token = read_16(buf, body_at)
+        let label_bytes: Vec<u8> = Vec.with_capacity<u8>(plen - 16u64)
+        for i in 16u64..plen {
+            label_bytes.push(buf[body_at + i])
+        }
+        let label = std.text.from_utf8(label_bytes) catch {
+            std.Malformed { .. } => fail WireError.InvalidUtf8,
+        }
+        Frame.Authorize { token, label }
+    } else if tag == TAG_ERROR {
+        if plen < 1u64 {
+            fail WireError.MalformedFrame { why: "ERROR payload must be at least 1 byte" }
+        }
+        let code = buf[body_at]
+        let msg_bytes: Vec<u8> = Vec.with_capacity<u8>(plen - 1u64)
+        for i in 1u64..plen {
+            msg_bytes.push(buf[body_at + i])
+        }
+        let message = std.text.from_utf8(msg_bytes) catch {
+            std.Malformed { .. } => fail WireError.InvalidUtf8,
+        }
+        Frame.Error { code, message }
+    } else if tag == TAG_TUNNEL_OFFER {
+        if plen != 18u64 {
+            fail WireError.MalformedFrame { why: "TUNNEL_OFFER payload must be 18 bytes" }
+        }
+        let host_port = read_u16_be(buf, body_at + 16u64)
+        if host_port == 0u16 {
+            fail WireError.MalformedFrame { why: "TUNNEL_OFFER port must be nonzero" }
+        }
+        Frame.TunnelOffer { id: read_16(buf, body_at), host_port }
+    } else if tag == TAG_TUNNEL_CLOSE {
+        if plen != 16u64 {
+            fail WireError.MalformedFrame { why: "TUNNEL_CLOSE payload must be 16 bytes" }
+        }
+        Frame.TunnelClose { id: read_16(buf, body_at) }
+    } else if tag == TAG_TUNNEL_ATTACH {
+        if plen != 32u64 {
+            fail WireError.MalformedFrame { why: "TUNNEL_ATTACH payload must be 32 bytes" }
+        }
+        Frame.TunnelAttach { token: read_16(buf, body_at), id: read_16(buf, body_at + 16u64) }
+    } else if tag == TAG_TUNNEL_ATTACHED {
+        if plen != 16u64 {
+            fail WireError.MalformedFrame { why: "TUNNEL_ATTACHED payload must be 16 bytes" }
+        }
+        Frame.TunnelAttached { id: read_16(buf, body_at) }
+    } else {
+        Frame.Unknown { tag, payload_len: plen.to_u16() }
+    }
+    (move frame, total)
+}
+
+/// Derives a stable, host-scoped 16-byte `SessionToken` from a 32-byte client secret and a
+/// host identifier (`SHA-256("zuko-session-token-v1" || client_secret || host_id)[..16]`).
+pub fn derive_session_token(client_secret: [u8; 32], host_id: str) -> [u8; 16] {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("zuko-session-token-v1"))
+    h.update(client_secret)
+    h.update(std.bytes.of_str(host_id))
+    let digest: [u8; 32] = h.finish()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = digest[i]
+    }
+    out
+}
+
+/// Derives a host's public 32-char lowercase hex identifier from its 32-byte private key.
+pub fn derive_host_id(host_key: [u8; 32]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("zuko-host-id-v1"))
+    h.update(host_key)
+    let digest: [u8; 32] = h.finish()
+    let id_bytes: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        id_bytes[i] = digest[i]
+    }
+    std.enc.hex_str(id_bytes)
+}
+
+/// Returns `true` when all 16 bytes of `tok` are zero (always rejected as unauthorized).
+pub fn is_zero_token(tok: [u8; 16]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0u64..16u64 {
+        acc = acc | tok[i]
+    }
+    acc == 0u8
+}
+
+/// Constant-time equality for two 16-byte session tokens.
+pub fn token_ct_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+/// Encodes a 16-byte token as 32 lowercase hex characters.
+pub fn token_to_hex(tok: [u8; 16]) -> str {
+    std.enc.hex_str(tok)
+}
+
+/// Decodes a 32-character hex string into a 16-byte token.
+pub fn token_from_hex(s: str) -> [u8; 16] fails { WireError } {
+    let trimmed = s.trim()
+    if trimmed.len() != 32u64 {
+        fail WireError.InvalidToken
+    }
+    let decoded = std.enc.hex_decode_vec(trimmed) catch {
+        std.Malformed { .. } => fail WireError.InvalidToken,
+    }
+    if decoded.len() != 16u64 {
+        fail WireError.InvalidToken
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = decoded[i]
+    }
+    out
+}
