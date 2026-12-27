@@ -14,7 +14,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) rewrite of [`adonm/zuko`](https
 
 ## Build & test
 
-Requires Blood `0.0.23` (`blood`), `clang`, and `wasm-ld` (only when rebuilding `web/zuko_vt.wasm`):
+Requires Blood `0.0.25` (`blood`), `clang`, and `wasm-ld` (only when rebuilding `web/zuko_vt.wasm`):
 
 ```sh
 blood pkg lock
