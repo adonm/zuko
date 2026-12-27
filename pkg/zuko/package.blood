@@ -8,38 +8,11 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "pty", source: .Blood, caps: [], allow_ffi: true }
         Dep { name: "vt", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" }, caps: [] }
     ]
-    ffi: Ffi {
-        symbols: [
-            "posix_openpt",
-            "grantpt",
-            "unlockpt",
-            "ptsname",
-            "open",
-            "close",
-            "pipe",
-            "read",
-            "write",
-            "fcntl",
-            "ioctl",
-            "fork",
-            "setsid",
-            "dup2",
-            "setenv",
-            "chdir",
-            "execl",
-            "waitpid",
-            "kill",
-            "usleep",
-            "_exit",
-            "isatty",
-            "tcgetattr",
-            "tcsetattr",
-            "cfmakeraw",
-        ]
-    }
+    ffi: Ffi {}
 }

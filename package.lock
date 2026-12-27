@@ -38,6 +38,16 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "pty"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:27e90d5392c16b1be589dd2ece2f2ae52931b243b557d86c0d66fafeb83fca25"
+      path: "pkg/pty"
+      allow_ffi: true
+    }
+    LockedDep {
       name: "qr"
       url: "https://github.com/adonm/blood-qr.git"
       version: "0.1.0"

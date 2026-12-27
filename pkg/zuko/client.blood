@@ -266,7 +266,7 @@ priv fn run_single_connection(
     mut last_rx_offset: u64,
     passive: bool,
 ) -> SessionOutcome
-    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client } {
+    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client } {
     let ticket = match try request_ws_ticket(host.url, token, "terminal") {
         .Ok(t) => t,
         .Err(ZukoError.Auth { msg }) => return SessionOutcome.FatalError { msg },
@@ -290,10 +290,10 @@ priv fn run_single_connection(
     let resume_bytes = encode_frame_bytes(Frame.Resume {
         token,
         last_offset: last_rx_offset,
-        cols: init_size.ws_col,
-        rows: init_size.ws_row,
-        pixel_width: init_size.ws_xpixel,
-        pixel_height: init_size.ws_ypixel,
+        cols: init_size.cols,
+        rows: init_size.rows,
+        pixel_width: init_size.x_pixels,
+        pixel_height: init_size.y_pixels,
         passive,
     }) catch {
         _ => return SessionOutcome.FatalError { msg: "failed to encode RESUME" },
@@ -350,7 +350,7 @@ priv fn run_single_connection(
         let send_dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
 
         stdin_buf.clear()
-        if read_stdin_nonblock(mut stdin_buf) > 0u64 {
+        if raw_tty.read_nonblock(mut stdin_buf) > 0u64 {
             let view = stdin_buf.view_of()
             for i in 0u64..view.len {
                 if view[i] == 0x03u8 {
@@ -367,10 +367,10 @@ priv fn run_single_connection(
                 let cur_sz = query_tty_size()
                 last_size = cur_sz
                 let tk = encode_frame_bytes(Frame.Takeover {
-                    cols: cur_sz.ws_col,
-                    rows: cur_sz.ws_row,
-                    pixel_width: cur_sz.ws_xpixel,
-                    pixel_height: cur_sz.ws_ypixel,
+                    cols: cur_sz.cols,
+                    rows: cur_sz.rows,
+                    pixel_width: cur_sz.x_pixels,
+                    pixel_height: cur_sz.y_pixels,
                 }) catch { _ => [] }
                 if !tk.is_empty() {
                     ws.send_binary(tk.view_of(), send_dl) catch { _ => return SessionOutcome.Disconnected }
@@ -388,13 +388,13 @@ priv fn run_single_connection(
         if is_owner && cur_ms >= last_resize_ms + 150u64 {
             last_resize_ms = cur_ms
             let cur_sz = query_tty_size()
-            if cur_sz.ws_col != last_size.ws_col || cur_sz.ws_row != last_size.ws_row {
+            if cur_sz.cols != last_size.cols || cur_sz.rows != last_size.rows {
                 last_size = cur_sz
                 let rf = encode_frame_bytes(Frame.Resize {
-                    cols: cur_sz.ws_col,
-                    rows: cur_sz.ws_row,
-                    pixel_width: cur_sz.ws_xpixel,
-                    pixel_height: cur_sz.ws_ypixel,
+                    cols: cur_sz.cols,
+                    rows: cur_sz.rows,
+                    pixel_width: cur_sz.x_pixels,
+                    pixel_height: cur_sz.y_pixels,
                 }) catch { _ => [] }
                 if !rf.is_empty() {
                     ws.send_binary(rf.view_of(), send_dl) catch { _ => return SessionOutcome.Disconnected }
@@ -482,7 +482,7 @@ priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
 
 /// Connects to `host` with automatic LAN fast-path, lossless byte-offset resume, and passive auto-reconnect.
 pub fn connect_host(host: SavedHost)
-    needs { PosixTtySys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
+    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
     fails { ZukoError } {
     let key_path = client_key_path()
     let client_key = load_or_create_key(key_path) catch {

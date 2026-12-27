@@ -95,7 +95,7 @@ priv fn handle_api_post(
     now_s: u64,
     mut tickets: Vec<WsTicket>,
     mut sessions: Vec<PtySession>,
-) -> Vec<u8> needs { PosixPtySys, std.sys.Fs, std.sys.Random } {
+) -> Vec<u8> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Random } {
     if base_path == "/api/pair" {
         let pr = std.json.decode<PairRequestJson>(body_str) catch {
             std.json.Bad { .. } => return http_text(400u16, "Bad Request", "invalid JSON"),
@@ -174,7 +174,7 @@ priv fn handle_api_post(
     }
     let clean = if sr.sanitize { sanitize_paste_text(sr.text) } else { sr.text }
     let raw_b = std.bytes.of_str(clean)
-    PosixPty.write_all(mut sessions[si].pty_handle, raw_b.view_of())
+    let _ = try pty.Pty.write_all(mut sessions[si].pty_handle, raw_b.view_of())
     http_json(200u16, "OK", std.json.encode<SendResponseJson>(SendResponseJson {
         ok: true,
         bytes_written: raw_b.len(),
@@ -193,7 +193,7 @@ priv fn handle_http_client(
     now_s: u64,
     mut tickets: Vec<WsTicket>,
     mut sessions: Vec<PtySession>,
-) needs { PosixPtySys, std.sys.Fs, std.sys.Random } {
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Random } {
     if client.rx.len() > MAX_HTTP_HEAD + MAX_HTTP_BODY {
         let resp = http_text(413u16, "Payload Too Large", "payload too large")
         client.ctrl_tx.push_bytes(resp.view_of())
@@ -332,7 +332,7 @@ priv fn handle_terminal_ws(
     shell: str,
     auth_path: str,
     mut sessions: Vec<PtySession>,
-) -> (bool, u64) needs { PosixPtySys, std.sys.Fs } {
+) -> (bool, u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
     let role_now = std.mem.replace(mut client.role, ClientRole.Http)
     let ClientRole.TerminalWs { token_hex, ticket_token, attached, zuko_rx } = move role_now else {
         return (false, 0u64)
@@ -463,7 +463,7 @@ priv fn handle_terminal_ws(
                         if cur_att {
                             if find_session(sessions, cur_tok) is .Some(si) {
                                 if sessions[si].owner_client_id == cid {
-                                    PosixPty.write_all(mut sessions[si].pty_handle, bytes.view_of())
+                                    let _ = try pty.Pty.write_all(mut sessions[si].pty_handle, bytes.view_of())
                                 } else {
                                     queue_zuko_frame(mut client.ctrl_tx, Frame.Ownership { is_owner: false })
                                 }
@@ -505,7 +505,7 @@ priv fn handle_desktop_ws(
     cfg: HostConfig,
     auth_path: str,
     mut desktop: Vec<DesktopSession>,
-) -> bool needs { PosixPtySys, std.sys.Fs, std.sys.Env } {
+) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let role_now = std.mem.replace(mut client.role, ClientRole.Http)
     let ClientRole.DesktopWs { token_hex, ticket_token, attached } = move role_now else {
         return false
@@ -601,12 +601,12 @@ priv fn pump_sessions(
     mut clients: Vec<ClientConn>,
     mut scratch_pty: std.bytes.Bytes,
     now_s: u64,
-) -> bool needs { PosixPtySys } {
+) -> bool needs { pty.PtySys, std.os.Libc } {
     let did_work: bool = false
     let si: u64 = 0u64
     while si < sessions.len() {
         scratch_pty.clear()
-        match try PosixPty.read_nonblock(mut sessions[si].pty_handle, mut scratch_pty) {
+        match try pty.Pty.read_within(mut sessions[si].pty_handle, mut scratch_pty, std.time.millis(0i64)) {
             .Ok(0u64) => { sessions[si].exited = true },
             .Ok(_) => {
                 did_work = true
@@ -623,11 +623,12 @@ priv fn pump_sessions(
                     }
                 }
             },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
             .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
             .Err(_) => { sessions[si].exited = true },
         }
 
-        if !sessions[si].exited && PosixPty.has_exited(mut sessions[si].pty_handle) && sessions[si].pty_handle.eof {
+        if !sessions[si].exited && pty.Pty.try_wait(mut sessions[si].pty_handle) is .Some(_) && pty.Pty.is_eof(sessions[si].pty_handle) {
             sessions[si].exited = true
         }
 
@@ -717,7 +718,7 @@ pub fn serve_listener(
     shares_path: str,
     endpoint_path: str,
     stop: std.tasks.CancelToken,
-) needs { PosixPtySys, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
   fails { ZukoError } {
     defer { let _ = try std.sys.Net.close(move listener) }
     std.sys.Net.set_nonblocking(listener, true) catch {
@@ -915,7 +916,7 @@ pub fn serve_listener(
 
 /// Runs the Zuko host daemon (either over pure-Blood OpenTunnel HTTPS/WSS or `--local` HTTP/WS).
 pub fn run_host(cfg: HostConfig)
-    needs { PosixPtySys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client }
+    needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client }
     fails { ZukoError } {
     let key_path = if cfg.key_path.is_empty() { host_key_path() } else { cfg.key_path.clone() }
     let host_key = load_or_create_key(key_path) catch {

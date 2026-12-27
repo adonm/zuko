@@ -338,11 +338,7 @@ pub fn http_ping_cors() -> Vec<u8> {
 }
 
 pub fn build_ws_upgrade_response(client_key: str) -> Option<Vec<u8>> {
-    let accept = http.websocket_accept_key(client_key)
-    if accept.is_empty() { return .None }
     let out = std.bytes.Bytes.with_capacity(160u64)
-    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-    out.push_str(accept)
-    out.push_str("\r\n\r\n")
+    if !http.write_websocket_upgrade(mut out, client_key, "", []) { return .None }
     .Some(std.bytes.Bytes.into_vec(move out))
 }

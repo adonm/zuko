@@ -86,7 +86,7 @@ pub fn OutputMirror.capture_plain(m: OutputMirror, max_scrollback: u64) -> str {
 /// Supports multiple concurrent viewers with one explicit `owner_client_id` for resize/input.
 pub linear struct PtySession {
     pub token_hex: str,
-    pub pty_handle: PosixPty,
+    pub pty_handle: pty.Pty,
     pub mirror: OutputMirror,
     pub cols: u16,
     pub rows: u16,
@@ -96,9 +96,9 @@ pub linear struct PtySession {
     pub exited: bool,
 }
 
-pub fn close_pty_session(move s: PtySession) needs { PosixPtySys } {
+pub fn close_pty_session(move s: PtySession) needs { pty.PtySys, std.os.Libc } {
     let PtySession { pty_handle, .. } = s
-    PosixPty.kill_and_close(move pty_handle)
+    let _ = pty.Pty.kill_and_close(move pty_handle)
 }
 
 pub fn spawn_pty_session(
@@ -112,7 +112,7 @@ pub fn spawn_pty_session(
     pixel_height: u16,
     owner_client_id: u64,
 ) -> PtySession
-    needs { PosixPtySys }
+    needs { pty.PtySys }
     fails { ZukoError } {
     let env_overlay: Vec<(str, str)> = [
         ("TERM", "xterm-256color"),
@@ -121,13 +121,20 @@ pub fn spawn_pty_session(
     ]
     let c: u16 = if cols == 0u16 { 80u16 } else { cols }
     let r: u16 = if rows == 0u16 { 24u16 } else { rows }
-    let ws = PosixWinSize { ws_row: r, ws_col: c, ws_xpixel: pixel_width, ws_ypixel: pixel_height }
-    let shell_cmd: Option<str> = if shell_args.is_empty() {
-        .None
+    let ws = pty.WinSize { rows: r, cols: c, xpixel: pixel_width, ypixel: pixel_height }
+    let spawn_args: Vec<str> = if shell_args.is_empty() {
+        []
     } else {
-        .Some(std.text.join(shell_args, " "))
+        ["-c", std.text.join(shell_args, " ")]
     }
-    let handle = PosixPty.spawn(shell, shell_cmd, cwd, env_overlay, ws)?
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: pty.EnvPolicy.Overlay { set: env_overlay, unset: [] },
+        size: ws,
+    }
+    let handle = pty.Pty.spawn(shell, spawn_args.view_of(), opts) catch {
+        e => fail ZukoError.Pty { msg: "pty spawn failed: ${e.kind.message()}" },
+    }
     let viewers: Vec<u64> = Vec.new()
     if owner_client_id != 0u64 { viewers.push(owner_client_id) }
     PtySession {
@@ -176,29 +183,29 @@ pub fn remove_viewer(mut sess: PtySession, cid: u64, now_s: u64) -> Option<u64> 
     .None
 }
 
-pub fn record_pty_output(mut sess: PtySession, data: [u8]) needs { PosixPtySys } {
+pub fn record_pty_output(mut sess: PtySession, data: [u8]) needs { pty.PtySys, std.os.Libc } {
     sess.mirror.record(data)
     if !sess.mirror.pending_replies.is_empty() {
-        PosixPty.write_all(mut sess.pty_handle, sess.mirror.pending_replies.view_of())
+        let _ = try pty.Pty.write_all(mut sess.pty_handle, sess.mirror.pending_replies.view_of())
         sess.mirror.pending_replies.clear()
     }
 }
 
-pub fn resize_session(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { PosixPtySys } {
+pub fn resize_session(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
     let c = if cols == 0u16 { 80u16 } else { cols }
     let r = if rows == 0u16 { 24u16 } else { rows }
-    PosixPty.resize(sess.pty_handle, PosixWinSize { ws_row: r, ws_col: c, ws_xpixel: px_w, ws_ypixel: px_h })
+    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })
     sess.mirror.resize(r, c)
     sess.cols = c
     sess.rows = r
 }
 
-pub fn redraw_nudge(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { PosixPtySys } {
+pub fn redraw_nudge(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
     let c = if cols == 0u16 { 80u16 } else { cols }
     let r = if rows == 0u16 { 24u16 } else { rows }
     let nudge_c = if c > 1u16 { c - 1u16 } else { 2u16 }
-    PosixPty.resize(sess.pty_handle, PosixWinSize { ws_row: r, ws_col: nudge_c, ws_xpixel: px_w, ws_ypixel: px_h })
-    PosixPty.resize(sess.pty_handle, PosixWinSize { ws_row: r, ws_col: c, ws_xpixel: px_w, ws_ypixel: px_h })
+    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: nudge_c, xpixel: px_w, ypixel: px_h })
+    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })
     sess.mirror.resize(r, c)
     sess.cols = c
     sess.rows = r

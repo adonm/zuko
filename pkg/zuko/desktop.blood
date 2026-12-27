@@ -1453,7 +1453,7 @@ pub struct PolledDesktopFrame {
 }
 
 pub linear struct DesktopSession {
-    pub proc: Vec<PosixPipeProc>,
+    pub proc: Vec<std.sys.IoChild>,
     pub backend_name: str,
     pub info_dirty: bool,
     pub want_h264: bool,
@@ -1473,9 +1473,20 @@ pub linear struct DesktopSession {
     pub idle_since_secs: u64,
 }
 
-pub fn close_desktop_session(move ds: DesktopSession) needs { PosixPtySys } {
+priv fn close_desktop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Close stdin first so desktop_helper.py exits cleanly (GStreamer PAUSED -> 220ms -> NULL)
+    // before falling back to abort() if it hangs past 800ms.
+    child.close_stdin()
+    if (try child.wait_within(800_000_000u64)) is .Ok(.Some(_)) {
+        let _ = try std.sys.IoChild.close_exit(move child)
+        return
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process } {
     let DesktopSession { proc, .. } = ds
-    for p in move proc { PosixPipeProc.kill_and_close(move p) }
+    for p in move proc { close_desktop_child(move p) }
 }
 
 priv fn desktop_helper_path() -> str needs { std.sys.Env } {
@@ -1486,6 +1497,25 @@ priv fn desktop_restore_token_path() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "desktop_restore_token")
 }
 
+priv fn build_env_with_overlay(overlay: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let env_out: Vec<str> = Vec.new()
+    let base = std.sys.Env.vars()
+    for i in 0u64..base.len() {
+        let (k, v) = base[i]
+        let shadowed: bool = false
+        for j in 0u64..overlay.len() {
+            let (ok, _) = overlay[j]
+            if k == ok { shadowed = true; break }
+        }
+        if !shadowed { env_out.push("${k}=${v}") }
+    }
+    for j in 0u64..overlay.len() {
+        let (ok, ov) = overlay[j]
+        env_out.push("${ok}=${ov}")
+    }
+    env_out
+}
+
 pub fn start_desktop_session(
     backend_pref: str,
     max_w: u16,
@@ -1494,7 +1524,7 @@ pub fn start_desktop_session(
     want_h264: bool,
     first_viewer: u64,
 ) -> DesktopSession
-    needs { PosixPtySys, std.sys.Fs, std.sys.Env } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let clamped_w: u16 = if max_w == 0u16 || max_w > 1920u16 { 1280u16 } else if max_w < 320u16 { 320u16 } else { max_w }
     let clamped_h: u16 = if max_h == 0u16 || max_h > 1080u16 { 720u16 } else if max_h < 240u16 { 240u16 } else { max_h }
     let clamped_fps: u8 = if fps == 0u8 { 20u8 } else if fps > 30u8 { 30u8 } else { fps }
@@ -1539,9 +1569,26 @@ pub fn start_desktop_session(
         ("ZUKO_DESKTOP_H264", if want_h264 { "1" } else { "0" }),
         ("ZUKO_DESKTOP_RESTORE_PATH", desktop_restore_token_path()),
     ]
-    match try PosixPipeProc.spawn(py_path, "-u", helper_p, env_overlay) {
+    let cmd = std.sys.Command {
+        program: py_path,
+        args: ["-u", helper_p],
+        cwd: "",
+        env: .Some(build_env_with_overlay(env_overlay)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match try std.sys.spawn_io(cmd, opts) {
         .Ok(p) => {
-            let procs: Vec<PosixPipeProc> = Vec.new()
+            let procs: Vec<std.sys.IoChild> = Vec.new()
             procs.push(move p)
             DesktopSession {
                 proc: move procs,
@@ -1606,13 +1653,13 @@ pub fn desktop_remove_viewer(mut ds: DesktopSession, cid: u64) {
     }
 }
 
-pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { PosixPtySys } {
+pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) {
     match msg {
         DesktopClientMsg.PointerMove { nx, ny } => {
             ds.cursor_nx = nx
             ds.cursor_ny = ny
             if !ds.proc.is_empty() {
-                ds.proc[0u64].write_line("M ${nx} ${ny}\n")
+                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("M ${nx} ${ny}\n").view_of())
             }
         },
         DesktopClientMsg.PointerButton { nx, ny, button, pressed } => {
@@ -1621,18 +1668,18 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs
             ds.btn_down = pressed
             if !ds.proc.is_empty() {
                 let st: u8 = if pressed { 1u8 } else { 0u8 }
-                ds.proc[0u64].write_line("B ${nx} ${ny} ${button} ${st}\n")
+                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("B ${nx} ${ny} ${button} ${st}\n").view_of())
             }
         },
         DesktopClientMsg.PointerScroll { dx, dy } => {
             if !ds.proc.is_empty() {
-                ds.proc[0u64].write_line("S ${dx} ${dy}\n")
+                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("S ${dx} ${dy}\n").view_of())
             }
         },
         DesktopClientMsg.Key { keysym, pressed } => {
             if !ds.proc.is_empty() {
                 let st: u8 = if pressed { 1u8 } else { 0u8 }
-                ds.proc[0u64].write_line("K ${keysym} ${st}\n")
+                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("K ${keysym} ${st}\n").view_of())
             }
         },
         _ => (),
@@ -1643,7 +1690,7 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs
 /// For JPEG, collapses backlog to the latest frame; for H.264, preserves frame order so delta
 /// frames decode cleanly without corruption.
 pub fn desktop_poll_frames(mut ds: DesktopSession, now_ms: u64) -> Vec<PolledDesktopFrame>
-    needs { PosixPtySys } {
+    needs { std.sys.Process } {
     let out: Vec<PolledDesktopFrame> = Vec.new()
     if ds.test_mode {
         let interval_ms = 1000u64 / (if ds.fps == 0u8 { 10u64 } else { ds.fps.to_u64() })
@@ -1664,13 +1711,14 @@ pub fn desktop_poll_frames(mut ds: DesktopSession, now_ms: u64) -> Vec<PolledDes
         let reads: u64 = 0u64
         while reads < 8u64 && ds.rx_buf.len() < 1_048_576u64 {
             reads += 1u64
-            match try ds.proc[0u64].read_nonblock(mut ds.rx_buf) {
+            match try ds.proc[0u64].read_stdout_within(mut ds.rx_buf, 0u64) {
                 .Ok(0u64) => { helper_eof = true; break },
                 .Ok(_) => (),
-                .Err(_) => break,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => break,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => break,
+                .Err(_) => { helper_eof = true; break },
             }
         }
-        if ds.proc[0u64].eof { helper_eof = true }
     }
 
     let latest_jpeg: Option<PolledDesktopFrame> = .None
@@ -1721,7 +1769,7 @@ pub fn desktop_poll_frames(mut ds: DesktopSession, now_ms: u64) -> Vec<PolledDes
     if helper_eof {
         while !ds.proc.is_empty() {
             let p = ds.proc.pop() catch { NotFound { .. } => break }
-            PosixPipeProc.kill_and_close(move p)
+            close_desktop_child(move p)
         }
         ds.test_mode = true
         ds.backend_name = "test-pattern (fallback)"

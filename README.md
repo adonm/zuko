@@ -8,7 +8,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) rewrite of [`adonm/zuko`](https
 
 | Path | Package | Role |
 |---|---|---|
-| `pkg/zuko` | `zuko` | Single native CLI + host daemon: `zuko/3` wire codec & paste sanitizer (`wire.blood`), atomic XDG state store (`store.blood`), pure-Blood OpenTunnel v1 client (`opentunnel_*.blood`), zero-C POSIX PTY + `pkg/vt` mirror + 512 KiB output ring (`posix_pty.blood`, `pty.blood`), modular HTTP/PWA/ticket server (`host_http.blood`, `host.blood`), raw-TTY client + `adonm/blood-qr` pairing + `capture`/`send` (`tty.blood`, `client.blood`, `main.blood`) |
+| `pkg/zuko` | `zuko` | Single native CLI + host daemon: `zuko/3` wire codec & paste sanitizer (`wire.blood`), atomic XDG state store (`store.blood`), pure-Blood OpenTunnel v1 client (`opentunnel_*.blood`), `pkg/pty` + `pkg/vt` mirror + 512 KiB output ring (`pty.blood`), modular HTTP/PWA/ticket server (`host_http.blood`, `host.blood`), `std.sys.Tty` raw-TTY client + `adonm/blood-qr` pairing + `capture`/`send` (`tty.blood`, `client.blood`, `main.blood`) |
 | `pkg/web_vt` | `zuko.web_vt` | Blood's `pkg/vt` VT500/xterm emulator compiled to `wasm32-unknown-unknown` (`--emit cdylib`, zero host imports, zero `unsafe`) -> `web/zuko_vt.wasm` |
 | `web/` | — | Mobile-first installable PWA (`index.html`, `app.css`, `app.js`, `vt_wasm.js`, `zuko_vt.wasm`, `manifest.json`, `sw.js`, icons) |
 
