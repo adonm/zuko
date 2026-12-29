@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-labelledby="zuko-desk-title zuko-desk-desc">
+  <title id="zuko-desk-title">Zuko on-demand desktop streaming pipeline</title>
+  <desc id="zuko-desk-desc">On-demand desktop sharing over /ws/desktop starts capture on the first viewer and stops on the last leave. Host backends support Gamescope PipeWire plus /dev/uinput, Wayland xdg-desktop-portal RemoteDesktop and ScreenCast, X11 x11grab plus libXtst, and a pure-Blood test canvas. Video negotiates VA-API H.264 for WebCodecs over HTTPS or GPU JPEG over direct LAN, while the Web PWA renders to canvas and sends pointer, scroll, keyboard, trackpad, and Steam gamepad events back to the host.</desc>
+  <style>
+    svg {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #d95d1e;
+      --client-bg: #eef5fc;
+      --client-line: #2f6db0;
+      --transport-bg: #fff3ec;
+      --transport-line: #d95d1e;
+      --host-bg: #ecf7f2;
+      --host-line: #217a5e;
+      --codec-bg: #f3effb;
+      --codec-line: #6d52a8;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ef7d3c;
+        --client-bg: #152333;
+        --client-line: #66a3e0;
+        --transport-bg: #2d1c14;
+        --transport-line: #ef7d3c;
+        --host-bg: #132822;
+        --host-line: #4ec49e;
+        --codec-bg: #221b30;
+        --codec-line: #a98ee0;
+      }
+    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 18px; font-weight: 700; }
+    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.09em; fill: var(--muted); }
+    .label { font-size: 12.5px; font-weight: 700; }
+    .body { font-size: 11px; font-weight: 600; }
+    .small { font-size: 10.5px; fill: var(--muted); }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 12; }
+    .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
+    .client { fill: var(--client-bg); stroke: var(--client-line); }
+    .transport { fill: var(--transport-bg); stroke: var(--transport-line); }
+    .host { fill: var(--host-bg); stroke: var(--host-line); }
+    .codec { fill: var(--codec-bg); stroke: var(--codec-line); }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .arrow-accent { stroke: var(--orange); stroke-width: 1.7; fill: none; }
+    .arrowhead { fill: var(--line); }
+    .arrowhead-accent { fill: var(--orange); }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
+    </marker>
+    <marker id="ao" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead-accent"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="432" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+
+  <text x="28" y="32" class="eyebrow mono">ON-DEMAND LIVE DESKTOP · /ws/desktop</text>
+  <text x="28" y="54" class="title">Zero idle capture, hardware-accelerated frames, low-latency input</text>
+  <text x="892" y="52" text-anchor="end" class="small mono">starts on first viewer · stops on last leave</text>
+
+  <!-- COLUMN 1: HOST BACKENDS -->
+  <rect x="28" y="76" width="286" height="278" class="box host"/>
+  <text x="44" y="98" class="sec mono">HOST BACKENDS (--desktop-backend)</text>
+
+  <rect x="44" y="110" width="254" height="52" class="chip"/>
+  <text x="56" y="129" class="body">gamescope <tspan class="tiny mono">(Steam / Bazzite)</tspan></text>
+  <text x="56" y="146" class="tiny">PipeWire node capture · /dev/uinput + libei</text>
+
+  <rect x="44" y="170" width="254" height="52" class="chip"/>
+  <text x="56" y="189" class="body">portal <tspan class="tiny mono">(Universal Wayland)</tspan></text>
+  <text x="56" y="206" class="tiny">xdg-desktop-portal · restore_token · PipeWire</text>
+
+  <rect x="44" y="230" width="254" height="52" class="chip"/>
+  <text x="56" y="249" class="body">x11 <tspan class="tiny mono">(X11 / Xwayland)</tspan></text>
+  <text x="56" y="266" class="tiny">ffmpeg x11grab stream · libXtst injection</text>
+
+  <rect x="44" y="290" width="254" height="50" class="chip"/>
+  <text x="56" y="309" class="body">test <tspan class="tiny mono">(Pure Blood · pkg/image)</tspan></text>
+  <text x="56" y="326" class="tiny">Deterministic animated JPEG canvas (640×360)</text>
+
+  <!-- COLUMN 2: ENCODER & BINARY CHANNEL -->
+  <rect x="348" y="76" width="224" height="278" class="box codec"/>
+  <text x="364" y="98" class="sec mono">NEGOTIATED CODEC</text>
+
+  <rect x="364" y="110" width="192" height="74" class="chip"/>
+  <text x="376" y="129" class="body">VA-API H.264 <tspan class="tiny mono">(0x23)</tspan></text>
+  <text x="376" y="146" class="tiny">HTTPS + WebCodecs VideoDecoder</text>
+  <text x="376" y="162" class="tiny">Ordered Access Units · IDR on demand</text>
+
+  <rect x="364" y="194" width="192" height="74" class="chip"/>
+  <text x="376" y="213" class="body">GPU / Software JPEG <tspan class="tiny mono">(0x21)</tspan></text>
+  <text x="376" y="230" class="tiny">Direct LAN HTTP or fallback path</text>
+  <text x="376" y="246" class="tiny">Drops stale backlog to latest frame</text>
+
+  <rect x="364" y="278" width="192" height="62" class="box transport"/>
+  <text x="376" y="298" class="body">Binary WS Control</text>
+  <text x="376" y="314" class="tiny mono">ATTACH · INFO · STATUS · KEYFRAME</text>
+  <text x="376" y="329" class="tiny mono">MOVE · BTN · SCROLL · KEY</text>
+
+  <!-- COLUMN 3: WEB PWA VIEWER -->
+  <rect x="606" y="76" width="286" height="278" class="box client"/>
+  <text x="622" y="98" class="sec mono">WEB PWA VIEWER (DESKTOP TAB)</text>
+
+  <rect x="622" y="110" width="254" height="72" class="chip"/>
+  <text x="634" y="130" class="body">Adaptive Canvas Renderer</text>
+  <text x="634" y="147" class="tiny">WebCodecs H.264 or ImageBitmap JPEG</text>
+  <text x="634" y="163" class="tiny">1–30 fps target · HUD shows codec &amp; fps</text>
+
+  <rect x="622" y="192" width="254" height="72" class="chip"/>
+  <text x="634" y="212" class="body">Touch Trackpad &amp; Direct Mode</text>
+  <text x="634" y="229" class="tiny">Normalized 0..65535 pointer coordinates</text>
+  <text x="634" y="245" class="tiny">Tap-to-click · two-finger scroll · Esc/Tab/Super</text>
+
+  <rect x="622" y="274" width="254" height="66" class="chip"/>
+  <text x="634" y="294" class="body">On-Screen Steam Gamepad</text>
+  <text x="634" y="311" class="tiny">D-pad · A/B/X/Y · Guide &amp; Quick Access</text>
+  <text x="634" y="327" class="tiny">One-tap LAN handoff preserves Desktop mode</text>
+
+  <!-- ARROWS -->
+  <path d="M316 175 L346 175" class="arrow-accent" marker-end="url(#ao)"/>
+  <path d="M574 175 L604 175" class="arrow-accent" marker-end="url(#ao)"/>
+  <path d="M604 309 L574 309" class="arrow" marker-end="url(#a)"/>
+  <path d="M346 309 L316 309" class="arrow" marker-end="url(#a)"/>
+
+  <!-- FOOTER STRIP -->
+  <rect x="28" y="370" width="864" height="42" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.1"/>
+  <text x="44" y="395" class="small">Auth: <tspan class="mono">POST /api/ticket { purpose: "desktop" }</tspan> (30 s, single-use) · terminal tickets cannot open desktop sockets</text>
+  <text x="876" y="395" text-anchor="end" class="tiny mono">auto: gamescope → portal → x11 → test</text>
+</svg>

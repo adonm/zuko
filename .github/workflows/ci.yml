@@ -142,4 +142,5 @@ jobs:
           set -euo pipefail
           blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o "${RUNNER_TEMP}/zuko_vt.wasm"
           test -s "${RUNNER_TEMP}/zuko_vt.wasm"
-          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")); assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'
+          sh -n docs/install.sh
+          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")) + ["docs/zuko-logo.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'

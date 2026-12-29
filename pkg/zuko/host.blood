@@ -701,10 +701,22 @@ priv fn resolve_host_label(cfg: HostConfig) -> str needs { std.sys.Env } {
     sanitize_name(hn, "zuko")
 }
 
-priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs } {
+priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs, std.sys.Env } {
     if !cfg.web_dir.is_empty() { return cfg.web_dir.clone() }
     let has_web = std.sys.Fs.exists("web/index.html") catch { _ => false }
     if has_web { return "web" }
+    let data_home = if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        xdg
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.join(std.path.join(home, ".local"), "share")
+    } else {
+        ""
+    }
+    if !data_home.is_empty() {
+        let installed = std.path.join(std.path.join(data_home, "zuko"), "web")
+        let has_installed = std.sys.Fs.exists(std.path.join(installed, "index.html")) catch { _ => false }
+        if has_installed { return installed }
+    }
     "."
 }
 
