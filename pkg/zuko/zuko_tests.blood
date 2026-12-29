@@ -45,14 +45,11 @@ test "host-scoped token derivation, pairing URL, and blood-qr render" {
 
 test "store hosts, authorized clients, and single-use pending shares" {
     provide { std.sys.Host } {
-        let base = "/tmp/opencode/zuko-test-store"
-        let _ = try std.sys.Fs.make_dir_all(base)
-        let hosts_f = std.path.join(base, "hosts")
-        let auth_f = std.path.join(base, "authorized_clients")
-        let shares_f = std.path.join(base, "pending_shares")
-        let _ = try std.sys.Fs.remove(hosts_f)
-        let _ = try std.sys.Fs.remove(auth_f)
-        let _ = try std.sys.Fs.remove(shares_f)
+        let tmp = std.test.TempDir.with_prefix("zuko-test-store-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let hosts_f = tmp.join("hosts")?
+        let auth_f = tmp.join("authorized_clients")?
+        let shares_f = tmp.join("pending_shares")?
 
         save_host(hosts_f, SavedHost { name: "box1", url: "https://a.example", host_id: "hid1" })?
         let found = lookup_host(hosts_f, "box1")?
