@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.26"
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            asset: blood-0.0.26-linux-x86_64.tar.gz
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            build_wasm: true
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            asset: blood-0.0.26-linux-arm64.tar.gz
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            build_wasm: false
+          - target: macos-arm64
+            os: macos-15
+            asset: blood-0.0.26-macos-arm64.tar.gz
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+            build_wasm: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install wasm-ld (Linux x86_64)
+        if: matrix.build_wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: ${{ runner.os }}-${{ matrix.target }}-blood-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXPECTED_SHA: ${{ matrix.sha256 }}
+          CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${dest}/blood" ] || [ ! -s "${dest}/std-store/sysroot.k2" ]; then
+            rm -rf "${dest}"
+            mkdir -p "${dest}"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}"
+            curl -fsSL "$url" -o "${RUNNER_TEMP}/${ASSET}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+            else
+              echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${ASSET}" | shasum -a 256 -c -
+            fi
+            tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${dest}"
+          fi
+          test -x "${dest}/blood"
+          test -s "${dest}/std-store/sysroot.k2"
+          echo "${dest}" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: ${{ runner.os }}-blood-${{ env.BLOOD_VERSION }}-pkgs-${{ hashFiles('package.lock', 'workspace.blood', '**/package.blood') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-${{ env.BLOOD_VERSION }}-pkgs-
+            ${{ runner.os }}-blood-pkgs-
+
+      - name: Fetch Blood dependencies
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Check, test, and build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check --all-errors
+          blood test pkg/zuko pkg/web_vt
+          blood build zuko.main --release -o "${RUNNER_TEMP}/zuko"
+          "${RUNNER_TEMP}/zuko" --version
+
+      - name: Verify wasm32 terminal engine build
+        if: matrix.build_wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o "${RUNNER_TEMP}/zuko_vt.wasm"
+          test -s "${RUNNER_TEMP}/zuko_vt.wasm"
+
+      - name: Package drop-in release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/stage"
+          rm -rf "${stage}"
+          mkdir -p dist "${stage}"
+          cp "${RUNNER_TEMP}/zuko" "${stage}/zuko"
+          chmod 755 "${stage}/zuko"
+          cp -R web "${stage}/web"
+          if [ -s "${RUNNER_TEMP}/zuko_vt.wasm" ]; then
+            cp "${RUNNER_TEMP}/zuko_vt.wasm" "${stage}/web/zuko_vt.wasm"
+          fi
+          cp LICENSE README.md "${stage}/"
+          archive="dist/zuko-${TAG}-${TARGET}.tar.gz"
+          tar -C "${stage}" -czf "${archive}" .
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zuko-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum zuko-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" -R "${GITHUB_REPOSITORY}" zuko-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" -R "${GITHUB_REPOSITORY}" zuko-*.tar.gz SHA256SUMS.txt \
+              --title "zuko ${TAG}" \
+              --generate-notes
+          fi

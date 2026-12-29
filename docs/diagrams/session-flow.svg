@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 472" width="920" height="472" role="img" aria-labelledby="zuko-flow-title zuko-flow-desc">
+  <title id="zuko-flow-title">Zuko v3 pairing, ticket auth, and lossless resume flow</title>
+  <desc id="zuko-flow-desc">Sequence diagram of zuko/3: client pairs with a one-time memorable code over POST /api/pair, exchanges its host-scoped token for a 30-second single-use purpose-bound ticket via POST /api/ticket, upgrades WebSocket /ws or /ws/desktop, and sends RESUME with last_offset and passive flag. The host replies with RESUMED in DELTA mode (replaying missed bytes from the 512 KiB ring) or REHYDRATE mode (emitting a pkg/vt terminal snapshot) and arbitrates writer/resize ownership via TAKEOVER and OWNERSHIP.</desc>
+  <style>
+    svg {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --accent: #d95d1e;
+      --blue-bg: #eef5fc;
+      --blue-line: #2f6db0;
+      --green-bg: #ecf7f2;
+      --green-line: #217a5e;
+      --amber-bg: #fff3ec;
+      --amber-line: #d96b38;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --accent: #ef7d3c;
+        --blue-bg: #152333;
+        --blue-line: #66a3e0;
+        --green-bg: #132822;
+        --green-line: #4ec49e;
+        --amber-bg: #2d1c14;
+        --amber-line: #e08252;
+      }
+    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--accent); }
+    .title { font-size: 19px; font-weight: 700; }
+    .label { font-size: 12.5px; font-weight: 700; }
+    .msg { font-size: 10.6px; font-weight: 600; }
+    .small { font-size: 10.2px; fill: var(--muted); }
+    .tiny { font-size: 9.6px; fill: var(--muted); }
+    .lane { stroke: var(--border); stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .head-blue { fill: var(--blue-bg); stroke: var(--blue-line); stroke-width: 1.5; rx: 10; }
+    .head-amber { fill: var(--amber-bg); stroke: var(--amber-line); stroke-width: 1.5; rx: 10; }
+    .head-green { fill: var(--green-bg); stroke: var(--green-line); stroke-width: 1.5; rx: 10; }
+    .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 10; }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .arrow-accent { stroke: var(--accent); stroke-width: 1.8; fill: none; }
+    .arrowhead { fill: var(--line); }
+    .arrowhead-accent { fill: var(--accent); }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
+    </marker>
+    <marker id="ac" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead-accent"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="472" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+
+  <text x="28" y="34" class="eyebrow mono">PROTOCOL · ZUKO/3</text>
+  <text x="28" y="57" class="title">One-time pairing, ticketed WebSockets &amp; lossless resume</text>
+  <text x="892" y="55" text-anchor="end" class="small mono">frame: [tag: u8][len: u16 BE][payload]</text>
+
+  <!-- LANE HEADERS -->
+  <rect x="44" y="78" width="212" height="36" class="head-blue"/>
+  <text x="150" y="100" text-anchor="middle" class="label">Client (PWA / CLI)</text>
+
+  <rect x="354" y="78" width="212" height="36" class="head-amber"/>
+  <text x="460" y="100" text-anchor="middle" class="label">Host HTTP / WS Edge</text>
+
+  <rect x="664" y="78" width="212" height="36" class="head-green"/>
+  <text x="770" y="100" text-anchor="middle" class="label">PTY Mirror &amp; Desktop</text>
+
+  <!-- LIFELINES -->
+  <line x1="150" y1="116" x2="150" y2="322" class="lane"/>
+  <line x1="460" y1="116" x2="460" y2="322" class="lane"/>
+  <line x1="770" y1="116" x2="770" y2="322" class="lane"/>
+
+  <!-- STEP 1: PAIR -->
+  <path d="M154 142 L454 142" class="arrow" marker-end="url(#a)"/>
+  <text x="305" y="135" text-anchor="middle" class="msg mono">1. POST /api/pair (OTP code + client token)</text>
+  <text x="305" y="156" text-anchor="middle" class="tiny">PWA scrubs #pair= from URL · host stores SHA-256(token)</text>
+
+  <!-- STEP 2: TICKET -->
+  <path d="M154 184 L454 184" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="305" y="177" text-anchor="middle" class="msg mono">2. POST /api/ticket (terminal | desktop)</text>
+  <text x="305" y="198" text-anchor="middle" class="tiny">Returns single-use, 30 s purpose-bound WS ticket</text>
+
+  <!-- STEP 3: WS UPGRADE + RESUME -->
+  <path d="M154 226 L454 226" class="arrow-accent" marker-end="url(#ac)"/>
+  <text x="305" y="219" text-anchor="middle" class="msg mono">3. WS /ws?ticket=… → RESUME(offset, passive)</text>
+  <path d="M466 226 L764 226" class="arrow-accent" marker-end="url(#ac)"/>
+  <text x="615" y="219" text-anchor="middle" class="msg">Check 512 KiB ring &amp; owner</text>
+
+  <!-- STEP 4: RESUMED -->
+  <rect x="184" y="248" width="552" height="17" rx="4" fill="var(--bg)"/>
+  <rect x="240" y="272" width="440" height="14" rx="4" fill="var(--bg)"/>
+  <path d="M764 268 L156 268" class="arrow" marker-end="url(#a)"/>
+  <text x="460" y="261" text-anchor="middle" class="msg mono">4. RESUMED(DELTA | REHYDRATE, is_owner) + missed bytes or pkg/vt snapshot</text>
+  <text x="460" y="282" text-anchor="middle" class="tiny">Passive reconnects join read-only so waking phones never shrink an active desktop PTY</text>
+
+  <!-- STEP 5: LIVE STREAM -->
+  <rect x="284" y="289" width="352" height="16" rx="4" fill="var(--bg)"/>
+  <path d="M154 308 L764 308" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="460" y="301" text-anchor="middle" class="msg mono">5. DATA / RESIZE / TAKEOVER / OWNERSHIP / PING-PONG</text>
+
+  <!-- BOTTOM PROTOCOL CARDS -->
+  <rect x="28" y="338" width="420" height="110" class="card"/>
+  <text x="44" y="360" class="label">Terminal Channel</text>
+  <text x="432" y="360" text-anchor="end" class="tiny mono">/ws · tags 0x00–0x12</text>
+  <text x="44" y="380" class="tiny mono">DATA · RESIZE · PING · PONG · ERROR · RESUME</text>
+  <text x="44" y="395" class="tiny mono">RESUMED · TAKEOVER · OWNERSHIP · DATA_CHUNK</text>
+  <text x="44" y="416" class="small">• Control frames jump bounded 2 MiB output queues</text>
+  <text x="44" y="432" class="small">• Safe paste strips ESC, C0/C1 &amp; Unicode BiDi overrides</text>
+
+  <rect x="472" y="338" width="420" height="110" class="card"/>
+  <text x="488" y="360" class="label">Desktop Channel</text>
+  <text x="876" y="360" text-anchor="end" class="tiny mono">/ws/desktop · tags 0x20–0x35</text>
+  <text x="488" y="380" class="tiny mono">INFO · FRAME_JPEG · STATUS · FRAME_H264</text>
+  <text x="488" y="395" class="tiny mono">ATTACH · POINTER_MOVE/BTN/SCROLL · KEY · KEYFRAME</text>
+  <text x="488" y="416" class="small">• VA-API H.264 (WebCodecs HTTPS) or GPU JPEG (LAN)</text>
+  <text x="488" y="432" class="small">• Capture starts on first viewer, stops on last leave</text>
+</svg>

@@ -7,7 +7,6 @@ Package {
     test_caps: []
     deps: [
         Dep { name: "vt", source: .Blood }
-        Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: Ffi { symbols: ["zuko_vt_*"] }
 }

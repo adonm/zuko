@@ -159,19 +159,6 @@ pub fn load_or_create_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Ran
     key
 }
 
-/// Removes a file if it exists, returning `true` if removed.
-pub fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
-    let exists = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to stat $path" },
-    }
-    if !exists {
-        return false
-    }
-    std.sys.Fs.remove(path) catch {
-        std.sys.IoError { .. } => fail StoreError.Io { msg: "failed to remove $path" },
-    }
-    true
-}
 
 priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
     let exists = std.sys.Fs.exists(path) catch {
@@ -443,11 +430,6 @@ pub fn remove_authorized_client(path: str, name: str) -> bool needs { std.sys.Fs
         write_authorized_clients(path, next)?
     }
     removed
-}
-
-/// Clears all authorized clients.
-pub fn reset_authorized_clients(path: str) needs { std.sys.Fs } fails { StoreError } {
-    write_text_atomic(path, "")?
 }
 
 /// Writes the active host endpoint (`url`, `host_id`, `updated_epoch_secs`).

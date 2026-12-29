@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 524" width="920" height="524" role="img" aria-labelledby="zuko-arch-title zuko-arch-desc">
+  <title id="zuko-arch-title">Zuko system architecture</title>
+  <desc id="zuko-arch-desc">Mobile or desktop Web PWA (powered by zero-import zuko_vt.wasm and WebCodecs H.264/JPEG) and the native Blood CLI connect over either direct LAN (port 7654) or zero-inbound-port OpenTunnel (blind TLS 1.3 terminated locally inside zuko via pkg/tls) to a single native Blood zuko host binary owning HTTP/WebSocket ticket auth, PTY and pkg/vt mirror with 512 KiB lossless resume ring, on-demand desktop capture (Gamescope, Wayland Portal, X11, or pure-Blood test), and an atomic XDG state store.</desc>
+  <style>
+    svg {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --accent: #d95d1e;
+      --client-bg: #eef5fc;
+      --client-line: #2f6db0;
+      --net-bg: #fff3ec;
+      --net-line: #d96b38;
+      --host-bg: #ecf7f2;
+      --host-line: #217a5e;
+      --foot-bg: #f3f5f8;
+      --foot-line: #8a94a3;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --accent: #ef7d3c;
+        --client-bg: #152333;
+        --client-line: #66a3e0;
+        --net-bg: #2d1c14;
+        --net-line: #e08252;
+        --host-bg: #132822;
+        --host-line: #4ec49e;
+        --foot-bg: #181c24;
+        --foot-line: #5a6475;
+      }
+    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--accent); }
+    .title { font-size: 19px; font-weight: 700; }
+    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
+    .label { font-size: 13px; font-weight: 700; }
+    .body { font-size: 11.2px; font-weight: 600; }
+    .small { font-size: 10.4px; fill: var(--muted); }
+    .tiny { font-size: 9.6px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 12; }
+    .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
+    .client { fill: var(--client-bg); stroke: var(--client-line); }
+    .net { fill: var(--net-bg); stroke: var(--net-line); }
+    .host { fill: var(--host-bg); stroke: var(--host-line); }
+    .foot { fill: var(--foot-bg); stroke: var(--foot-line); }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .arrowhead { fill: var(--line); }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="524" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+
+  <text x="28" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE</text>
+  <text x="28" y="57" class="title">Private remote shells &amp; live desktop in one Blood binary</text>
+  <text x="892" y="55" text-anchor="end" class="small mono">zero inbound ports · zero custom FFI</text>
+
+  <!-- COLUMN HEADERS -->
+  <text x="28" y="88" class="sec mono">CLIENTS</text>
+  <text x="328" y="88" class="sec mono">TRANSPORT</text>
+  <text x="592" y="88" class="sec mono">HOST DAEMON · zuko host</text>
+
+  <!-- LEFT COLUMN: CLIENTS -->
+  <rect x="28" y="98" width="256" height="156" class="box client"/>
+  <text x="44" y="122" class="label">Web PWA</text>
+  <text x="268" y="122" text-anchor="end" class="tiny mono">web/</text>
+  <text x="44" y="140" class="small">Installable iOS, Android &amp; desktop app</text>
+  <rect x="42" y="152" width="228" height="36" class="chip"/>
+  <text x="52" y="168" class="body mono">zuko_vt.wasm</text>
+  <text x="52" y="182" class="tiny">pkg/vt → wasm32 (zero host imports)</text>
+  <rect x="42" y="196" width="228" height="44" class="chip"/>
+  <text x="52" y="212" class="body">Touch Toolbar &amp; Desktop View</text>
+  <text x="52" y="226" class="tiny">WebCodecs H.264/JPEG · Trackpad · Gamepad</text>
+  <text x="52" y="237" class="tiny">Offline Service Worker · #pair URL scrub</text>
+
+  <rect x="28" y="272" width="256" height="156" class="box client"/>
+  <text x="44" y="296" class="label">Native Blood CLI</text>
+  <text x="268" y="296" text-anchor="end" class="tiny mono">zuko</text>
+  <text x="44" y="314" class="small">Single static binary, raw TTY attach</text>
+  <rect x="42" y="326" width="228" height="42" class="chip"/>
+  <text x="52" y="342" class="body">Interactive Attach &amp; Pairing</text>
+  <text x="52" y="356" class="tiny">std.sys.Tty raw mode · fuzzy picker · QR</text>
+  <rect x="42" y="376" width="228" height="40" class="chip"/>
+  <text x="52" y="392" class="body">Scriptable Control</text>
+  <text x="52" y="406" class="tiny mono">capture, send, share, claim, ls, rm</text>
+
+  <!-- MIDDLE COLUMN: TRANSPORT -->
+  <rect x="328" y="106" width="220" height="140" class="box net"/>
+  <text x="344" y="130" class="label">OpenTunnel (Remote)</text>
+  <text x="344" y="148" class="tiny mono">https://zuko.&lt;id&gt;.opentunnel.xyz</text>
+  <rect x="342" y="160" width="192" height="72" class="chip"/>
+  <text x="352" y="177" class="body">Blind TLS 1.3 Bridge</text>
+  <text x="352" y="192" class="tiny">Terminated locally via pkg/tls</text>
+  <text x="352" y="206" class="tiny">Auto-provisioned P-256 + CSR</text>
+  <text x="352" y="220" class="tiny">Zero port forwarding or VPN</text>
+
+  <rect x="328" y="274" width="220" height="140" class="box net"/>
+  <text x="344" y="298" class="label">Direct LAN Fast-Path</text>
+  <text x="344" y="316" class="tiny mono">http://&lt;lan-ip&gt;:7654</text>
+  <rect x="342" y="328" width="192" height="72" class="chip"/>
+  <text x="352" y="345" class="body">Automatic Local Switch</text>
+  <text x="352" y="360" class="tiny">CLI auto-probes GET /api/ping</text>
+  <text x="352" y="374" class="tiny">PWA one-tap LAN / Remote toggle</text>
+  <text x="352" y="388" class="tiny">Shares token without re-pairing</text>
+
+  <!-- RIGHT COLUMN: HOST DAEMON -->
+  <rect x="592" y="98" width="300" height="330" class="box host"/>
+  <rect x="608" y="114" width="268" height="66" class="chip"/>
+  <text x="620" y="132" class="body">HTTP / WebSocket Edge</text>
+  <text x="864" y="132" text-anchor="end" class="tiny mono">pkg/http</text>
+  <text x="620" y="148" class="tiny mono">/api/pair, /ticket, /info, /ping</text>
+  <text x="620" y="162" class="tiny">Same-origin WS guard · 30 s single-use tickets</text>
+  <text x="620" y="174" class="tiny">Serves PWA + zuko_vt.wasm with strict CSP</text>
+
+  <rect x="608" y="190" width="268" height="74" class="chip"/>
+  <text x="620" y="208" class="body">PTY Lease &amp; VT Mirror</text>
+  <text x="864" y="208" text-anchor="end" class="tiny mono">pkg/pty + vt</text>
+  <text x="620" y="224" class="tiny">512 KiB rolling ring for lossless byte resume</text>
+  <text x="620" y="238" class="tiny">VT snapshot rehydration · centralized DSR/DA1</text>
+  <text x="620" y="252" class="tiny">Explicit writer/resize ownership · safe paste</text>
+
+  <rect x="608" y="274" width="268" height="72" class="chip"/>
+  <text x="620" y="292" class="body">Live Desktop Capture</text>
+  <text x="864" y="292" text-anchor="end" class="tiny mono">/ws/desktop</text>
+  <text x="620" y="308" class="tiny">Gamescope (PipeWire+uinput) · Wayland Portal</text>
+  <text x="620" y="322" class="tiny">X11/Xwayland (x11grab+XTest) · Blood test</text>
+  <text x="620" y="336" class="tiny">GPU H.264 / JPEG · starts/stops on demand</text>
+
+  <rect x="608" y="356" width="268" height="58" class="chip"/>
+  <text x="620" y="374" class="body">Atomic XDG State Store</text>
+  <text x="864" y="374" text-anchor="end" class="tiny mono">~/.config/zuko</text>
+  <text x="620" y="390" class="tiny">Host key · SHA-256 client tokens · saved hosts</text>
+  <text x="620" y="404" class="tiny">OpenTunnel identity (~/.local/share/opentunnel)</text>
+
+  <!-- ARROWS: CLIENTS <-> TRANSPORT -->
+  <path d="M287 176 L325 176" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M287 344 L325 344" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M287 216 C306 216 306 314 325 314" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M287 314 C306 314 306 216 325 216" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- ARROWS: TRANSPORT <-> HOST -->
+  <path d="M551 176 L589 156" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M551 344 L589 170" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- FOOTER TARGETS STRIP -->
+  <rect x="28" y="448" width="864" height="52" class="box foot"/>
+  <text x="44" y="470" class="sec mono">PURE BLOOD 0.0.26 BUILD TARGETS</text>
+  <text x="44" y="488" class="small">Workspace: <tspan class="mono">pkg/zuko</tspan> + <tspan class="mono">pkg/web_vt</tspan> · CI: <tspan class="mono">blood check</tspan>, <tspan class="mono">test</tspan> &amp; <tspan class="mono">bandage</tspan></text>
+  <rect x="576" y="460" width="96" height="28" class="chip"/>
+  <text x="624" y="478" text-anchor="middle" class="tiny mono">linux-x86_64</text>
+  <rect x="680" y="460" width="90" height="28" class="chip"/>
+  <text x="725" y="478" text-anchor="middle" class="tiny mono">linux-arm64</text>
+  <rect x="778" y="460" width="98" height="28" class="chip"/>
+  <text x="827" y="478" text-anchor="middle" class="tiny mono">macos-arm64</text>
+</svg>

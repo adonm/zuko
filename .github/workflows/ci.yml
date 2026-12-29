@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BANDAGE_VERSION: "0.2.1"
+
+jobs:
+  check:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            asset: blood-0.0.26-linux-x86_64.tar.gz
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            bandage_sha256: 92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328
+            check_wasm: true
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            asset: blood-0.0.26-linux-arm64.tar.gz
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            bandage_sha256: 8c58f475f627d9fd1dbd0720f78f66e6ee039dd6f205b873315d575fa8cd68ce
+            check_wasm: false
+          - target: macos-arm64
+            os: macos-15
+            asset: blood-0.0.26-macos-arm64.tar.gz
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+            bandage_sha256: e1488acb1da2da1181a6c737e68321811309519941bcfb06bb6e88bc0c05d2c8
+            check_wasm: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install wasm-ld (Linux x86_64)
+        if: matrix.check_wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: ${{ runner.os }}-${{ matrix.target }}-blood-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXPECTED_SHA: ${{ matrix.sha256 }}
+          CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="${HOME}/.blood/toolchains/v${BLOOD_VERSION}"
+          if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${dest}/blood" ] || [ ! -s "${dest}/std-store/sysroot.k2" ]; then
+            rm -rf "${dest}"
+            mkdir -p "${dest}"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}"
+            curl -fsSL "$url" -o "${RUNNER_TEMP}/${ASSET}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+            else
+              echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${ASSET}" | shasum -a 256 -c -
+            fi
+            tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${dest}"
+          fi
+          test -x "${dest}/blood"
+          test -s "${dest}/std-store/sysroot.k2"
+          echo "${dest}" >> "$GITHUB_PATH"
+
+      - name: Install bandage ${{ env.BANDAGE_VERSION }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_SHA: ${{ matrix.bandage_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="bandage-${TARGET}.tar.gz"
+          url="https://github.com/anveld-dev/bandage/releases/download/v${BANDAGE_VERSION}/${archive}"
+          mkdir -p "${RUNNER_TEMP}/bandage"
+          curl -fsSL "$url" -o "${RUNNER_TEMP}/${archive}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          else
+            echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${archive}" | shasum -a 256 -c -
+          fi
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}/bandage" bandage
+          chmod +x "${RUNNER_TEMP}/bandage/bandage"
+          echo "${RUNNER_TEMP}/bandage" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: ${{ runner.os }}-blood-${{ env.BLOOD_VERSION }}-pkgs-${{ hashFiles('package.lock', 'workspace.blood', '**/package.blood') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-${{ env.BLOOD_VERSION }}-pkgs-
+            ${{ runner.os }}-blood-pkgs-
+
+      - name: Fetch Blood dependencies
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Static analysis (bandage)
+        shell: bash
+        run: bandage
+
+      - name: Type-check
+        shell: bash
+        run: blood check --all-errors
+
+      - name: Run Blood tests
+        shell: bash
+        run: blood test pkg/zuko pkg/web_vt
+
+      - name: Build release binary and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build zuko.main --release -o "${RUNNER_TEMP}/zuko"
+          "${RUNNER_TEMP}/zuko" --version
+
+      - name: Verify wasm32 terminal engine build and SVG diagrams
+        if: matrix.check_wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o "${RUNNER_TEMP}/zuko_vt.wasm"
+          test -s "${RUNNER_TEMP}/zuko_vt.wasm"
+          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")); assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'

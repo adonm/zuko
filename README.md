@@ -1,86 +1,80 @@
-# blood-zuko
+# <img src="web/icon.svg" alt="Zuko" width="32" align="absmiddle"> zuko
 
-Pure-[Blood](https://github.com/anomalyco/blood) rewrite of [`adonm/zuko`](https://github.com/adonm/zuko): private remote PTYs with zero open inbound ports, replacing Iroh and the Flutter Android/iOS apps with a pure-Blood **OpenTunnel** blind TLS client, an installable mobile-first **Web PWA** powered by Blood's `pkg/vt` compiled to `wasm32`, and a single native **Blood CLI** binary.
+Private remote terminals and on-demand live desktop sharing in one pure-[Blood](https://github.com/anomalyco/blood) binary — zero open inbound ports, an installable mobile-first **Web PWA** (`pkg/vt` compiled to zero-import `wasm32`), and a native CLI client.
 
-> **Pre-alpha notice:** Blood's `std.crypto`, `pkg/tls`, and `pkg/http` are unaudited pre-alpha packages. Do not rely on them for high-risk production deployments without independent review.
+> **Pre-alpha notice:** Blood's `std.crypto`, `pkg/tls`, and `pkg/http` are unaudited pre-alpha packages. Review before high-risk production use.
 
-## Workspace layout
+![Zuko system architecture](docs/diagrams/architecture.svg)
 
-| Path | Package | Role |
-|---|---|---|
-| `pkg/zuko` | `zuko` | Single native CLI + host daemon: `zuko/3` wire codec & paste sanitizer (`wire.blood`), atomic XDG state store (`store.blood`), pure-Blood OpenTunnel v1 client (`opentunnel_*.blood`), `pkg/pty` + `pkg/vt` mirror + 512 KiB output ring (`pty.blood`), modular HTTP/PWA/ticket server (`host_http.blood`, `host.blood`), `std.sys.Tty` raw-TTY client + `adonm/blood-qr` pairing + `capture`/`send` (`tty.blood`, `client.blood`, `main.blood`) |
-| `pkg/web_vt` | `zuko.web_vt` | Blood's `pkg/vt` VT500/xterm emulator compiled to `wasm32-unknown-unknown` (`--emit cdylib`, zero host imports, zero `unsafe`) -> `web/zuko_vt.wasm` |
-| `web/` | — | Mobile-first installable PWA (`index.html`, `app.css`, `app.js`, `vt_wasm.js`, `zuko_vt.wasm`, `manifest.json`, `sw.js`, icons) |
+## Install
 
-## Build & test
-
-Requires Blood `0.0.26` (`blood`), `clang`, and `wasm-ld` (only when rebuilding `web/zuko_vt.wasm`):
+Download a drop-in archive (`zuko`, `web/`, `LICENSE`, `README.md`) from [GitHub Releases](https://github.com/adonm/zuko/releases) for `linux-x86_64`, `linux-arm64`, or `macos-arm64`:
 
 ```sh
-blood pkg lock
-blood check
+tar -xzf zuko-<tag>-<target>.tar.gz
+./zuko --version
+```
+
+### Build from source
+
+Requires Blood `0.0.26` (`blood`), `clang`, and `lld` (`wasm-ld`, only needed when rebuilding `web/zuko_vt.wasm`):
+
+```sh
+blood pkg fetch
+blood check --all-errors
 blood test pkg/zuko pkg/web_vt
 
-# Build the native CLI + host binary
+# Native CLI + host daemon
 blood build zuko.main --release -o zuko
 
-# Rebuild the zero-import wasm32 terminal engine for the Web PWA
+# Optional: rebuild zero-import wasm32 VT engine for the Web PWA
 blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o web/zuko_vt.wasm
 ```
 
 ## Quick start
 
-### 1. Run the host over OpenTunnel (public HTTPS/WSS + mobile PWA)
-
 ```sh
-./zuko host                     # provisions/reuses ~/.local/share/opentunnel/zuko
-                                # serves https://zuko.<id>.opentunnel.xyz
-                                # AND direct LAN http://<lan-ip>:7654 simultaneously
-```
+# 1. Serve PTYs + Web PWA over OpenTunnel (HTTPS/WSS) and direct LAN (:7654)
+./zuko host                          # or: ./zuko host --local --port 7654 --web-dir ./web
 
-Or run locally only without OpenTunnel:
-
-```sh
-./zuko host --local --port 7654 --web-dir ./web
-```
-
-### 2. Pair a mobile PWA or CLI client
-
-On the host:
-
-```sh
+# 2. Mint a one-time pairing URL + terminal QR code (adonm/blood-qr)
 ./zuko share
-```
 
-This prints a one-time pairing URL (`https://zuko.<id>.opentunnel.xyz/#pair=<adjective>-<noun>-<hex>`) and a scannable Unicode QR code rendered with [`adonm/blood-qr`](https://github.com/adonm/blood-qr).
-
-- **Mobile (iOS / Android) & Desktop Web:** scan the QR code or open the URL. The PWA reads `#pair=`, scrubs it from the address bar, completes `POST /api/pair`, connects over `/ws?ticket=...`, and can be installed via **Add to Home Screen** (`display: standalone`, offline Service Worker cache, safe-area padding, sticky `CTRL`/`ALT`/arrow/escape touch toolbar).
-- **CLI client:**
-
-```sh
-./zuko claim 'https://zuko.<id>.opentunnel.xyz/#pair=amber-alder-abcd' --as home
+# 3. Connect from mobile/desktop browser (scan QR) or CLI
+./zuko claim 'https://zuko.<id>.opentunnel.xyz/#pair=<code-here>' --as home
 ./zuko home
 ```
 
-### 3. Manage hosts and script active sessions
+### Common commands
 
-```sh
-./zuko                              # interactive fuzzy host picker (TTY) or host list
-./zuko capture <name> [--lines N]   # capture plain terminal screen from host VT mirror
-./zuko send <name> [--enter] <text> # send sanitized text into active remote PTY (--raw disables filter)
-./zuko ls [--saved-only]            # list saved hosts & authorized clients
-./zuko rm <name>                    # remove saved host and/or revoke client token
-./zuko reset --yes                  # rotate host key and clear all authorized clients
-```
+| Command | Action |
+|---|---|
+| `zuko` | Interactive fuzzy host picker (TTY) or saved host list |
+| `zuko host [opts]` | Run host daemon (`--local`, `--port`, `--web-dir`, `--desktop-backend auto\|gamescope\|portal\|x11\|test`, `--desktop-fps 1..30`) |
+| `zuko share` | Print one-time pairing code, URL, and Unicode QR code |
+| `zuko claim <url\|code> [--as name]` | Pair with a host and save it locally |
+| `zuko capture <name> [--lines N]` | Snapshot plain terminal text from the host VT mirror |
+| `zuko send <name> [--enter] <text>` | Send sanitized text to the active remote PTY (`--raw` disables filter) |
+| `zuko ls` / `zuko rm <name>` / `zuko reset --yes` | Inspect hosts/clients, revoke access, or rotate host key |
 
 ## Protocol (`zuko/3`)
 
-- **Lossless resume & VT rehydration:** Each hosted PTY mirrors output into Blood's `pkg/vt` and a 512 KiB rolling byte-offset ring buffer. Reconnecting clients send `RESUME(last_offset)`: if the gap fits in the ring, the host replays exact missed bytes (`RESUME_MODE_DELTA`); otherwise it emits an instant VT state snapshot (`Terminal.format_vt`, `RESUME_MODE_REHYDRATE`) so clients never wake to a blank screen.
-- **Explicit resize/writer ownership:** Passive auto-reconnects join read-only when another client owns the session (preventing a waking phone from shrinking a laptop's terminal), with an explicit **Take Over** button in the Web PWA or keystroke takeover in the CLI.
-- **Hardened WebSocket upgrades:** Browser upgrades enforce strict same-origin `Origin` checks (`403` on mismatch) and single-use, 30-second, purpose-bound tickets minted via `POST /api/ticket`.
-- **Control priority, centralized VT queries & safe paste:** Control frames (`RESIZE`, `PING`/`PONG`, `OWNERSHIP`, `ERROR`) flush ahead of bounded 2 MiB output buffers; the host `pkg/vt` mirror answers terminal queries (DSR/DA1) centrally; and paste / `zuko send` strips ESC, C0/C1 controls, and Unicode BiDi overrides by default.
-- **Live Steam / Wayland / X11 desktop sharing (`/ws/desktop`):** Toggle **Term | Desktop** in the Web PWA to stream live desktop frames over a purpose-bound `desktop` WebSocket ticket. Negotiates GPU hardware **H.264** (`vapostproc` + `vah264enc` -> browser `WebCodecs` `VideoDecoder` over HTTPS/OpenTunnel) or GPU-scaled fast **JPEG** (`vapostproc` + `jpegenc` over plain-HTTP LAN / fallback). Auto-detects Steam Game Mode / Gamescope (`pipewiresrc target-object=gamescope` + `/dev/uinput` virtual pointer/keyboard), Wayland desktops (`xdg-desktop-portal` `RemoteDesktop` + `ScreenCast` with persistent `restore_token` + PipeWire `gst-launch-1.0`), X11/Xwayland (`ffmpeg -f x11grab` + `libXtst`), or pure-Blood `pkg/image` `test` fallback (`--desktop-backend auto|gamescope|portal|x11|test`, `--desktop-fps 1..30`). Capture starts on demand for the first viewer and stops automatically when the last viewer leaves.
-- **Automatic LAN fast-path:** `zuko host` binds `0.0.0.0:7654` alongside OpenTunnel and advertises both `lan_url` and `remote_url` via `/api/info` (with CORS `GET /api/ping`). The CLI probes `lan_url` automatically and switches to direct LAN when reachable; the Web PWA offers a one-tap **LAN / Remote** switcher that hands off your paired token seamlessly without re-pairing.
+![Zuko pairing, ticket auth, and lossless resume flow](docs/diagrams/session-flow.svg)
+
+- **Lossless resume & VT rehydration:** Host mirrors each PTY into `pkg/vt` + a 512 KiB rolling ring. Reconnects replay exact missed bytes (`DELTA`) or a `pkg/vt` state snapshot (`REHYDRATE`) so clients never wake to a blank screen.
+- **Explicit resize/writer ownership:** Passive auto-reconnects join read-only when another viewer owns the PTY; click **Take Over** (PWA) or type (CLI) to claim ownership.
+- **Hardened WebSockets & safe paste:** Browser upgrades enforce same-origin `Origin` checks and single-use, 30 s purpose-bound tickets (`terminal` vs `desktop`); control frames jump output queues; paste/`send` strips ESC, C0/C1, and BiDi overrides.
+- **Automatic LAN fast-path:** `zuko host` binds `:7654` alongside OpenTunnel; CLI probes `/api/ping` automatically and the PWA offers a one-tap **LAN / Remote** switch without re-pairing.
+- **On-demand live desktop (`/ws/desktop`):** Negotiates VA-API H.264 (`WebCodecs` over HTTPS) or GPU JPEG (LAN/fallback) across Gamescope (`pipewiresrc` + `/dev/uinput`), Wayland (`xdg-desktop-portal`), X11 (`x11grab` + `libXtst`), or pure-Blood `test`.
+
+## Workspace & CI
+
+| Path | Role |
+|---|---|
+| `pkg/zuko` | Native CLI + host daemon: `zuko/3` codec (`wire.blood`), XDG store (`store.blood`), OpenTunnel v1 + `pkg/tls` bridge (`opentunnel_*.blood`), `pkg/pty` + `pkg/vt` mirror (`pty.blood`), HTTP/WS server (`host*.blood`), live desktop (`desktop.blood`), raw-TTY client (`tty.blood`, `client.blood`, `main.blood`) |
+| `pkg/web_vt` | Pure-Blood `pkg/vt` VT500/xterm engine compiled to `wasm32-unknown-unknown` → `web/zuko_vt.wasm` |
+| `web/` | Installable mobile-first PWA (`index.html`, `app.css`, `app.js`, `vt_wasm.js`, `zuko_vt.wasm`, `manifest.json`, `sw.js`, icons) |
+| `.github/workflows/` | `ci.yml` (`bandage`, `blood check`, `blood test`, native + `wasm32` builds on Linux/macOS) and `release.yml` (tagged drop-in tarballs + `SHA256SUMS.txt`) |
 
 ## License
 

@@ -5,7 +5,6 @@
 namespace zuko
 
 pub const MAX_PAYLOAD_LEN: u64 = 65535u64
-pub const TOKEN_LEN: u64 = 16u64
 
 pub const TAG_DATA: u8 = 0x00u8
 pub const TAG_RESIZE: u8 = 0x01u8
