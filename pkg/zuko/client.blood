@@ -266,7 +266,7 @@ priv fn run_single_connection(
     mut last_rx_offset: u64,
     passive: bool,
 ) -> SessionOutcome
-    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client } {
+    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client, tls.Tls } {
     let ticket = match try request_ws_ticket(host.url, token, "terminal") {
         .Ok(t) => t,
         .Err(ZukoError.Auth { msg }) => return SessionOutcome.FatalError { msg },
@@ -482,7 +482,7 @@ priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
 
 /// Connects to `host` with automatic LAN fast-path, lossless byte-offset resume, and passive auto-reconnect.
 pub fn connect_host(host: SavedHost)
-    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client }
+    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client, tls.Tls }
     fails { ZukoError } {
     let key_path = client_key_path()
     let client_key = load_or_create_key(key_path) catch {

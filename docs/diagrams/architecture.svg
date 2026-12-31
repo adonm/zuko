@@ -157,7 +157,7 @@
 
   <!-- FOOTER TARGETS STRIP -->
   <rect x="28" y="448" width="864" height="52" class="box foot"/>
-  <text x="44" y="470" class="sec mono">PURE BLOOD 0.0.26 BUILD TARGETS</text>
+  <text x="44" y="470" class="sec mono">PURE BLOOD 0.0.28 BUILD TARGETS</text>
   <text x="44" y="488" class="small">Workspace: <tspan class="mono">pkg/zuko</tspan> + <tspan class="mono">pkg/web_vt</tspan> · CI: <tspan class="mono">blood check</tspan>, <tspan class="mono">test</tspan> &amp; <tspan class="mono">bandage</tspan></text>
   <rect x="576" y="460" width="96" height="28" class="chip"/>
   <text x="624" y="478" text-anchor="middle" class="tiny mono">linux-x86_64</text>

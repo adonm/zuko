@@ -19,7 +19,7 @@ Private remote terminals and on-demand live desktop sharing in one pure-[Blood](
 curl -fsSL https://zuko.adonm.dev/install.sh | sh
 ```
 
-Or download a drop-in tarball (`zuko`, `web/`, `LICENSE`, `README.md`) from [GitHub Releases](https://github.com/adonm/zuko/releases) (`linux-x86_64`, `linux-arm64`, `macos-arm64`), or build from source with Blood `0.0.26`:
+Or download a drop-in tarball (`zuko`, `web/`, `LICENSE`, `README.md`) from [GitHub Releases](https://github.com/adonm/zuko/releases) (`linux-x86_64`, `linux-arm64`, `macos-arm64`), or build from source with Blood `0.0.28`:
 
 ```sh
 blood pkg fetch && blood build zuko.main --release -o zuko

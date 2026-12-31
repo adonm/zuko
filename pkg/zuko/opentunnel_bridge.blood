@@ -217,7 +217,7 @@ priv fn close_bridge_conn(move c: BridgeConn) needs { std.sys.Net } {
 }
 
 priv fn send_cipher_chunks(mut ws: http.WsConn, conn_id: u32, mut cipher: std.bytes.Bytes, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { TunnelError } {
     let raw = cipher.view_of()
     let off: u64 = 0u64
@@ -253,7 +253,7 @@ pub fn run_bridge_session(
     target_port: u16,
     api_base: str,
     stop: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup }
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
   fails { TunnelError } {
     let tls_srv = build_tls_server(identity, route_name)?
     defer tls_srv.close()

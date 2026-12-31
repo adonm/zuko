@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.28"
   BANDAGE_VERSION: "0.2.1"
 
 jobs:
@@ -22,20 +22,20 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
-            asset: blood-0.0.26-linux-x86_64.tar.gz
-            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            asset: blood-0.0.28-linux-x86_64.tar.gz
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
             bandage_sha256: 92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328
             check_wasm: true
           - target: linux-arm64
             os: ubuntu-24.04-arm
-            asset: blood-0.0.26-linux-arm64.tar.gz
-            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            asset: blood-0.0.28-linux-arm64.tar.gz
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
             bandage_sha256: 8c58f475f627d9fd1dbd0720f78f66e6ee039dd6f205b873315d575fa8cd68ce
             check_wasm: false
           - target: macos-arm64
             os: macos-15
-            asset: blood-0.0.26-macos-arm64.tar.gz
-            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+            asset: blood-0.0.28-macos-arm64.tar.gz
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
             bandage_sha256: e1488acb1da2da1181a6c737e68321811309519941bcfb06bb6e88bc0c05d2c8
             check_wasm: false
 

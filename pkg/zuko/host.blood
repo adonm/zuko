@@ -928,7 +928,7 @@ pub fn serve_listener(
 
 /// Runs the Zuko host daemon (either over pure-Blood OpenTunnel HTTPS/WSS or `--local` HTTP/WS).
 pub fn run_host(cfg: HostConfig)
-    needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client }
+    needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
     fails { ZukoError } {
     let key_path = if cfg.key_path.is_empty() { host_key_path() } else { cfg.key_path.clone() }
     let host_key = load_or_create_key(key_path) catch {

@@ -12,7 +12,7 @@ Package {
         Dep { name: "vt", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
-        Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", branch: "main" }, caps: [] }
     ]
     ffi: Ffi {}
 }

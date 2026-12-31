@@ -28,7 +28,7 @@ tar -xzf zuko-<tag>-<target>.tar.gz
 
 ### Build from source
 
-Requires Blood `0.0.26` (`blood`) and `clang` (`lld` / `wasm-ld` only if rebuilding `web/zuko_vt.wasm`):
+Requires Blood `0.0.28` (`blood`) and `clang` (`lld` / `wasm-ld` only if rebuilding `web/zuko_vt.wasm`):
 
 ```sh
 git clone https://github.com/adonm/zuko.git

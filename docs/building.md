@@ -11,7 +11,7 @@
 
 ## Prerequisites
 
-- **Blood `0.0.26`** (`blood`) + C linker (`clang`)
+- **Blood `0.0.28`** (`blood`) + C linker (`clang`)
 - **`bandage` `0.2.1`** (optional locally; enforced in CI)
 - **`lld` (`wasm-ld`)** (only required when rebuilding `web/zuko_vt.wasm`)
 - **`mdbook` `0.5.4`** (only required to preview this docs site locally)
