@@ -329,7 +329,7 @@ pub fn token_from_hex(s: str) -> [u8; 16] fails { WireError } {
 
 /// Strips ESC, C0/C1 controls (preserving `\t`, `\n`, `\r`), DEL, and Unicode BiDi overrides/isolates.
 pub fn sanitize_paste_text(input: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(input.len())
+    let out = std.text.Builder.new()
     let at: u64 = 0u64
     let len = input.len()
     while at < len {
@@ -350,7 +350,7 @@ pub fn sanitize_paste_text(input: str) -> str {
         }
         at = if next > at { next } else { at + 1u64 }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.finish()
 }
 
 priv const ADJECTIVES: [str; 128] = [
@@ -401,7 +401,7 @@ pub fn generate_pairing_code_from_bytes(rand_bytes: [u8; 4]) -> str {
 
 pub fn normalize_code(raw: str) -> str {
     let trimmed = raw.trim()
-    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let out = std.text.Builder.new()
     for i in 0u64..trimmed.len() {
         let b: u8 = trimmed.byte(i)
         if b >= 'A' && b <= 'Z' {
@@ -410,7 +410,7 @@ pub fn normalize_code(raw: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.finish()
 }
 
 pub fn hash_pairing_code(code: str, salt: [u8; 16]) -> [u8; 32] {
@@ -466,7 +466,7 @@ pub fn strip_trailing_slash(s: str) -> str {
 }
 
 /// Decoded client-to-host message on `/ws/desktop`.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum DesktopClientMsg {
     Attach { token: [u8; 16], max_width: u16, max_height: u16, fps: u8, want_h264: bool },
     PointerMove { nx: u16, ny: u16 },

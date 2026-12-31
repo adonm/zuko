@@ -68,8 +68,7 @@ pub fn profile_dir(profile: str) -> str needs { std.sys.Env } fails { TunnelErro
 }
 
 priv fn write_file_text(path: str, text: str) needs { std.sys.Fs } fails { TunnelError } {
-    let dir = std.path.parent(path) catch { NotFound { .. } => "" }
-    if !dir.is_empty() {
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
         let ok = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
         if !ok {
             std.sys.Fs.make_dir_all(dir) catch {
@@ -167,7 +166,13 @@ pub fn save_identity(dir: str, id: TunnelIdentity) needs { std.sys.Fs } fails { 
     }
     let p_path = std.path.join(dir, "pending.json")
     if file_exists(p_path) {
-        let _ = try std.sys.Fs.remove(p_path)
+        std.sys.Fs.remove(p_path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.NotFound {
+                    fail TunnelError.Io { why: "failed to remove $p_path" }
+                }
+            },
+        }
     }
 }
 

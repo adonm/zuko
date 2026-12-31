@@ -161,14 +161,7 @@ pub fn add_viewer(mut sess: PtySession, cid: u64) {
 
 /// Removes `cid` from `sess.viewer_ids`; promotes a remaining viewer or starts detached lease.
 pub fn remove_viewer(mut sess: PtySession, cid: u64, now_s: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < sess.viewer_ids.len() {
-        if sess.viewer_ids[i] == cid {
-            let _ = try sess.viewer_ids.remove(i)
-        } else {
-            i += 1u64
-        }
-    }
+    sess.viewer_ids.retain { id => id != cid }
     if sess.owner_client_id == cid {
         if sess.viewer_ids.is_empty() {
             sess.owner_client_id = 0u64
@@ -186,27 +179,33 @@ pub fn remove_viewer(mut sess: PtySession, cid: u64, now_s: u64) -> Option<u64> 
 pub fn record_pty_output(mut sess: PtySession, data: [u8]) needs { pty.PtySys, std.os.Libc } {
     sess.mirror.record(data)
     if !sess.mirror.pending_replies.is_empty() {
-        let _ = try pty.Pty.write_all(mut sess.pty_handle, sess.mirror.pending_replies.view_of())
-        sess.mirror.pending_replies.clear()
+        match try pty.Pty.write_all(mut sess.pty_handle, sess.mirror.pending_replies.view_of()) {
+            .Ok(()) => sess.mirror.pending_replies.clear(),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+            .Err(_) => sess.mirror.pending_replies.clear(),
+        }
     }
 }
 
 pub fn resize_session(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
     let c = if cols == 0u16 { 80u16 } else { cols }
     let r = if rows == 0u16 { 24u16 } else { rows }
-    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })
-    sess.mirror.resize(r, c)
-    sess.cols = c
-    sess.rows = r
+    if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
+        sess.mirror.resize(r, c)
+        sess.cols = c
+        sess.rows = r
+    }
 }
 
 pub fn redraw_nudge(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
     let c = if cols == 0u16 { 80u16 } else { cols }
     let r = if rows == 0u16 { 24u16 } else { rows }
     let nudge_c = if c > 1u16 { c - 1u16 } else { 2u16 }
-    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: nudge_c, xpixel: px_w, ypixel: px_h })
-    let _ = try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })
-    sess.mirror.resize(r, c)
-    sess.cols = c
-    sess.rows = r
+    if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: nudge_c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
+        if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
+            sess.mirror.resize(r, c)
+            sess.cols = c
+            sess.rows = r
+        }
+    }
 }

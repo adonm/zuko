@@ -84,7 +84,7 @@ pub struct SendRequestJson {
     pub sanitize: bool = true,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct SendResponseJson {
     pub ok: bool = true,
     pub bytes_written: u64 = 0u64,
@@ -138,7 +138,7 @@ pub fn lower_ascii(s: str) -> str {
         let b = s.byte(i)
         if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Strict same-origin check for WebSocket upgrades (empty `Origin` allowed for non-browser CLI).
@@ -163,23 +163,16 @@ pub fn validate_ws_origin(origin: str, host_hdr: str) -> bool {
 }
 
 pub fn prune_expired_tickets(mut tickets: Vec<WsTicket>, now_s: u64) {
-    let i: u64 = 0u64
-    while i < tickets.len() {
-        if tickets[i].expires_at_secs < now_s {
-            let _ = try tickets.remove(i)
-        } else {
-            i += 1u64
-        }
-    }
+    tickets.retain { t => t.expires_at_secs >= now_s }
 }
 
 pub fn mint_ws_ticket(mut tickets: Vec<WsTicket>, token_hex: str, purpose: str, now_s: u64) -> WsTicket
     needs { std.sys.Random } {
     prune_expired_tickets(mut tickets, now_s)
-    while tickets.len() >= MAX_ACTIVE_TICKETS {
-        let _ = try tickets.remove(0u64)
+    if tickets.len() >= MAX_ACTIVE_TICKETS {
+        tickets.drop_front(tickets.len() - MAX_ACTIVE_TICKETS + 1u64)
     }
-    let raw = std.sys.Random.bytes(16u64) catch { _ => [0u8; 16].to_vec() }
+    let raw = std.sys.Random.bytes(16u64) catch { std.os.Errno { .. } => [0u8; 16].to_vec() }
     let ticket_hex = std.enc.hex_str(raw.view_of())
     let rec = WsTicket {
         ticket_hex: ticket_hex.clone(),
@@ -212,7 +205,7 @@ pub fn consume_ws_ticket(mut tickets: Vec<WsTicket>, ticket_hex: str, expected_p
     let found = tickets[idx]
     let ok = found.purpose == expected_purpose && found.expires_at_secs >= now_s
     let owner_tok = found.token_hex.clone()
-    let _ = try tickets.remove(idx)
+    let _ = tickets.try_remove(idx)
     if ok { .Some(owner_tok) } else { .None }
 }
 
@@ -245,7 +238,10 @@ pub fn parse_http_head(raw: [u8], head_end: u64) -> Option<ParsedHttpReq> {
             let k = lower_ascii(line[0u64..colon].trim())
             let v = line[colon + 1u64..line.len()].trim()
             if k == "content-length" {
-                clen = std.num.parse_u64(v) catch { _ => 0u64 }
+                clen = std.num.parse_u64(v) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
             } else if k == "upgrade" {
                 upgrade = lower_ascii(v)
             } else if k == "sec-websocket-key" {
@@ -310,7 +306,10 @@ pub fn http_json(status: u16, reason: str, json_body: str) -> Vec<u8> {
 
 /// Detects the host's primary RFC1918 LAN IPv4 address from `/proc/net/fib_trie` (Linux).
 pub fn detect_lan_ipv4() -> Option<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/net/fib_trie") catch { _ => return .None }
+    let text = std.sys.Fs.read_text("/proc/net/fib_trie") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
     let lines = text.split("\n")
     let fallback: Option<str> = .None
     for i in 1u64..lines.len() {

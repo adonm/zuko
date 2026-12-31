@@ -68,7 +68,9 @@ pub fn run_share(opts: ShareOptions)
     }
 
     let pair_url = build_pair_url(base_url, code)
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$pair_url\n").view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str("$pair_url\n").view_of()) catch {
+        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write pairing URL to stdout" },
+    }
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("Pairing code: $code")
     std.sys.Stdio.eprintln("Mobile PWA:   scan the QR code below or open the URL above")
@@ -118,7 +120,7 @@ pub fn run_claim(opts: ClaimOptions) -> SavedHost
     let my_label = if !opts.client_label.is_empty() {
         sanitize_name(opts.client_label, "cli")
     } else {
-        sanitize_name(std.sys.Env.hostname() catch { _ => "cli" }, "cli")
+        sanitize_name(std.sys.Env.hostname() catch { std.sys.IoError { .. } => "cli" }, "cli")
     }
 
     let payload = std.json.encode<PairRequestJson>(PairRequestJson {
@@ -133,7 +135,7 @@ pub fn run_claim(opts: ClaimOptions) -> SavedHost
         _ => fail ZukoError.Http { msg: "failed to POST ${base_url}/api/pair" },
     }
     if pair_resp.status != 200u16 {
-        let err_body = std.text.from_utf8(pair_resp.body) catch { std.Malformed { .. } => "" }
+        let err_body = std.text.from_utf8_lossy(pair_resp.body)
         fail ZukoError.Auth { msg: "pairing rejected (HTTP ${pair_resp.status}): $err_body" }
     }
 
@@ -212,9 +214,13 @@ pub fn run_capture(host: SavedHost, lines: u64)
     let cap = std.json.decode<CaptureResponseJson>(text) catch {
         std.json.Bad { .. } => fail ZukoError.Http { msg: "malformed capture JSON" },
     }
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(cap.text).view_of())
+    std.sys.Stdio.write_out(std.bytes.of_str(cap.text).view_of()) catch {
+        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write capture output" },
+    }
     if !cap.text.is_empty() && !cap.text.ends_with("\n") {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of())
+        std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of()) catch {
+            std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write trailing newline" },
+        }
     }
 }
 
@@ -272,8 +278,8 @@ priv fn run_single_connection(
         .Err(ZukoError.Auth { msg }) => return SessionOutcome.FatalError { msg },
         .Err(_) => return SessionOutcome.Disconnected,
     }
-    let ws_url = ws_url_from_base(host.url, "/ws?ticket=${ticket}") catch {
-        _ => return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" },
+    let .Ok(ws_url) = try ws_url_from_base(host.url, "/ws?ticket=${ticket}") else {
+        return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" }
     }
     let allow_insecure = ws_url.starts_with("ws://")
     let dial_cfg = http.WsDialConfig {
@@ -281,13 +287,13 @@ priv fn run_single_connection(
         allow_private_ips: allow_insecure || host.url.contains("127.0.0.1") || host.url.contains("localhost"),
         connect_timeout_ms: 15_000u64,
     }
-    let ws = http.WsConn.connect(ws_url, [], .None, dial_cfg) catch {
-        _ => return SessionOutcome.Disconnected,
+    let .Ok(ws) = try http.WsConn.connect(ws_url, [], .None, dial_cfg) else {
+        return SessionOutcome.Disconnected
     }
     defer ws.abort()
 
     let init_size = query_tty_size()
-    let resume_bytes = encode_frame_bytes(Frame.Resume {
+    let .Ok(resume_bytes) = try encode_frame_bytes(Frame.Resume {
         token,
         last_offset: last_rx_offset,
         cols: init_size.cols,
@@ -295,19 +301,19 @@ priv fn run_single_connection(
         pixel_width: init_size.x_pixels,
         pixel_height: init_size.y_pixels,
         passive,
-    }) catch {
-        _ => return SessionOutcome.FatalError { msg: "failed to encode RESUME" },
+    }) else {
+        return SessionOutcome.FatalError { msg: "failed to encode RESUME" }
     }
     let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
-    ws.send_binary(resume_bytes.view_of(), dl) catch {
-        _ => return SessionOutcome.Disconnected,
+    if (try ws.send_binary(resume_bytes.view_of(), dl)) is .Err(_) {
+        return SessionOutcome.Disconnected
     }
 
     let zuko_rx = std.bytes.Bytes.new()
     let attached: bool = false
     let is_owner: bool = true
     while !attached {
-        let ev_opt = ws.next_event(dl) catch { _ => return SessionOutcome.Disconnected }
+        let .Ok(ev_opt) = try ws.next_event(dl) else { return SessionOutcome.Disconnected }
         let .Some(ev) = ev_opt else { return SessionOutcome.Disconnected }
         match move ev {
             http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
@@ -366,22 +372,24 @@ priv fn run_single_connection(
             if !is_owner {
                 let cur_sz = query_tty_size()
                 last_size = cur_sz
-                let tk = encode_frame_bytes(Frame.Takeover {
+                if (try encode_frame_bytes(Frame.Takeover {
                     cols: cur_sz.cols,
                     rows: cur_sz.rows,
                     pixel_width: cur_sz.x_pixels,
                     pixel_height: cur_sz.y_pixels,
-                }) catch { _ => [] }
-                if !tk.is_empty() {
-                    ws.send_binary(tk.view_of(), send_dl) catch { _ => return SessionOutcome.Disconnected }
+                })) is .Ok(tk) && !tk.is_empty() {
+                    if (try ws.send_binary(tk.view_of(), send_dl)) is .Err(_) {
+                        return SessionOutcome.Disconnected
+                    }
                 }
                 is_owner = true
             }
             let chunk: Vec<u8> = Vec.with_capacity<u8>(view.len)
             for i in 0u64..view.len { chunk.push(view[i]) }
-            let framed = encode_frame_bytes(Frame.Data { bytes: move chunk }) catch { _ => [] }
-            if !framed.is_empty() {
-                ws.send_binary(framed.view_of(), send_dl) catch { _ => return SessionOutcome.Disconnected }
+            if (try encode_frame_bytes(Frame.Data { bytes: move chunk })) is .Ok(framed) && !framed.is_empty() {
+                if (try ws.send_binary(framed.view_of(), send_dl)) is .Err(_) {
+                    return SessionOutcome.Disconnected
+                }
             }
         }
 
@@ -390,14 +398,15 @@ priv fn run_single_connection(
             let cur_sz = query_tty_size()
             if cur_sz.cols != last_size.cols || cur_sz.rows != last_size.rows {
                 last_size = cur_sz
-                let rf = encode_frame_bytes(Frame.Resize {
+                if (try encode_frame_bytes(Frame.Resize {
                     cols: cur_sz.cols,
                     rows: cur_sz.rows,
                     pixel_width: cur_sz.x_pixels,
                     pixel_height: cur_sz.y_pixels,
-                }) catch { _ => [] }
-                if !rf.is_empty() {
-                    ws.send_binary(rf.view_of(), send_dl) catch { _ => return SessionOutcome.Disconnected }
+                })) is .Ok(rf) && !rf.is_empty() {
+                    if (try ws.send_binary(rf.view_of(), send_dl)) is .Err(_) {
+                        return SessionOutcome.Disconnected
+                    }
                 }
             }
         }
@@ -418,23 +427,28 @@ priv fn run_single_connection(
                                         Frame.DataChunk { offset, bytes } => {
                                             ctrl_c_count = 0u64
                                             last_rx_offset = offset + bytes.len()
-                                            write_stdout_all(bytes.view_of())
+                                            if !write_stdout_all(bytes.view_of()) { return SessionOutcome.Disconnected }
                                         },
                                         Frame.Data { bytes } => {
                                             ctrl_c_count = 0u64
-                                            write_stdout_all(bytes.view_of())
+                                            if !write_stdout_all(bytes.view_of()) { return SessionOutcome.Disconnected }
                                         },
                                         Frame.Ownership { is_owner: own } => {
                                             if own != is_owner {
                                                 is_owner = own
                                                 if !is_owner {
-                                                    write_stdout_all(std.bytes.of_str("\r\n[zuko] read-only (another client took ownership; press any key to take over)\r\n").view_of())
+                                                    if !write_stdout_all(std.bytes.of_str("\r\n[zuko] read-only (another client took ownership; press any key to take over)\r\n").view_of()) {
+                                                        return SessionOutcome.Disconnected
+                                                    }
                                                 }
                                             }
                                         },
                                         Frame.Ping { nonce } => {
-                                            let pf = encode_frame_bytes(Frame.Pong { nonce }) catch { _ => [] }
-                                            if !pf.is_empty() { let _ = try ws.send_binary(pf.view_of(), send_dl) }
+                                            if (try encode_frame_bytes(Frame.Pong { nonce })) is .Ok(pf) && !pf.is_empty() {
+                                                if (try ws.send_binary(pf.view_of(), send_dl)) is .Err(_) {
+                                                    return SessionOutcome.Disconnected
+                                                }
+                                            }
                                         },
                                         Frame.Error { message, .. } => return SessionOutcome.FatalError { msg: message },
                                         _ => (),
@@ -463,8 +477,8 @@ priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
         .with_timeout(http.ClientTimeout { total_ms: 2_500u64 })
     if (try http.Client.execute(info_req)) is .Ok(resp) {
         if resp.status == 200u16 {
-            let txt = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => "" }
-            if (try std.json.decode<HostInfoJson>(txt)) is .Ok(info) {
+            if (try std.text.from_utf8(resp.body)) is .Ok(txt) {
+                if (try std.json.decode<HostInfoJson>(txt)) is .Ok(info) {
                 if !info.lan_url.is_empty() && info.host_id == host.host_id {
                     let ping_req = http.ClientRequest.get("${info.lan_url}/api/ping")
                         .with_timeout(http.ClientTimeout { total_ms: 300u64 })
@@ -474,6 +488,7 @@ priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
                         }
                     }
                 }
+            }
             }
         }
     }

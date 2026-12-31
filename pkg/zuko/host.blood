@@ -31,9 +31,28 @@ priv linear struct ClientConn {
     role: ClientRole,
 }
 
+pub struct HostBinding {
+    pub host_id: str,
+    pub public_url: str,
+    pub lan_url: str,
+    pub auth_path: str,
+    pub shares_path: str,
+    pub endpoint_path: str,
+}
+
+priv struct HttpServeEnv {
+    host_id: str,
+    label: str,
+    lan_url: str,
+    remote_url: str,
+    web_dir: str,
+    auth_path: str,
+    shares_path: str,
+}
+
 priv fn close_client(move c: ClientConn) needs { std.sys.Net } {
     let ClientConn { fd, .. } = c
-    let _ = try std.sys.Net.close(move fd)
+    std.sys.Net.close_quiet(move fd)
 }
 
 priv fn now_epoch_secs() -> u64 needs { std.sys.Clock } {
@@ -41,7 +60,7 @@ priv fn now_epoch_secs() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn queue_zuko_frame(mut tx: std.bytes.Bytes, frame: Frame) {
-    let raw = encode_frame_bytes(frame) catch { _ => return }
+    let .Ok(raw) = try encode_frame_bytes(frame) else { return }
     http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, raw.view_of(), .None)
 }
 
@@ -88,10 +107,7 @@ priv fn find_session(sessions: Vec<PtySession>, token_hex: str) -> Option<u64> {
 priv fn handle_api_post(
     base_path: str,
     body_str: str,
-    host_id: str,
-    label: str,
-    auth_path: str,
-    shares_path: str,
+    env: HttpServeEnv,
     now_s: u64,
     mut tickets: Vec<WsTicket>,
     mut sessions: Vec<PtySession>,
@@ -100,20 +116,23 @@ priv fn handle_api_post(
         let pr = std.json.decode<PairRequestJson>(body_str) catch {
             std.json.Bad { .. } => return http_text(400u16, "Bad Request", "invalid JSON"),
         }
-        let tok = token_from_hex(pr.token_hex) catch {
-            _ => return http_text(400u16, "Bad Request", "invalid token_hex"),
+        let .Ok(tok) = try token_from_hex(pr.token_hex) else {
+            return http_text(400u16, "Bad Request", "invalid token_hex")
         }
-        let matched = consume_pending_share(shares_path, pr.code, now_s) catch { _ => false }
+        let matched = match try consume_pending_share(env.shares_path, pr.code, now_s) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
         if !matched || is_zero_token(tok) {
             return http_text(403u16, "Forbidden", "invalid or expired pairing code")
         }
-        authorize_client(auth_path, pr.label, tok) catch {
-            _ => return http_text(500u16, "Internal Server Error", "failed to persist client"),
+        if (try authorize_client(env.auth_path, pr.label, tok)) is .Err(_) {
+            return http_text(500u16, "Internal Server Error", "failed to persist client")
         }
         return http_json(200u16, "OK", std.json.encode<PairResponseJson>(PairResponseJson {
             ok: true,
-            host_id: host_id.clone(),
-            label: label.clone(),
+            host_id: env.host_id.clone(),
+            label: env.label.clone(),
         }))
     }
 
@@ -124,10 +143,10 @@ priv fn handle_api_post(
         if tr.purpose != "terminal" && tr.purpose != "desktop" {
             return http_text(400u16, "Bad Request", "invalid ticket purpose")
         }
-        let tok = token_from_hex(tr.token_hex) catch {
-            _ => return http_text(400u16, "Bad Request", "invalid token_hex"),
+        let .Ok(tok) = try token_from_hex(tr.token_hex) else {
+            return http_text(400u16, "Bad Request", "invalid token_hex")
         }
-        if !is_client_authorized(auth_path, tok) {
+        if !is_client_authorized(env.auth_path, tok) {
             return http_text(403u16, "Forbidden", "unauthorized")
         }
         let rec = mint_ws_ticket(mut tickets, token_to_hex(tok), tr.purpose, now_s)
@@ -142,10 +161,10 @@ priv fn handle_api_post(
         let cr = std.json.decode<CaptureRequestJson>(body_str) catch {
             std.json.Bad { .. } => return http_text(400u16, "Bad Request", "invalid JSON"),
         }
-        let tok = token_from_hex(cr.token_hex) catch {
-            _ => return http_text(400u16, "Bad Request", "invalid token_hex"),
+        let .Ok(tok) = try token_from_hex(cr.token_hex) else {
+            return http_text(400u16, "Bad Request", "invalid token_hex")
         }
-        if !is_client_authorized(auth_path, tok) {
+        if !is_client_authorized(env.auth_path, tok) {
             return http_text(403u16, "Forbidden", "unauthorized")
         }
         let .Some(si) = find_session(sessions, token_to_hex(tok)) else {
@@ -163,10 +182,10 @@ priv fn handle_api_post(
     let sr = std.json.decode<SendRequestJson>(body_str) catch {
         std.json.Bad { .. } => return http_text(400u16, "Bad Request", "invalid JSON"),
     }
-    let tok = token_from_hex(sr.token_hex) catch {
-        _ => return http_text(400u16, "Bad Request", "invalid token_hex"),
+    let .Ok(tok) = try token_from_hex(sr.token_hex) else {
+        return http_text(400u16, "Bad Request", "invalid token_hex")
     }
-    if !is_client_authorized(auth_path, tok) {
+    if !is_client_authorized(env.auth_path, tok) {
         return http_text(403u16, "Forbidden", "unauthorized")
     }
     let .Some(si) = find_session(sessions, token_to_hex(tok)) else {
@@ -174,7 +193,9 @@ priv fn handle_api_post(
     }
     let clean = if sr.sanitize { sanitize_paste_text(sr.text) } else { sr.text }
     let raw_b = std.bytes.of_str(clean)
-    let _ = try pty.Pty.write_all(mut sessions[si].pty_handle, raw_b.view_of())
+    if (try pty.Pty.write_all(mut sessions[si].pty_handle, raw_b.view_of())) is .Err(_) {
+        return http_text(500u16, "Internal Server Error", "failed to write to session PTY")
+    }
     http_json(200u16, "OK", std.json.encode<SendResponseJson>(SendResponseJson {
         ok: true,
         bytes_written: raw_b.len(),
@@ -183,13 +204,7 @@ priv fn handle_api_post(
 
 priv fn handle_http_client(
     mut client: ClientConn,
-    host_id: str,
-    label: str,
-    lan_url: str,
-    remote_url: str,
-    web_dir: str,
-    auth_path: str,
-    shares_path: str,
+    env: HttpServeEnv,
     now_s: u64,
     mut tickets: Vec<WsTicket>,
     mut sessions: Vec<PtySession>,
@@ -267,10 +282,10 @@ priv fn handle_http_client(
 
     if req.method == "GET" && base_path == "/api/info" {
         let resp = http_json(200u16, "OK", std.json.encode<HostInfoJson>(HostInfoJson {
-            host_id: host_id.clone(),
-            label: label.clone(),
-            lan_url: lan_url.clone(),
-            remote_url: remote_url.clone(),
+            host_id: env.host_id.clone(),
+            label: env.label.clone(),
+            lan_url: env.lan_url.clone(),
+            remote_url: env.remote_url.clone(),
         }))
         client.ctrl_tx.push_bytes(resp.view_of())
         client.close_after_tx = true
@@ -286,10 +301,14 @@ priv fn handle_http_client(
             return
         }
         if client.rx.len() < hend + req.content_length { return }
-        let body_str = std.text.from_utf8_slice(client.rx.view_of()[hend..hend + req.content_length]) catch {
-            std.Malformed { .. } => "",
+        let .Ok(body_str) = try std.text.from_utf8_slice(client.rx.view_of()[hend..hend + req.content_length]) else {
+            let resp = http_text(400u16, "Bad Request", "invalid UTF-8 body")
+            client.ctrl_tx.push_bytes(resp.view_of())
+            client.close_after_tx = true
+            consume_bytes(mut client.rx, hend + req.content_length)
+            return
         }
-        let resp = handle_api_post(base_path, body_str, host_id, label, auth_path, shares_path, now_s, mut tickets, mut sessions)
+        let resp = handle_api_post(base_path, body_str, env, now_s, mut tickets, mut sessions)
         client.ctrl_tx.push_bytes(resp.view_of())
         client.close_after_tx = true
         consume_bytes(mut client.rx, hend + req.content_length)
@@ -301,7 +320,7 @@ priv fn handle_http_client(
         let is_head = req.method == "HEAD"
         let resp = match resolve_web_asset(req.path) {
             .Some((rel, ctype, cache)) => {
-                match try std.sys.Fs.read(std.path.join(web_dir, rel)) {
+                match try std.sys.Fs.read(std.path.join(env.web_dir, rel)) {
                     .Ok(bytes) => if is_head {
                         let hdr = std.bytes.Bytes.with_capacity(256u64)
                         hdr.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${ctype}\r\nContent-Length: ")
@@ -377,7 +396,7 @@ priv fn handle_terminal_ws(
                 match move zframe {
                     Frame.Resume { token, last_offset, cols, rows, pixel_width, pixel_height, passive } => {
                         let thex = token_to_hex(token)
-                        if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket.clone(), thex) {
+                        if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket, thex) {
                             queue_zuko_frame(mut client.ctrl_tx, Frame.Error { code: ERR_AUTH, message: "client token not authorized" })
                             client.close_after_tx = true
                             break
@@ -428,7 +447,7 @@ priv fn handle_terminal_ws(
                                 }
                             },
                             .None => {
-                                match try spawn_pty_session(thex, shell, cfg.shell_args.clone(), cfg.cwd, cols, rows, pixel_width, pixel_height, cid) {
+                                match try spawn_pty_session(thex, shell, cfg.shell_args, cfg.cwd, cols, rows, pixel_width, pixel_height, cid) {
                                     .Ok(new_s) => {
                                         sessions.push(move new_s)
                                         queue_zuko_frame(mut client.ctrl_tx, Frame.Resumed {
@@ -463,7 +482,9 @@ priv fn handle_terminal_ws(
                         if cur_att {
                             if find_session(sessions, cur_tok) is .Some(si) {
                                 if sessions[si].owner_client_id == cid {
-                                    let _ = try pty.Pty.write_all(mut sessions[si].pty_handle, bytes.view_of())
+                                    if (try pty.Pty.write_all(mut sessions[si].pty_handle, bytes.view_of())) is .Err(_) {
+                                        sessions[si].exited = true
+                                    }
                                 } else {
                                     queue_zuko_frame(mut client.ctrl_tx, Frame.Ownership { is_owner: false })
                                 }
@@ -532,7 +553,7 @@ priv fn handle_desktop_ws(
                     match try decode_desktop_client_msg(frame.payload.view_of()) {
                         .Ok(DesktopClientMsg.Attach { token, max_width, max_height, fps, want_h264 }) => {
                             let thex = token_to_hex(token)
-                            if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket.clone(), thex) {
+                            if !is_client_authorized(auth_path, token) || !check_ticket_matches(cur_ticket, thex) {
                                 let err_p = encode_desktop_status(1u8, "client token not authorized")
                                 http.ws_encode_frame_into(mut client.ctrl_tx, true, http.WS_OPCODE_BINARY, err_p.view_of(), .None)
                                 client.close_after_tx = true
@@ -666,7 +687,7 @@ priv fn resolve_shell_path(cand: str) -> Option<str> needs { std.sys.Env, std.sy
     let trimmed = cand.trim()
     if trimmed.is_empty() { return .None }
     if trimmed.starts_with("/") {
-        let ok = std.sys.Fs.exists(trimmed) catch { _ => false }
+        let ok = std.sys.Fs.exists(trimmed) catch { std.sys.IoError { .. } => false }
         return if ok { .Some(trimmed.clone()) } else { .None }
     }
     if std.sys.Env.var("PATH") is .Some(path_env) {
@@ -674,7 +695,7 @@ priv fn resolve_shell_path(cand: str) -> Option<str> needs { std.sys.Env, std.sy
         for i in 0u64..dirs.len() {
             if !dirs[i].is_empty() {
                 let full = std.path.join(dirs[i], trimmed)
-                if std.sys.Fs.exists(full) catch { _ => false } {
+                if std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false } {
                     return .Some(full)
                 }
             }
@@ -691,19 +712,19 @@ priv fn resolve_default_shell(cfg: HostConfig) -> str needs { std.sys.Env, std.s
     if std.sys.Env.var("SHELL") is .Some(s) {
         if resolve_shell_path(s) is .Some(p) { return p }
     }
-    if std.sys.Fs.exists("/bin/bash") catch { _ => false } { return "/bin/bash" }
+    if std.sys.Fs.exists("/bin/bash") catch { std.sys.IoError { .. } => false } { return "/bin/bash" }
     "/bin/sh"
 }
 
 priv fn resolve_host_label(cfg: HostConfig) -> str needs { std.sys.Env } {
     if !cfg.label.is_empty() { return cfg.label.clone() }
-    let hn = std.sys.Env.hostname() catch { _ => "zuko" }
+    let hn = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "zuko" }
     sanitize_name(hn, "zuko")
 }
 
 priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs, std.sys.Env } {
     if !cfg.web_dir.is_empty() { return cfg.web_dir.clone() }
-    let has_web = std.sys.Fs.exists("web/index.html") catch { _ => false }
+    let has_web = std.sys.Fs.exists("web/index.html") catch { std.sys.IoError { .. } => false }
     if has_web { return "web" }
     let data_home = if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
         xdg
@@ -714,7 +735,7 @@ priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs, std.sys.Env 
     }
     if !data_home.is_empty() {
         let installed = std.path.join(std.path.join(data_home, "zuko"), "web")
-        let has_installed = std.sys.Fs.exists(std.path.join(installed, "index.html")) catch { _ => false }
+        let has_installed = std.sys.Fs.exists(std.path.join(installed, "index.html")) catch { std.sys.IoError { .. } => false }
         if has_installed { return installed }
     }
     "."
@@ -723,23 +744,25 @@ priv fn resolve_web_dir(cfg: HostConfig) -> str needs { std.sys.Fs, std.sys.Env 
 pub fn serve_listener(
     move listener: std.os.Fd,
     cfg: HostConfig,
-    host_id: str,
-    public_url: str,
-    lan_url: str,
-    auth_path: str,
-    shares_path: str,
-    endpoint_path: str,
+    binding: HostBinding,
     stop: std.tasks.CancelToken,
-) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
   fails { ZukoError } {
-    defer { let _ = try std.sys.Net.close(move listener) }
+    defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true) catch {
         _ => fail ZukoError.Io { msg: "failed to set listener non-blocking" },
     }
 
     let shell = resolve_default_shell(cfg)
-    let label = resolve_host_label(cfg)
-    let web_dir = resolve_web_dir(cfg)
+    let http_env = HttpServeEnv {
+        host_id: binding.host_id.clone(),
+        label: resolve_host_label(cfg),
+        lan_url: binding.lan_url.clone(),
+        remote_url: binding.public_url.clone(),
+        web_dir: resolve_web_dir(cfg),
+        auth_path: binding.auth_path.clone(),
+        shares_path: binding.shares_path.clone(),
+    }
     let next_cid: u64 = 1u64
     let clients: Vec<ClientConn> = Vec.new()
     defer { for c in move clients { close_client(move c) } }
@@ -755,32 +778,37 @@ pub fn serve_listener(
     while !stop.is_cancelled() {
         let now_s = now_epoch_secs()
         if last_ep_write == 0u64 || now_s >= last_ep_write + ENDPOINT_REFRESH_SECS {
-            let _ = try write_current_endpoint(endpoint_path, CurrentEndpoint {
-                url: public_url.clone(),
-                host_id: host_id.clone(),
+            match try write_current_endpoint(binding.endpoint_path, CurrentEndpoint {
+                url: binding.public_url.clone(),
+                host_id: binding.host_id.clone(),
                 updated_epoch_secs: now_s,
-            })
+            }) {
+                .Ok(()) => { last_ep_write = now_s },
+                .Err(_) => { last_ep_write = now_s },
+            }
             prune_expired_tickets(mut tickets, now_s)
-            last_ep_write = now_s
         }
 
         let did_work: bool = false
         loop {
             match try std.sys.Net.accept_nonblocking(listener) {
                 .Ok(cfd) => {
-                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
-                    let cid = next_cid
-                    next_cid += 1u64
-                    clients.push(ClientConn {
-                        id: cid,
-                        fd: move cfd,
-                        rx: std.bytes.Bytes.new(),
-                        ctrl_tx: std.bytes.Bytes.new(),
-                        data_tx: std.bytes.Bytes.new(),
-                        close_after_tx: false,
-                        role: ClientRole.Http,
-                    })
-                    did_work = true
+                    if (try std.sys.Net.set_nonblocking(cfd, true)) is .Ok(()) {
+                        let cid = next_cid
+                        next_cid += 1u64
+                        clients.push(ClientConn {
+                            id: cid,
+                            fd: move cfd,
+                            rx: std.bytes.Bytes.new(),
+                            ctrl_tx: std.bytes.Bytes.new(),
+                            data_tx: std.bytes.Bytes.new(),
+                            close_after_tx: false,
+                            role: ClientRole.Http,
+                        })
+                        did_work = true
+                    } else {
+                        std.sys.Net.close_quiet(move cfd)
+                    }
                 },
                 .Err(_) => break,
             }
@@ -804,11 +832,11 @@ pub fn serve_listener(
 
             if !drop_client {
                 if clients[ci].role is ClientRole.Http {
-                    handle_http_client(mut clients[ci], host_id, label, lan_url, public_url, web_dir, auth_path, shares_path, now_s, mut tickets, mut sessions)
+                    handle_http_client(mut clients[ci], http_env, now_s, mut tickets, mut sessions)
                 } else if clients[ci].role is ClientRole.DesktopWs {
-                    drop_client = handle_desktop_ws(mut clients[ci], cfg, auth_path, mut desktop)
+                    drop_client = handle_desktop_ws(mut clients[ci], cfg, binding.auth_path, mut desktop)
                 } else {
-                    let (d, dem) = handle_terminal_ws(mut clients[ci], cfg, shell, auth_path, mut sessions)
+                    let (d, dem) = handle_terminal_ws(mut clients[ci], cfg, shell, binding.auth_path, mut sessions)
                     drop_client = d
                     demote_cid = dem
                 }
@@ -955,7 +983,7 @@ pub fn run_host(cfg: HostConfig)
     }
     let actual_port = std.sys.Net.local_port(listener) catch {
         _ => {
-            let _ = try std.sys.Net.close(move listener)
+            std.sys.Net.close_quiet(move listener)
             fail ZukoError.Io { msg: "failed to read bound port" }
         },
     }
@@ -972,21 +1000,29 @@ pub fn run_host(cfg: HostConfig)
         let cs = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cs)
         let stop = cs.token()
-        serve_listener(move listener, cfg, host_id, local_url, lan_url, auth_path, shares_path, ep_path, stop)?
+        let binding = HostBinding {
+            host_id,
+            public_url: local_url,
+            lan_url,
+            auth_path,
+            shares_path,
+            endpoint_path: ep_path,
+        }
+        serve_listener(move listener, cfg, binding, stop)?
         return
     }
 
     let api_base = zuko.opentunnel.api_base_url()
     let prof_dir = zuko.opentunnel.profile_dir(cfg.opentunnel_profile) catch {
         _ => {
-            let _ = try std.sys.Net.close(move listener)
+            std.sys.Net.close_quiet(move listener)
             fail ZukoError.Tunnel { msg: "invalid opentunnel profile '${cfg.opentunnel_profile}'" }
         },
     }
     std.sys.Stdio.eprintln("zuko host: provisioning/loading OpenTunnel profile '${cfg.opentunnel_profile}'...")
     let identity = zuko.opentunnel.ensure_provisioned(prof_dir, api_base, 45u64, 2000u64) catch {
         _ => {
-            let _ = try std.sys.Net.close(move listener)
+            std.sys.Net.close_quiet(move listener)
             fail ZukoError.Tunnel { msg: "failed to provision OpenTunnel identity (pass --local to run without OpenTunnel)" }
         },
     }
@@ -1037,7 +1073,17 @@ pub fn run_host(cfg: HostConfig)
                 }
             }
         }
-        let _ = try serve_listener(move listener, cfg, host_id, public_url, lan_url, auth_path, shares_path, ep_path, stop)
+        let binding = HostBinding {
+            host_id,
+            public_url,
+            lan_url,
+            auth_path,
+            shares_path,
+            endpoint_path: ep_path,
+        }
+        if (try serve_listener(move listener, cfg, binding, stop)) is .Err(e) {
+            std.sys.Stdio.eprintln("zuko host listener stopped: ${std.text.show(e)}")
+        }
         cs.cancel()
         let _ = bg.join_ok()
     }

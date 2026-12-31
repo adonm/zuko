@@ -50,7 +50,9 @@ pub fn RawTty.enter() -> RawTty needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll
             match try std.sys.Poll.register(mut p_mut, 0i32, std.sys.Token { raw: 1u64 }, interest) {
                 .Ok(()) => .Some(move p_mut),
                 .Err(_) => {
-                    let _ = try std.sys.Poll.close(mut p_mut)
+                    std.sys.Poll.close(mut p_mut) catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller"),
+                    }
                     .None
                 },
             }
@@ -73,26 +75,31 @@ pub fn RawTty.read_nonblock(mut t: RawTty, mut out: std.bytes.Bytes) -> u64
     }
     t.poller = .Some(move p_mut)
     if !ready { return 0u64 }
-    std.sys.Stdio.read_in_max(mut out, 4096u64) catch { _ => 0u64 }
+    std.sys.Stdio.read_in_max(mut out, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
 }
 
 /// Restores saved terminal attributes and closes the stdin poller.
-pub fn RawTty.restore(move t: RawTty) needs { std.sys.Tty, std.sys.Poll } {
+pub fn RawTty.restore(move t: RawTty) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
     let RawTty { active, saved_mode, poller } = t
     if move poller is .Some(p) {
         let p_mut = move p
-        let _ = try std.sys.Poll.close(mut p_mut)
+        std.sys.Poll.close(mut p_mut) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller"),
+        }
     }
     if active {
         let fd = std.os.from_raw(0i32)
-        let _ = try std.sys.Tty.restore(fd, saved_mode)
+        std.sys.Tty.restore(fd, saved_mode) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to restore terminal mode"),
+        }
         let _ = std.os.into_raw(move fd)
     }
 }
 
-/// Writes all `bytes` to stdout.
-pub fn write_stdout_all(bytes: [u8]) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(bytes)
+/// Writes all `bytes` to stdout, returning `false` if stdout failed or closed.
+pub fn write_stdout_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
+    true
 }
 
 /// Interactive numbered/fuzzy host picker for bare `zuko` on a TTY.
@@ -105,8 +112,9 @@ pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
     }
     std.sys.Stdio.eprintln("> ")
     let line_buf = std.bytes.Bytes.new()
-    let _ = try std.sys.Stdio.read_in(mut line_buf)
-    let raw = line_buf.to_str() catch { std.Malformed { .. } => "" }
+    let n = std.sys.Stdio.read_in(mut line_buf) catch { std.sys.IoError { .. } => return .None }
+    if n == 0u64 { return .None }
+    let raw = std.text.from_utf8_lossy(line_buf.view_of())
     let trimmed = raw.trim()
     if trimmed.is_empty() { return .None }
 

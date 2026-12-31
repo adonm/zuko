@@ -105,12 +105,12 @@ test "OutputMirror supports delta resume, VT rehydration, plain capture, and DSR
     m.record(std.bytes.of_str("world\r\n").view_of())
 
     let .Some(delta) = m.resume_delta(off1) else { assert false; return }
-    let delta_str = std.text.from_utf8(delta) catch { _ => "" }
+    let .Ok(delta_str) = try std.text.from_utf8(delta) else { assert false; return }
     assert delta_str == "world\r\n"
     assert m.resume_delta(0u64) == .None
     assert m.resume_delta(m.stream_offset + 1u64) == .None
 
-    let snap = std.text.from_utf8(m.rehydrate_vt()) catch { _ => "" }
+    let .Ok(snap) = try std.text.from_utf8(m.rehydrate_vt()) else { assert false; return }
     assert snap.contains("hello world")
     assert m.capture_plain(100u64).contains("hello world")
 

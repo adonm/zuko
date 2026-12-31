@@ -75,7 +75,7 @@ pub fn create_tunnel(api_base: str) -> CreateTunnelResponse needs { http.Client 
     let url = "${api_base}/api/tunnel"
     let resp = post_json(url, .None, "{}")?
     if resp.status < 200u16 || resp.status >= 300u16 {
-        let body = resp_text(resp) catch { _ => "" }
+        let body = std.text.from_utf8_lossy(resp.body)
         fail TunnelError.Http { status: resp.status, why: "POST /api/tunnel failed: $body" }
     }
     let body = resp_text(resp)?
@@ -84,15 +84,22 @@ pub fn create_tunnel(api_base: str) -> CreateTunnelResponse needs { http.Client 
     }
 }
 
+pub struct CsrSubmission {
+    pub api_base: str,
+    pub tunnel_id: str,
+    pub token: str,
+    pub csr_pem: str,
+}
+
 /// Calls `POST /api/tunnel/:id/certificate` with the client-generated PKCS#10 CSR PEM.
-pub fn submit_csr(api_base: str, tunnel_id: str, token: str, csr_pem: str) -> CertInfoResponse
+pub fn submit_csr(req: CsrSubmission) -> CertInfoResponse
     needs { http.Client }
     fails { TunnelError } {
-    let url = "${api_base}/api/tunnel/${tunnel_id}/certificate"
-    let payload = std.json.encode<SubmitCsrRequest>(SubmitCsrRequest { csr: csr_pem.clone() })
-    let resp = post_json(url, .Some(token.clone()), payload)?
+    let url = "${req.api_base}/api/tunnel/${req.tunnel_id}/certificate"
+    let payload = std.json.encode<SubmitCsrRequest>(SubmitCsrRequest { csr: req.csr_pem.clone() })
+    let resp = post_json(url, .Some(req.token.clone()), payload)?
     if resp.status < 200u16 || resp.status >= 300u16 {
-        let body = resp_text(resp) catch { _ => "" }
+        let body = std.text.from_utf8_lossy(resp.body)
         fail TunnelError.Http { status: resp.status, why: "POST certificate failed: $body" }
     }
     let body = resp_text(resp)?
@@ -108,7 +115,7 @@ pub fn poll_certificate(api_base: str, tunnel_id: str, token: str) -> CertInfoRe
     let url = "${api_base}/api/tunnel/${tunnel_id}/certificate"
     let resp = get_json(url, token)?
     if resp.status < 200u16 || resp.status >= 300u16 {
-        let body = resp_text(resp) catch { _ => "" }
+        let body = std.text.from_utf8_lossy(resp.body)
         fail TunnelError.Http { status: resp.status, why: "GET certificate failed: $body" }
     }
     let body = resp_text(resp)?
@@ -161,7 +168,12 @@ pub fn ensure_provisioned(dir: str, api_base: str, max_polls: u64, poll_delay_ms
         },
     }
 
-    let first = submit_csr(api_base, pending.id, token, pending.csr)?
+    let first = submit_csr(CsrSubmission {
+        api_base: api_base.clone(),
+        tunnel_id: pending.id.clone(),
+        token: token.clone(),
+        csr_pem: pending.csr.clone(),
+    })?
     if first.state.r#type == "ready" {
         let id = TunnelIdentity {
             id: pending.id,

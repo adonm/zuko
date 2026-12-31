@@ -1442,7 +1442,9 @@ pub fn render_test_desktop_jpeg(tick: u64, cursor_nx: u16, cursor_ny: u16, btn_d
         }
     }
     let img = image.Image { w, h, pixels: move pixels }
-    image.jpeg_encode_420(img, 75u32) catch { _ => [] }
+    image.jpeg_encode_420(img, 75u32) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => [],
+    }
 }
 
 pub struct PolledDesktopFrame {
@@ -1478,8 +1480,10 @@ priv fn close_desktop_child(move child: std.sys.IoChild) needs { std.sys.Process
     // before falling back to abort() if it hangs past 800ms.
     child.close_stdin()
     if (try child.wait_within(800_000_000u64)) is .Ok(.Some(_)) {
-        let _ = try std.sys.IoChild.close_exit(move child)
-        return
+        match try std.sys.IoChild.close_exit(move child) {
+            .Ok(_) => return,
+            .Err(_) => return,
+        }
     }
     std.sys.IoChild.abort(move child)
 }
@@ -1502,12 +1506,12 @@ priv fn build_env_with_overlay(overlay: Vec<(str, str)>) -> Vec<str> needs { std
     let base = std.sys.Env.vars()
     for i in 0u64..base.len() {
         let (k, v) = base[i]
-        let shadowed: bool = false
         for j in 0u64..overlay.len() {
             let (ok, _) = overlay[j]
-            if k == ok { shadowed = true; break }
+            if k == ok { break }
+        } else {
+            env_out.push("${k}=${v}")
         }
-        if !shadowed { env_out.push("${k}=${v}") }
     }
     for j in 0u64..overlay.len() {
         let (ok, ov) = overlay[j]
@@ -1531,31 +1535,17 @@ pub fn start_desktop_session(
     let viewers: Vec<u64> = [first_viewer]
 
     if backend_pref == "test" {
-        return DesktopSession {
-            proc: Vec.new(),
-            backend_name: "test-pattern",
-            info_dirty: false,
-            want_h264: false,
-            width: 640u16,
-            height: 360u16,
-            fps: clamped_fps,
-            rx_buf: std.bytes.Bytes.new(),
-            viewer_ids: move viewers,
-            test_mode: true,
-            test_tick: 0u64,
-            last_test_ms: 0u64,
-            cursor_nx: 32768u16,
-            cursor_ny: 32768u16,
-            btn_down: false,
-            last_key_kind: 0u8,
-            last_key_bytes: [],
-            idle_since_secs: 0u64,
-        }
+        return new_test_desktop_session(clamped_fps, move viewers)
     }
 
     let helper_p = desktop_helper_path()
-    let _ = try std.sys.Fs.make_dir_all(config_dir())
-    let _ = try std.sys.Fs.write(helper_p, std.bytes.of_str(DESKTOP_HELPER_PY))
+    let helper_ready = match try std.sys.Fs.make_dir_all(config_dir()) {
+        .Ok(()) => (try std.sys.Fs.write(helper_p, std.bytes.of_str(DESKTOP_HELPER_PY))) is .Ok(()),
+        .Err(_) => false,
+    }
+    if !helper_ready {
+        return new_test_desktop_session(clamped_fps, move viewers)
+    }
     let py_bin = resolve_shell_path("python3")
     let py_path = match py_bin {
         .Some(p) => p,
@@ -1611,26 +1601,30 @@ pub fn start_desktop_session(
                 idle_since_secs: 0u64,
             }
         },
-        .Err(_) => DesktopSession {
-            proc: Vec.new(),
-            backend_name: "test-pattern",
-            info_dirty: false,
-            want_h264: false,
-            width: 640u16,
-            height: 360u16,
-            fps: clamped_fps,
-            rx_buf: std.bytes.Bytes.new(),
-            viewer_ids: move viewers,
-            test_mode: true,
-            test_tick: 0u64,
-            last_test_ms: 0u64,
-            cursor_nx: 32768u16,
-            cursor_ny: 32768u16,
-            btn_down: false,
-            last_key_kind: 0u8,
-            last_key_bytes: [],
-            idle_since_secs: 0u64,
-        },
+        .Err(_) => new_test_desktop_session(clamped_fps, move viewers),
+    }
+}
+
+priv fn new_test_desktop_session(clamped_fps: u8, move viewers: Vec<u64>) -> DesktopSession {
+    DesktopSession {
+        proc: Vec.new(),
+        backend_name: "test-pattern",
+        info_dirty: false,
+        want_h264: false,
+        width: 640u16,
+        height: 360u16,
+        fps: clamped_fps,
+        rx_buf: std.bytes.Bytes.new(),
+        viewer_ids: move viewers,
+        test_mode: true,
+        test_tick: 0u64,
+        last_test_ms: 0u64,
+        cursor_nx: 32768u16,
+        cursor_ny: 32768u16,
+        btn_down: false,
+        last_key_kind: 0u8,
+        last_key_bytes: [],
+        idle_since_secs: 0u64,
     }
 }
 
@@ -1643,12 +1637,13 @@ pub fn desktop_add_viewer(mut ds: DesktopSession, cid: u64) {
 }
 
 pub fn desktop_remove_viewer(mut ds: DesktopSession, cid: u64) {
-    let i: u64 = 0u64
-    while i < ds.viewer_ids.len() {
-        if ds.viewer_ids[i] == cid {
-            let _ = try ds.viewer_ids.remove(i)
-        } else {
-            i += 1u64
+    ds.viewer_ids.retain { id => id != cid }
+}
+
+priv fn write_helper_input(mut ds: DesktopSession, line: str) {
+    if !ds.proc.is_empty() {
+        if (try ds.proc[0u64].write_all(std.bytes.of_str(line).view_of())) is .Err(_) {
+            ds.info_dirty = true
         }
     }
 }
@@ -1658,29 +1653,21 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) {
         DesktopClientMsg.PointerMove { nx, ny } => {
             ds.cursor_nx = nx
             ds.cursor_ny = ny
-            if !ds.proc.is_empty() {
-                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("M ${nx} ${ny}\n").view_of())
-            }
+            write_helper_input(mut ds, "M ${nx} ${ny}\n")
         },
         DesktopClientMsg.PointerButton { nx, ny, button, pressed } => {
             ds.cursor_nx = nx
             ds.cursor_ny = ny
             ds.btn_down = pressed
-            if !ds.proc.is_empty() {
-                let st: u8 = if pressed { 1u8 } else { 0u8 }
-                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("B ${nx} ${ny} ${button} ${st}\n").view_of())
-            }
+            let st: u8 = if pressed { 1u8 } else { 0u8 }
+            write_helper_input(mut ds, "B ${nx} ${ny} ${button} ${st}\n")
         },
         DesktopClientMsg.PointerScroll { dx, dy } => {
-            if !ds.proc.is_empty() {
-                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("S ${dx} ${dy}\n").view_of())
-            }
+            write_helper_input(mut ds, "S ${dx} ${dy}\n")
         },
         DesktopClientMsg.Key { keysym, pressed } => {
-            if !ds.proc.is_empty() {
-                let st: u8 = if pressed { 1u8 } else { 0u8 }
-                let _ = try ds.proc[0u64].write_all(std.bytes.of_str("K ${keysym} ${st}\n").view_of())
-            }
+            let st: u8 = if pressed { 1u8 } else { 0u8 }
+            write_helper_input(mut ds, "K ${keysym} ${st}\n")
         },
         _ => (),
     }
@@ -1737,7 +1724,7 @@ pub fn desktop_poll_frames(mut ds: DesktopSession, now_ms: u64) -> Vec<PolledDes
         }
         if ds.rx_buf.len() < 9u64 + plen { break }
         if kind == 0u8 {
-            let msg = std.text.from_utf8_slice(v[9u64..9u64 + plen]) catch { std.Malformed { .. } => "" }
+            let msg = std.text.from_utf8_lossy(v[9u64..9u64 + plen])
             if h == 0u16 && !msg.is_empty() {
                 ds.backend_name = msg
                 ds.info_dirty = true

@@ -61,12 +61,7 @@ pub fn route_public_url(route: str, hostname: str) -> str {
 }
 
 priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    zuko.lower_ascii(s)
 }
 
 /// Generates a random valid P-256 private scalar using `std.sys.Random`.

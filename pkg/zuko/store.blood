@@ -98,7 +98,7 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
 /// Sanitizes a host or client label: trims whitespace, collapses unsafe control/whitespace chars
 /// to `-`, strips leading/trailing `-`, and falls back to `fallback`.
 pub fn sanitize_name(raw: str, fallback: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let out = std.text.Builder.new()
     let prev_dash: bool = true
     for i in 0u64..raw.len() {
         let b: u8 = raw.byte(i)
@@ -115,7 +115,7 @@ pub fn sanitize_name(raw: str, fallback: str) -> str {
             prev_dash = true
         }
     }
-    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    let s = out.finish()
     let end: u64 = s.len()
     while end > 0u64 && s.byte(end - 1u64) == '-' {
         end -= 1u64
@@ -223,7 +223,7 @@ pub fn load_hosts(path: str) -> Vec<SavedHost> needs { std.sys.Fs } fails { Stor
 }
 
 priv fn write_hosts(path: str, hosts: Vec<SavedHost>) needs { std.sys.Fs } fails { StoreError } {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.text.Builder.new()
     for i in 0u64..hosts.len() {
         buf.push_str(hosts[i].name)
         buf.push_byte('\t')
@@ -232,8 +232,7 @@ priv fn write_hosts(path: str, hosts: Vec<SavedHost>) needs { std.sys.Fs } fails
         buf.push_str(hosts[i].host_id)
         buf.push_byte('\n')
     }
-    let text = buf.to_str() catch { std.Malformed { .. } => "" }
-    write_text_atomic(path, text)?
+    write_text_atomic(path, buf.finish())?
 }
 
 /// Inserts or updates a saved host and moves it to the front (MRU).
@@ -358,15 +357,14 @@ pub fn load_authorized_clients(path: str) -> Vec<AuthorizedClient> needs { std.s
 }
 
 priv fn write_authorized_clients(path: str, clients: Vec<AuthorizedClient>) needs { std.sys.Fs } fails { StoreError } {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.text.Builder.new()
     for i in 0u64..clients.len() {
         buf.push_str(clients[i].name)
         buf.push_byte('\t')
         buf.push_str(clients[i].token_hex)
         buf.push_byte('\n')
     }
-    let text = buf.to_str() catch { std.Malformed { .. } => "" }
-    write_text_atomic(path, text)?
+    write_text_atomic(path, buf.finish())?
 }
 
 /// Adds or replaces an authorized client (deduplicating by both name and token).
@@ -397,12 +395,12 @@ pub fn is_client_authorized(path: str, token: [u8; 16]) -> bool needs { std.sys.
         return false
     }
     let clients = load_authorized_clients(path) catch {
-        _ => return false,
+        StoreError.Io { .. } | StoreError.InvalidData { .. } | StoreError.NotFound { .. } | StoreError.RandomFailed => return false,
     }
     let matched: bool = false
     for i in 0u64..clients.len() {
         let parsed = token_from_hex(clients[i].token_hex) catch {
-            _ => continue,
+            WireError.InvalidToken | WireError.MalformedFrame { .. } | WireError.Incomplete | WireError.PayloadTooLarge { .. } | WireError.InvalidUtf8 => continue,
         }
         if token_ct_eq(parsed, token) {
             matched = true
@@ -503,7 +501,7 @@ pub fn load_pending_shares(path: str, now_secs: u64) -> Vec<PendingShare> needs 
 }
 
 priv fn write_pending_shares(path: str, shares: Vec<PendingShare>) needs { std.sys.Fs } fails { StoreError } {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.text.Builder.new()
     for i in 0u64..shares.len() {
         buf.push_str(shares[i].salt_hex)
         buf.push_byte('\t')
@@ -514,8 +512,7 @@ priv fn write_pending_shares(path: str, shares: Vec<PendingShare>) needs { std.s
         buf.push_u64(shares[i].remaining)
         buf.push_byte('\n')
     }
-    let text = buf.to_str() catch { std.Malformed { .. } => "" }
-    write_text_atomic(path, text)?
+    write_text_atomic(path, buf.finish())?
 }
 
 /// Verifies and consumes one use of a pending OTP pairing code in constant time.

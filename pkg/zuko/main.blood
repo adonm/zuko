@@ -64,11 +64,29 @@ priv fn lookup_saved_host(name: str) -> SavedHost needs { std.sys.Fs, std.sys.En
     }
 }
 
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } fails { ZukoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
+        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write to stdout" },
+    }
+}
+
+priv fn remove_if_present(path: str) needs { std.sys.Fs } fails { ZukoError } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != std.sys.IoKind.NotFound {
+                fail ZukoError.Io { msg: "failed to remove '${path}'" }
+            }
+        },
+    }
+}
+
 priv fn connect_by_name(name: str)
     needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client, tls.Tls }
     fails { ZukoError } {
     let host = lookup_saved_host(name)?
-    let _ = try touch_host(hosts_path(), name)
+    if (try touch_host(hosts_path(), name)) is .Err(_) {
+        std.sys.Stdio.eprintln("warning: failed to update host MRU timestamp")
+    }
     connect_host(host)?
 }
 
@@ -230,41 +248,41 @@ priv fn cmd_send(args: Vec<str>)
     if name.is_empty() || parts.is_empty() {
         fail ZukoError.InvalidArg { msg: "usage: zuko send <host> [--raw] [--enter] <text...>" }
     }
-    let joined = std.bytes.Bytes.new()
+    let joined = std.text.Builder.new()
     for pi in 0u64..parts.len() {
         if pi > 0u64 { joined.push_byte(' ') }
         joined.push_str(parts[pi])
     }
     if add_enter { joined.push_byte('\r') }
-    let payload = joined.to_str() catch { std.Malformed { .. } => "" }
+    let payload = joined.finish()
     run_send(lookup_saved_host(name)?, payload, sanitize)?
 }
 
-priv fn cmd_ls(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_ls(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ZukoError } {
     let saved_only = args.len() > 1u64 && args[1u64] == "--saved-only"
-    let hosts = load_hosts(hosts_path()) catch { _ => [] }
+    let hosts = match try load_hosts(hosts_path()) { .Ok(h) => h, .Err(_) => [] }
     if saved_only {
         for i in 0u64..hosts.len() {
-            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${hosts[i].name}\n").view_of())
+            write_stdout_line("${hosts[i].name}\n")?
         }
         return
     }
-    let clients = load_authorized_clients(authorized_clients_path()) catch { _ => [] }
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Saved hosts (${hosts.len()}):\n").view_of())
+    let clients = match try load_authorized_clients(authorized_clients_path()) { .Ok(c) => c, .Err(_) => [] }
+    write_stdout_line("Saved hosts (${hosts.len()}):\n")?
     for i in 0u64..hosts.len() {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  ${hosts[i].name}\t${hosts[i].url}\n").view_of())
+        write_stdout_line("  ${hosts[i].name}\t${hosts[i].url}\n")?
     }
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("\nAuthorized clients (${clients.len()}):\n").view_of())
+    write_stdout_line("\nAuthorized clients (${clients.len()}):\n")?
     for i in 0u64..clients.len() {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  ${clients[i].name}\t${clients[i].token_hex}\n").view_of())
+        write_stdout_line("  ${clients[i].name}\t${clients[i].token_hex}\n")?
     }
 }
 
 priv fn cmd_rm(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ZukoError } {
     if args.len() < 2u64 { fail ZukoError.InvalidArg { msg: "usage: zuko rm <name>" } }
     let target = args[1u64]
-    let rh = remove_host(hosts_path(), target) catch { _ => false }
-    let rc = remove_authorized_client(authorized_clients_path(), target) catch { _ => false }
+    let rh = match try remove_host(hosts_path(), target) { .Ok(v) => v, .Err(_) => false }
+    let rc = match try remove_authorized_client(authorized_clients_path(), target) { .Ok(v) => v, .Err(_) => false }
     if !rh && !rc { fail ZukoError.Store { msg: "no saved host or authorized client named '$target'" } }
     if rh { std.sys.Stdio.eprintln("removed saved host '$target'") }
     if rc { std.sys.Stdio.eprintln("revoked authorized client '$target'") }
@@ -283,10 +301,10 @@ priv fn cmd_reset(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         fail ZukoError.InvalidArg { msg: "pass `--yes` to confirm deleting host key, endpoint, and authorized clients" }
     }
     let kp = if key_override.is_empty() { host_key_path() } else { key_override }
-    let _ = try std.sys.Fs.remove(kp)
-    let _ = try std.sys.Fs.remove(current_endpoint_path())
-    let _ = try std.sys.Fs.remove(authorized_clients_path())
-    let _ = try std.sys.Fs.remove(pending_shares_path())
+    remove_if_present(kp)?
+    remove_if_present(current_endpoint_path())?
+    remove_if_present(authorized_clients_path())?
+    remove_if_present(pending_shares_path())?
     std.sys.Stdio.eprintln("host identity and authorized clients cleared.")
 }
 
@@ -294,7 +312,7 @@ priv fn dispatch(args: Vec<str>)
     needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
     fails { ZukoError } {
     if args.is_empty() {
-        let hosts = load_hosts(hosts_path()) catch { _ => [] }
+        let hosts = match try load_hosts(hosts_path()) { .Ok(h) => h, .Err(_) => [] }
         if hosts.is_empty() {
             std.sys.Stdio.eprintln("zuko — private remote shells over OpenTunnel.\n\n  Serve:  zuko host  (or zuko host --local)\n  Pair:   zuko share -> scan QR on mobile, or zuko claim '<url>'\n  Help:   zuko --help")
             return
@@ -304,7 +322,9 @@ priv fn dispatch(args: Vec<str>)
             return
         }
         if pick_host_interactive(hosts) is .Some(chosen) {
-            let _ = try touch_host(hosts_path(), chosen.name)
+            if (try touch_host(hosts_path(), chosen.name)) is .Err(_) {
+                std.sys.Stdio.eprintln("warning: failed to update host MRU timestamp")
+            }
             connect_host(chosen)?
         }
         return
@@ -314,7 +334,7 @@ priv fn dispatch(args: Vec<str>)
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         print_usage()
     } else if cmd == "--version" || cmd == "-V" {
-        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("zuko ${VERSION}\n").view_of())
+        write_stdout_line("zuko ${VERSION}\n")?
     } else if cmd == "host" {
         cmd_host(args)?
     } else if cmd == "connect" {
@@ -329,7 +349,7 @@ priv fn dispatch(args: Vec<str>)
     } else if cmd == "send" {
         cmd_send(args)?
     } else if cmd == "ls" {
-        cmd_ls(args)
+        cmd_ls(args)?
     } else if cmd == "rm" {
         cmd_rm(args)?
     } else if cmd == "reset" {

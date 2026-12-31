@@ -202,7 +202,7 @@ priv fn replace_tls_state(mut slot: ConnTls, move next: ConnTls) {
 priv fn replace_upstream(mut slot: Option<std.os.Fd>, move next: Option<std.os.Fd>) needs { std.sys.Net } {
     let old = std.mem.replace(mut slot, move next)
     match move old {
-        .Some(fd) => { let _ = try std.sys.Net.close(move fd) },
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => (),
     }
 }
@@ -211,7 +211,7 @@ priv fn close_bridge_conn(move c: BridgeConn) needs { std.sys.Net } {
     let BridgeConn { tls_state, upstream, .. } = c
     close_tls_state(move tls_state)
     match move upstream {
-        .Some(fd) => { let _ = try std.sys.Net.close(move fd) },
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => (),
     }
 }
@@ -255,6 +255,9 @@ pub fn run_bridge_session(
     stop: std.tasks.CancelToken,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls }
   fails { TunnelError } {
+    if !validate_route_name(route_name) {
+        fail TunnelError.InvalidName { why: "invalid OpenTunnel route name '${route_name}'" }
+    }
     let tls_srv = build_tls_server(identity, route_name)?
     defer tls_srv.close()
 
@@ -319,7 +322,7 @@ pub fn run_bridge_session(
         let cur_ms = now_ms()
         let io_deadline = http.read_deadline(std.sys.Clock.now(), 5_000u64)
         if cur_ms >= last_ping_ms + heartbeat_ms {
-            ws.send_text(encode_ping(cur_ms), io_deadline) catch { _ => break }
+            if (try ws.send_text(encode_ping(cur_ms), io_deadline)) is .Err(_) { break }
             last_ping_ms = cur_ms
         }
 
@@ -338,7 +341,10 @@ pub fn run_bridge_session(
                     ev_count += 1u64
                     match move ev {
                         http.WsEvent.Message(http.WsMessage.Text(txt)) => {
-                            let ctrl = decode_server_control(txt) catch { _ => ServerControl.Unknown { kind: "" } }
+                            let ctrl = match try decode_server_control(txt) {
+                                .Ok(c) => c,
+                                .Err(_) => ServerControl.Unknown { kind: "" },
+                            }
                             match move ctrl {
                                 ServerControl.Open { conn, sni, .. } => {
                                     let matched = resolve_route_for_sni(sni, identity.hostname)
@@ -347,9 +353,9 @@ pub fn run_bridge_session(
                                         .None => false,
                                     }
                                     if !ok_route {
-                                        let _ = try ws.send_text(encode_reset(conn, "unknown_route"), io_deadline)
+                                        if (try ws.send_text(encode_reset(conn, "unknown_route"), io_deadline)) is .Err(_) { stop_bridge = true }
                                     } else if conns.len() >= 64u64 {
-                                        let _ = try ws.send_text(encode_reset(conn, "too_many_connections"), io_deadline)
+                                        if (try ws.send_text(encode_reset(conn, "too_many_connections"), io_deadline)) is .Err(_) { stop_bridge = true }
                                     } else {
                                         let seed = random_seed32()?
                                         let hs = tls_srv.handshake(seed)
@@ -366,7 +372,7 @@ pub fn run_bridge_session(
                                     }
                                 },
                                 ServerControl.Ping { time_sent } => {
-                                    let _ = try ws.send_text(encode_pong(time_sent), io_deadline)
+                                    if (try ws.send_text(encode_pong(time_sent), io_deadline)) is .Err(_) { stop_bridge = true }
                                 },
                                 ServerControl.Drain { .. } => { stop_bridge = true },
                                 ServerControl.End { conn } => {
@@ -396,7 +402,7 @@ pub fn run_bridge_session(
                             }
                         },
                         http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
-                            let cid = decode_data_frame_id(bin.view_of()) catch { _ => continue }
+                            let .Ok(cid) = try decode_data_frame_id(bin.view_of()) else { continue }
                             let payload = bin.view_of()[4u64..bin.len()]
                             for i in 0u64..conns.len() {
                                 if conns[i].id == cid {
@@ -438,8 +444,12 @@ pub fn run_bridge_session(
                                 let dial = try std.sys.Net.connect(target_addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
                                 match move dial {
                                     .Ok(fd) => {
-                                        let _ = try std.sys.Net.set_nonblocking(fd, true)
-                                        replace_upstream(mut conns[i].upstream, .Some(move fd))
+                                        if (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(()) {
+                                            replace_upstream(mut conns[i].upstream, .Some(move fd))
+                                        } else {
+                                            std.sys.Net.close_quiet(move fd)
+                                            drop_conn = true
+                                        }
                                     },
                                     .Err(_) => {
                                         drop_conn = true
@@ -539,19 +549,20 @@ pub fn run_bridge_session(
             }
 
             let clean_close: bool = false
+            let bridge_broken: bool = false
             if conns[i].local_eof {
-                let _ = try ws.send_text(encode_end(cid), io_deadline)
+                if (try ws.send_text(encode_end(cid), io_deadline)) is .Err(_) { bridge_broken = true }
                 clean_close = true
                 drop_conn = true
             } else if conns[i].peer_eof && conns[i].tx_plain.is_empty() && conns[i].tx_cipher.is_empty() {
-                let _ = try ws.send_text(encode_end(cid), io_deadline)
+                if (try ws.send_text(encode_end(cid), io_deadline)) is .Err(_) { bridge_broken = true }
                 clean_close = true
                 drop_conn = true
             }
 
             if drop_conn {
-                if !clean_close {
-                    let _ = try ws.send_text(encode_reset(cid, "upstream_io_error"), io_deadline)
+                if !clean_close && !bridge_broken {
+                    if (try ws.send_text(encode_reset(cid, "upstream_io_error"), io_deadline)) is .Err(_) { bridge_broken = true }
                 }
                 let last = conns.len() - 1u64
                 let last_item = conns.pop() catch { NotFound { .. } => break }
@@ -561,6 +572,7 @@ pub fn run_bridge_session(
                 } else {
                     close_bridge_conn(move last_item)
                 }
+                if bridge_broken { return }
             } else {
                 i += 1u64
             }
