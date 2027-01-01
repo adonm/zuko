@@ -1,30 +1,989 @@
-/// Placeholder desktop session matching target API (replaced by desktop agent).
+/// Live desktop sharing session manager for `zuko` over blooddesk-compatible tile frames.
+///
+/// Backends:
+/// - `gamescope`: Steam Game Mode capture via host `gst-launch-1.0 pipewiresrc target-object=gamescope`
+/// - `portal`: XDG desktop portal ScreenCast via a tiny host Python Gio bootstrap that execs
+///   `gst-launch-1.0 pipewiresrc fd=<fd> path=<node>` (no in-daemon GStreamer/PipeWire)
+/// - `x11`: `ffmpeg -f x11grab` raw RGBA stream
+/// - `test`: pure-Blood synthetic animated desktop canvas (always available, never hangs)
 namespace zuko
 
+priv const DT_MAX_TILE_PAYLOAD: u64 = 190_000u64
+
+priv const PORTAL_BOOTSTRAP_PY: str = """
+import os, sys
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+WIDTH = sys.argv[1]
+HEIGHT = sys.argv[2]
+RESTORE = sys.argv[4]
+
+def unwrap(v):
+    if isinstance(v, GLib.Variant):
+        return v.deep_unpack()
+    return v
+
+def main():
+    conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    sender = conn.get_unique_name().lstrip(":").replace(".", "_")
+    bus_name = "org.freedesktop.portal.Desktop"
+    obj_path = "/org/freedesktop/portal/desktop"
+    iface = "org.freedesktop.portal.ScreenCast"
+
+    def request(method, params, token):
+        req_path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token
+        box = {"code": 1, "res": {}}
+        loop = GLib.MainLoop()
+        def on_response(connection, sender_name, object_path, interface_name, signal_name, sig):
+            code, res = sig.unpack()
+            box["code"] = code
+            box["res"] = {k: unwrap(v) for k, v in res.items()}
+            loop.quit()
+        def on_timeout():
+            loop.quit()
+            return False
+        sub = conn.signal_subscribe(bus_name, "org.freedesktop.portal.Request", "Response", req_path, None, Gio.DBusSignalFlags.NONE, on_response)
+        timer = GLib.timeout_add(5000, on_timeout)
+        try:
+            conn.call_sync(bus_name, obj_path, iface, method, GLib.Variant.new_tuple(params), GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 3000, None)
+            loop.run()
+        finally:
+            conn.signal_unsubscribe(sub)
+            if timer:
+                GLib.source_remove(timer)
+        if box["code"] != 0:
+            raise RuntimeError("portal " + method + " declined code=" + str(box["code"]))
+        return box["res"]
+
+    token_base = "zuko_" + str(os.getpid())
+    res = request("CreateSession", [
+        GLib.Variant("a{sv}", {
+            "handle_token": GLib.Variant("s", token_base + "_c"),
+            "session_handle_token": GLib.Variant("s", token_base + "_s"),
+        })
+    ], token_base + "_c")
+    sess = str(unwrap(res.get("session_handle", "")))
+    if not sess:
+        raise RuntimeError("portal returned no session_handle")
+
+    opts = {
+        "handle_token": GLib.Variant("s", token_base + "_src"),
+        "types": GLib.Variant("u", 1),
+        "multiple": GLib.Variant("b", False),
+        "cursor_mode": GLib.Variant("u", 2),
+        "persist_mode": GLib.Variant("u", 2),
+    }
+    if RESTORE and os.path.exists(RESTORE):
+        try:
+            tok = open(RESTORE, "r").read().strip()
+            if tok:
+                opts["restore_token"] = GLib.Variant("s", tok)
+        except Exception:
+            pass
+    request("SelectSources", [
+        GLib.Variant("o", sess),
+        GLib.Variant("a{sv}", opts),
+    ], token_base + "_src")
+
+    start = request("Start", [
+        GLib.Variant("o", sess),
+        GLib.Variant("s", ""),
+        GLib.Variant("a{sv}", {"handle_token": GLib.Variant("s", token_base + "_st")}),
+    ], token_base + "_st")
+    rt = start.get("restore_token")
+    if rt and RESTORE:
+        try:
+            os.makedirs(os.path.dirname(RESTORE), exist_ok=True)
+            open(RESTORE, "w").write(str(rt))
+        except Exception:
+            pass
+    streams = start.get("streams", [])
+    if not streams:
+        raise RuntimeError("portal returned no streams")
+    node_id = int(streams[0][0])
+
+    fd_list = Gio.UnixFDList.new()
+    reply, out_fds = conn.call_with_unix_fd_list_sync(
+        bus_name, obj_path, iface, "OpenPipeWireRemote",
+        GLib.Variant.new_tuple([GLib.Variant("o", sess), GLib.Variant("a{sv}", {})]),
+        GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 3000, fd_list, None)
+    idx = reply.unpack()[0]
+    pw_fd = out_fds.get(idx)
+    os.set_inheritable(pw_fd, True)
+    argv = [
+        "gst-launch-1.0", "-q",
+        "pipewiresrc", "fd=" + str(pw_fd), "path=" + str(node_id), "do-timestamp=true", "!",
+        "videoconvert", "!", "videoscale", "!",
+        "video/x-raw,format=RGBA,width=" + WIDTH + ",height=" + HEIGHT, "!",
+        "fdsink", "fd=1", "sync=false",
+    ]
+    os.execvp("gst-launch-1.0", argv)
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write("portal bootstrap failed: " + str(exc))
+    sys.stderr.write(chr(10))
+    sys.exit(2)
+"""
+
+@derive(Copy, Eq, Show)
+priv enum DtBackend {
+    Test
+    Gamescope
+    Portal
+    X11
+}
+
+/// Linear desktop capture session; consume with `close_desktop_session`.
 pub linear struct DesktopSession {
-    started: bool,
+    backend: DtBackend,
     backend_name: str,
-    fps: u8,
     width: u16,
     height: u16,
+    fps: u8,
+    want_h264: bool,
+    in_container: bool,
+    encoder: TileEncoder,
+    frame: Vec<u8>,
+    rx_buf: std.bytes.Bytes,
+    tile_out: std.bytes.Bytes,
+    child: Option<std.sys.IoChild>,
+    has_frame: bool,
+    last_frame_ms: u64,
+    frame_index: u64,
+    force_keyframe: bool,
+    cursor_nx: u16,
+    cursor_ny: u16,
+    pending_move: bool,
+    pending_nx: u16,
+    pending_ny: u16,
+    last_move_ms: u64,
+    info_sent: bool,
+    last_info_backend: str,
 }
 
 pub fn start_desktop_session(backend_pref: str, max_w: u16, max_h: u16, fps: u8, want_h264: bool) -> DesktopSession
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let _ = backend_pref
-    let _ = want_h264
-    DesktopSession { started: true, backend_name: "test-pattern", fps: if fps == 0u8 { 20u8 } else { fps }, width: if max_w == 0u16 { 640u16 } else { max_w }, height: if max_h == 0u16 { 360u16 } else { max_h } }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let in_ctr = dt_in_container()
+    let w = dt_clamp_dim(max_w, 640u16)
+    let h = dt_clamp_dim(max_h, 360u16)
+    let f = if fps == 0u8 { 20u8 } else if fps > 60u8 { 60u8 } else { fps }
+    let pref = backend_pref.trim()
+    let chosen: DtBackend = if pref == "gamescope" || pref == "steam" {
+        .Gamescope
+    } else if pref == "portal" {
+        .Portal
+    } else if pref == "x11" {
+        .X11
+    } else if pref == "test" {
+        .Test
+    } else {
+        dt_choose_auto_backend(in_ctr)
+    }
+    let backend: DtBackend = .Test
+    let backend_name: str = "test-pattern"
+    let child: Option<std.sys.IoChild> = if chosen is .Test {
+        if pref != "test" && pref != "auto" && !pref.is_empty() {
+            backend_name = "test-pattern (fallback)"
+        }
+        Option.None
+    } else {
+        let spawned = dt_spawn_backend(chosen, in_ctr, w, h, f)
+        match move spawned {
+            .Some(ch) => {
+                backend = chosen
+                backend_name = dt_backend_label(chosen)
+                Option.Some(move ch)
+            }
+            .None => {
+                backend = .Test
+                backend_name = "test-pattern (fallback)"
+                Option.None
+            }
+        }
+    }
+    let frame_bytes = w.to_u64() * h.to_u64() * 4u64
+    let encoder = TileEncoder.new(w.to_u32(), h.to_u32())
+    encoder.set_mode(TileCodecMode.DeflateRaw)
+    DesktopSession {
+        backend
+        backend_name
+        width: w
+        height: h
+        fps: f
+        want_h264
+        in_container: in_ctr
+        encoder
+        frame: Vec.filled<u8>(frame_bytes, 0u8)
+        rx_buf: std.bytes.Bytes.with_capacity(frame_bytes * 2u64)
+        tile_out: std.bytes.Bytes.with_capacity(frame_bytes + 1024u64)
+        child: move child
+        has_frame: false
+        last_frame_ms: 0u64
+        frame_index: 0u64
+        force_keyframe: false
+        cursor_nx: 0u16
+        cursor_ny: 0u16
+        pending_move: false
+        pending_nx: 0u16
+        pending_ny: 0u16
+        last_move_ms: 0u64
+        info_sent: false
+        last_info_backend: ""
+    }
 }
 
-pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Net } {
-    let _ = now_ms
-    []
+pub fn desktop_backend_name(ds: DesktopSession) -> str {
+    ds.backend_name.clone()
 }
 
-pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { std.sys.Process, std.sys.Net } {
-    let _ = msg
+pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let msgs = Vec.new<Vec<u8>>()
+    if !ds.info_sent || ds.last_info_backend != ds.backend_name {
+        msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
+        ds.info_sent = true
+        ds.last_info_backend = ds.backend_name.clone()
+    }
+    dt_flush_pending_move(mut ds, now_ms)
+    match ds.backend {
+        .Test => dt_poll_test(mut ds, now_ms, mut msgs),
+        .Gamescope => dt_poll_capture(mut ds, now_ms, mut msgs),
+        .Portal => dt_poll_capture(mut ds, now_ms, mut msgs),
+        .X11 => dt_poll_capture(mut ds, now_ms, mut msgs),
+    }
+    msgs
+}
+
+pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    match msg {
+        .Attach { .. } => (),
+        .Unknown { .. } => (),
+        .Keyframe => {
+            ds.force_keyframe = true
+        }
+        .PointerMove { nx, ny } => {
+            ds.cursor_nx = nx
+            ds.cursor_ny = ny
+            ds.pending_nx = nx
+            ds.pending_ny = ny
+            ds.pending_move = true
+            dt_flush_pending_move(mut ds, now_ms)
+        }
+        .PointerButton { nx, ny, button, pressed } => {
+            ds.cursor_nx = nx
+            ds.cursor_ny = ny
+            ds.pending_nx = nx
+            ds.pending_ny = ny
+            ds.pending_move = false
+            dt_inject_move(ds, nx, ny)
+            dt_inject_button(ds, button, pressed)
+        }
+        .PointerScroll { dy, .. } => {
+            dt_inject_scroll(ds, dy)
+        }
+        .Key { keysym, pressed } => {
+            dt_inject_key(ds, keysym, pressed)
+        }
+    }
 }
 
 pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process, std.sys.Net } {
-    let _ = ds
+    let DesktopSession { child, .. } = move ds
+    dt_drop_opt_child(move child)
+}
+
+// --- Backend selection and process spawning ---
+
+priv fn dt_in_container() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/run/.containerenv") catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dt_clamp_dim(v: u16, fallback: u16) -> u16 {
+    if v == 0u16 {
+        fallback
+    } else if v < 16u16 {
+        16u16
+    } else if v > 1920u16 {
+        1920u16
+    } else {
+        v
+    }
+}
+
+priv fn dt_backend_label(b: DtBackend) -> str {
+    match b {
+        .Test => "test-pattern"
+        .Gamescope => "gamescope"
+        .Portal => "portal"
+        .X11 => "x11"
+    }
+}
+
+priv fn dt_cmd_wrapped(program: str, args: Vec<str>, in_ctr: bool) -> std.sys.Command {
+    let cmd = std.sys.command(if in_ctr { "host-spawn" } else { program })
+    if in_ctr {
+        cmd.args.push("-no-pty")
+        cmd.args.push(program.clone())
+    }
+    for i: u64 in 0u64..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    cmd
+}
+
+priv fn dt_probe(program: str, args: Vec<str>, in_ctr: bool, timeout_ns: u64) -> (bool, str) needs { std.sys.Process } {
+    let cmd = dt_cmd_wrapped(program, args, in_ctr)
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = timeout_ns
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "") }
+    let ok = match res.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    (ok, res.stdout.clone())
+}
+
+priv fn dt_has_gamescope(in_ctr: bool) -> bool needs { std.sys.Process } {
+    let pw_args: Vec<str> = ["list-objects", "Node"]
+    let (ok_pw, out) = dt_probe("pw-cli", pw_args, in_ctr, 1_500_000_000u64)
+    if !ok_pw || !out.contains("node.name = \"gamescope\"") {
+        return false
+    }
+    let gst_args: Vec<str> = ["--version"]
+    let (ok_gst, _) = dt_probe("gst-launch-1.0", gst_args, in_ctr, 1_000_000_000u64)
+    ok_gst
+}
+
+priv fn dt_has_portal(in_ctr: bool) -> bool needs { std.sys.Process } {
+    let bus_args: Vec<str> = ["--user", "introspect", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"]
+    let (ok, out) = dt_probe("busctl", bus_args, in_ctr, 1_500_000_000u64)
+    if !ok || !out.contains("org.freedesktop.portal.ScreenCast") {
+        return false
+    }
+    let py_args: Vec<str> = ["-c", "import gi"]
+    let (ok_py, _) = dt_probe("python3", py_args, in_ctr, 1_500_000_000u64)
+    ok_py
+}
+
+priv fn dt_has_x11(in_ctr: bool) -> bool needs { std.sys.Process, std.sys.Env } {
+    let dpy = std.sys.Env.var_non_empty("DISPLAY") ?? ""
+    if dpy.is_empty() {
+        return false
+    }
+    let ff_args: Vec<str> = ["-version"]
+    let (ok_ff, _) = dt_probe("ffmpeg", ff_args, in_ctr, 1_500_000_000u64)
+    ok_ff
+}
+
+priv fn dt_choose_auto_backend(in_ctr: bool) -> DtBackend
+    needs { std.sys.Process, std.sys.Env } {
+    if dt_has_gamescope(in_ctr) { return .Gamescope }
+    if dt_has_portal(in_ctr) { return .Portal }
+    if dt_has_x11(in_ctr) { return .X11 }
+    .Test
+}
+
+priv fn dt_spawn_stream(cmd: std.sys.Command) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return Option.None }
+    Option.Some(move child)
+}
+
+priv fn dt_spawn_backend(backend: DtBackend, in_ctr: bool, w: u16, h: u16, fps: u8) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Env } {
+    match backend {
+        .Test => Option.None,
+        .Gamescope => dt_spawn_gamescope(in_ctr, w, h),
+        .Portal => dt_spawn_portal(in_ctr, w, h),
+        .X11 => dt_spawn_x11(in_ctr, w, h, fps),
+    }
+}
+
+priv fn dt_spawn_gamescope(in_ctr: bool, w: u16, h: u16) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-q",
+        "pipewiresrc", "target-object=gamescope", "do-timestamp=true", "!",
+        "video/x-raw,format=BGRx", "!",
+        "videoconvert", "!",
+        "videoscale", "!",
+        "video/x-raw,format=RGBA,width=${w},height=${h}", "!",
+        "fdsink", "fd=1", "sync=false",
+    ]
+    dt_spawn_stream(dt_cmd_wrapped("gst-launch-1.0", args, in_ctr))
+}
+
+priv fn dt_spawn_portal(in_ctr: bool, w: u16, h: u16) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    let restore = std.path.join(config_dir(), "portal_restore_token")
+    let args: Vec<str> = [
+        "-u", "-c", PORTAL_BOOTSTRAP_PY.clone(),
+        "${w}", "${h}", "1", restore,
+    ]
+    dt_spawn_stream(dt_cmd_wrapped("python3", args, in_ctr))
+}
+
+priv fn dt_spawn_x11(in_ctr: bool, w: u16, h: u16, fps: u8) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Env } {
+    let dpy = std.sys.Env.var_non_empty("DISPLAY") ?? ":0"
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "x11grab", "-framerate", "${fps}",
+        "-video_size", "${w}x${h}", "-i", dpy,
+        "-vf", "scale=${w}:${h}",
+        "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+    ]
+    dt_spawn_stream(dt_cmd_wrapped("ffmpeg", args, in_ctr))
+}
+
+priv fn dt_close_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    ch.close_stdin()
+    let _waited: Option<std.sys.Exit> = try { ch.wait_within(120_000_000u64)? } catch { std.sys.IoError { .. } => Option.None }
+    ch.abort()
+}
+
+priv fn dt_drop_opt_child(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move c {
+        .Some(ch) => dt_close_child(move ch),
+        .None => (),
+    }
+}
+
+// --- Polling capture and synthetic test frames ---
+
+priv fn dt_frame_interval_ms(fps: u8) -> u64 {
+    let f = if fps == 0u8 { 20u8 } else { fps }
+    let ms = 1000u64 / f.to_u64()
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn dt_poll_test(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) {
+    let interval = dt_frame_interval_ms(ds.fps)
+    let due = !ds.has_frame || now_ms >= ds.last_frame_ms + interval
+    if !due { return }
+    let tick = ds.frame_index
+    ds.frame_index += 1u64
+    ds.last_frame_ms = now_ms
+    ds.has_frame = true
+    dt_render_test_frame(mut ds, tick)
+    let force = ds.force_keyframe
+    ds.force_keyframe = false
+    dt_encode_frame_into_msgs(mut ds, force, mut msgs)
+}
+
+priv fn dt_poll_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) needs { std.sys.Process } {
+    let child_opt = std.mem.take(mut ds.child)
+    match move child_opt {
+        .None => {
+            dt_switch_to_test_fallback(mut ds, now_ms, mut msgs)
+        }
+        .Some(ch) => {
+            let eof = false
+            let reads: u64 = 0u64
+            while reads < 8u64 {
+                let rr = try ch.read_stdout_within(mut ds.rx_buf, 0u64)
+                match rr {
+                    .Ok { value: n } => {
+                        if n == 0u64 {
+                            eof = true
+                            break
+                        }
+                    }
+                    .Err { error: err } => {
+                        match err {
+                            std.sys.IoError { kind, .. } => {
+                                if kind is .TimedOut || kind is .WouldBlock {
+                                    break
+                                }
+                                if kind is .Other { code } {
+                                    if code == std.os.EINTR { continue }
+                                }
+                                eof = true
+                                break
+                            }
+                        }
+                    }
+                }
+                reads += 1u64
+            }
+            let wait_ex: Option<std.sys.Exit> = match try ch.try_wait() {
+                .Ok { value: v } => v,
+                .Err { error: _ } => Option.None,
+            }
+            let exited = eof || wait_ex is .Some(_)
+            if exited {
+                dt_close_child(move ch)
+                dt_switch_to_test_fallback(mut ds, now_ms, mut msgs)
+                return
+            }
+            let frame_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
+            if frame_bytes > 0u64 && ds.rx_buf.len() >= frame_bytes {
+                let complete = ds.rx_buf.len() / frame_bytes
+                let interval = dt_frame_interval_ms(ds.fps)
+                let due = !ds.has_frame || now_ms >= ds.last_frame_ms + interval
+                if due {
+                    if complete > 1u64 {
+                        consume_bytes(mut ds.rx_buf, (complete - 1u64) * frame_bytes)
+                    }
+                    let src = ds.rx_buf.view_of()
+                    dt_load_frame(src[0u64..frame_bytes], mut ds.frame)
+                    consume_bytes(mut ds.rx_buf, frame_bytes)
+                    ds.last_frame_ms = now_ms
+                    ds.has_frame = true
+                    ds.frame_index += 1u64
+                    let force = ds.force_keyframe
+                    ds.force_keyframe = false
+                    dt_encode_frame_into_msgs(mut ds, force, mut msgs)
+                } else {
+                    consume_bytes(mut ds.rx_buf, complete * frame_bytes)
+                }
+            }
+            let old = std.mem.replace(mut ds.child, Option.Some(move ch))
+            dt_drop_opt_child(move old)
+        }
+    }
+}
+
+priv fn dt_switch_to_test_fallback(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) {
+    ds.backend = .Test
+    ds.backend_name = "test-pattern (fallback)"
+    ds.rx_buf.clear()
+    ds.encoder.force_keyframe()
+    msgs.push(encode_desktop_status(1u8, "capture backend ended; using test pattern"))
+    if ds.last_info_backend != ds.backend_name {
+        msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
+        ds.last_info_backend = ds.backend_name.clone()
+        ds.info_sent = true
+    }
+    dt_poll_test(mut ds, now_ms, mut msgs)
+}
+
+priv fn dt_encode_frame_into_msgs(mut ds: DesktopSession, force_key: bool, mut msgs: Vec<Vec<u8>>) {
+    let expected = ds.width.to_u64() * ds.height.to_u64() * 4u64
+    if ds.frame.len() != expected {
+        return
+    }
+    ds.tile_out.clear()
+    let stats = ds.encoder.encode_frame(ds.frame.view_of(), force_key, mut ds.tile_out) catch {
+        TileError.BufferSizeMismatch { .. } => return,
+        TileError.InvalidDimensions => return,
+        TileError.UnknownEncoding { .. } => return,
+    }
+    if stats.dirty_tiles == 0u32 {
+        return
+    }
+    dt_split_and_push(ds.tile_out.view_of(), mut msgs)
+}
+
+priv fn dt_read_u16_le(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn dt_read_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn dt_split_and_push(payload: [u8], mut msgs: Vec<Vec<u8>>) {
+    if payload.len < 8u64 { return }
+    let w = dt_read_u16_le(payload, 0u64)
+    let h = dt_read_u16_le(payload, 2u64)
+    let flags = payload[4u64]
+    let tile_size = payload[5u64]
+    let dirty = dt_read_u16_le(payload, 6u64).to_u64()
+    if dirty == 0u64 { return }
+    let pos: u64 = 8u64
+    let chunk_start: u64 = 8u64
+    let chunk_count: u64 = 0u64
+    let seen: u64 = 0u64
+    while pos + 14u64 <= payload.len && seen < dirty {
+        let dlen = dt_read_u32_le(payload, pos + 10u64).to_u64()
+        let rec_end = pos + 14u64 + dlen
+        if rec_end > payload.len { break }
+        if chunk_count > 0u64 && (rec_end - chunk_start) > DT_MAX_TILE_PAYLOAD {
+            dt_flush_tile_chunk(payload, chunk_start, pos, chunk_count, w, h, flags, tile_size, mut msgs)
+            chunk_start = pos
+            chunk_count = 0u64
+        }
+        pos = rec_end
+        chunk_count += 1u64
+        seen += 1u64
+    }
+    if chunk_count > 0u64 {
+        dt_flush_tile_chunk(payload, chunk_start, pos, chunk_count, w, h, flags, tile_size, mut msgs)
+    }
+}
+
+priv fn dt_flush_tile_chunk(
+    payload: [u8],
+    start: u64,
+    end: u64,
+    count: u64,
+    w: u16,
+    h: u16,
+    flags: u8,
+    tile_size: u8,
+    mut msgs: Vec<Vec<u8>>,
+) {
+    let b = std.bytes.Bytes.with_capacity(9u64 + (end - start))
+    b.push_byte(DTAG_TILES)
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.push_byte(flags)
+    b.push_byte(tile_size)
+    b.push_u16_le(count.to_u16())
+    b.push_bytes(payload[start..end])
+    msgs.push(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn dt_load_frame(src: [u8], mut dst: Vec<u8>) {
+    let n = dst.len()
+    let out = dst.items.slice_mut(0u64, n)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u32x8.load(src, i)
+        std.simd.u32x8.store(v, mut out, i)
+        i += 32u64
+    }
+    while i < n {
+        out[i] = src[i]
+        i += 1u64
+    }
+    let p: u64 = 3u64
+    while p < n {
+        out[p] = 255u8
+        p += 4u64
+    }
+}
+
+// --- Pure-Blood synthetic test desktop ---
+
+priv fn dt_rgba(r: u32, g: u32, b: u32) -> u32 {
+    (r & 0xFFu32) | ((g & 0xFFu32) << 8u32) | ((b & 0xFFu32) << 16u32) | 0xFF000000u32
+}
+
+priv fn dt_band_color(band: u64) -> u32 {
+    match band % 5u64 {
+        0u64 => dt_rgba(20u32, 32u32, 60u32),
+        1u64 => dt_rgba(48u32, 28u32, 84u32),
+        2u64 => dt_rgba(18u32, 74u32, 86u32),
+        3u64 => dt_rgba(32u32, 72u32, 48u32),
+        _ => dt_rgba(92u32, 34u32, 50u32),
+    }
+}
+
+priv fn dt_fill_rect(
+    mut frame: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    rw: u64,
+    rh: u64,
+    px: u32,
+) {
+    if x0 >= w || y0 >= h || rw == 0u64 || rh == 0u64 { return }
+    let x1 = if x0 + rw > w { w } else { x0 + rw }
+    let y1 = if y0 + rh > h { h } else { y0 + rh }
+    let row_bytes = (x1 - x0) * 4u64
+    let v = std.simd.u32x8.splat(px)
+    for y in y0..y1 {
+        let base = (y * w + x0) * 4u64
+        let row = frame.items.slice_mut(base, base + row_bytes)
+        let i: u64 = 0u64
+        while i + 32u64 <= row_bytes {
+            std.simd.u32x8.store(v, mut row, i)
+            i += 32u64
+        }
+        while i < row_bytes {
+            std.bytes.store_u32_le_slice(mut row, i, px)
+            i += 4u64
+        }
+    }
+}
+
+priv fn dt_render_test_frame(mut ds: DesktopSession, tick: u64) {
+    let w = ds.width.to_u64()
+    let h = ds.height.to_u64()
+    if w == 0u64 || h == 0u64 { return }
+    let stride = w * 4u64
+    let band_w: u64 = 80u64
+    let shift = (tick * 16u64) % (band_w * 5u64)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * stride
+        let row = ds.frame.items.slice_mut(base, base + stride)
+        let x: u64 = 0u64
+        while x < w {
+            let sx = x + shift
+            let band = (sx / band_w) % 5u64
+            let px = dt_band_color(band)
+            let v = std.simd.u32x8.splat(px)
+            let next_edge = (sx / band_w + 1u64) * band_w
+            let run_end = if next_edge > shift + w { w } else { next_edge - shift }
+            let xx: u64 = x
+            while xx + 8u64 <= run_end {
+                std.simd.u32x8.store(v, mut row, xx * 4u64)
+                xx += 8u64
+            }
+            while xx < run_end {
+                std.bytes.store_u32_le_slice(mut row, xx * 4u64, px)
+                xx += 1u64
+            }
+            x = if run_end > x { run_end } else { x + 1u64 }
+        }
+        y += 1u64
+    }
+    let bar_h = if h > 28u64 { 28u64 } else { h }
+    dt_fill_rect(mut ds.frame, w, h, 0u64, 0u64, w, bar_h, dt_rgba(10u32, 14u32, 24u32))
+    let box_w = if w > 120u64 { 96u64 } else if w > 8u64 { w / 3u64 } else { 1u64 }
+    let box_h = if h > 90u64 { 64u64 } else if h > 8u64 { h / 3u64 } else { 1u64 }
+    let bx = if w > box_w { (tick * 22u64) % (w - box_w) } else { 0u64 }
+    let by = if h > box_h { (tick * 13u64) % (h - box_h) } else { 0u64 }
+    let box_px = if (tick % 2u64) == 0u64 { dt_rgba(240u32, 150u32, 40u32) } else { dt_rgba(60u32, 190u32, 240u32) }
+    dt_fill_rect(mut ds.frame, w, h, bx, by, box_w, box_h, box_px)
+    let cx = dt_scale_coord(ds.cursor_nx, w)
+    let cy = dt_scale_coord(ds.cursor_ny, h)
+    let csize = if w > 16u64 && h > 16u64 { 10u64 } else { 1u64 }
+    dt_fill_rect(mut ds.frame, w, h, cx, cy, csize, csize, dt_rgba(255u32, 255u32, 255u32))
+}
+
+// --- Input injection ---
+
+priv fn dt_scale_coord(nx: u16, dim: u64) -> u64 {
+    if dim <= 1u64 { 0u64 } else { (nx.to_u64() * (dim - 1u64)) / 65535u64 }
+}
+
+priv fn dt_run_input(program: str, args: Vec<str>, in_ctr: bool, timeout_ns: u64) needs { std.sys.Process } {
+    let cmd = dt_cmd_wrapped(program, args, in_ctr)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = timeout_ns
+    let _out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn dt_flush_pending_move(mut ds: DesktopSession, now_ms: u64) needs { std.sys.Process } {
+    if !ds.pending_move { return }
+    if now_ms < ds.last_move_ms + 33u64 { return }
+    ds.pending_move = false
+    ds.last_move_ms = now_ms
+    dt_inject_move(ds, ds.pending_nx, ds.pending_ny)
+}
+
+priv fn dt_inject_move(ds: DesktopSession, nx: u16, ny: u16) needs { std.sys.Process } {
+    if ds.backend is .Test { return }
+    let px = dt_scale_coord(nx, ds.width.to_u64())
+    let py = dt_scale_coord(ny, ds.height.to_u64())
+    if ds.backend is .X11 {
+        let args: Vec<str> = ["mousemove", "${px}", "${py}"]
+        dt_run_input("xdotool", args, ds.in_container, 350_000_000u64)
+    } else {
+        let args: Vec<str> = ["mousemove", "--absolute", "${px}", "${py}"]
+        dt_run_input("ydotool", args, ds.in_container, 350_000_000u64)
+    }
+}
+
+priv fn dt_ydotool_button_code(button: u8, pressed: bool) -> str {
+    if button == 0u8 {
+        if pressed { "0x40" } else { "0x80" }
+    } else if button == 1u8 {
+        if pressed { "0x42" } else { "0x82" }
+    } else if button == 2u8 {
+        if pressed { "0x41" } else { "0x81" }
+    } else {
+        ""
+    }
+}
+
+priv fn dt_inject_button(ds: DesktopSession, button: u8, pressed: bool) needs { std.sys.Process } {
+    if ds.backend is .Test { return }
+    if ds.backend is .X11 {
+        let num = if button == 1u8 { "2" } else if button == 2u8 { "3" } else { "1" }
+        let verb = if pressed { "mousedown" } else { "mouseup" }
+        let args: Vec<str> = [verb.clone(), num.clone()]
+        dt_run_input("xdotool", args, ds.in_container, 350_000_000u64)
+    } else {
+        let code = dt_ydotool_button_code(button, pressed)
+        if code.is_empty() { return }
+        let args: Vec<str> = ["click", code]
+        dt_run_input("ydotool", args, ds.in_container, 350_000_000u64)
+    }
+}
+
+priv fn dt_inject_scroll(ds: DesktopSession, dy: i16) needs { std.sys.Process } {
+    if ds.backend is .Test || dy == 0i16 { return }
+    let mag = if dy < 0i16 { -dy } else { dy }
+    let count = if mag > 5i16 { 5i16 } else if mag < 1i16 { 1i16 } else { mag }
+    let btn = if dy > 0i16 { "5" } else { "4" }
+    let args: Vec<str> = ["click", "--repeat", "${count}", btn]
+    dt_run_input("xdotool", args, ds.in_container, 350_000_000u64)
+}
+
+priv fn dt_alpha_keycode(k: u32) -> u16 {
+    match k {
+        0x61u32 => 30u16,
+        0x62u32 => 48u16,
+        0x63u32 => 46u16,
+        0x64u32 => 32u16,
+        0x65u32 => 18u16,
+        0x66u32 => 33u16,
+        0x67u32 => 34u16,
+        0x68u32 => 35u16,
+        0x69u32 => 23u16,
+        0x6Au32 => 36u16,
+        0x6Bu32 => 37u16,
+        0x6Cu32 => 38u16,
+        0x6Du32 => 50u16,
+        0x6Eu32 => 49u16,
+        0x6Fu32 => 24u16,
+        0x70u32 => 25u16,
+        0x71u32 => 16u16,
+        0x72u32 => 19u16,
+        0x73u32 => 31u16,
+        0x74u32 => 20u16,
+        0x75u32 => 22u16,
+        0x76u32 => 47u16,
+        0x77u32 => 17u16,
+        0x78u32 => 45u16,
+        0x79u32 => 21u16,
+        0x7Au32 => 44u16,
+        _ => 0u16,
+    }
+}
+
+priv fn dt_keysym_code(sym: u32) -> u16 {
+    match sym {
+        0xff1bu32 => return 1u16,
+        0xff08u32 => return 14u16,
+        0xff09u32 => return 15u16,
+        0xff0du32 => return 28u16,
+        0x0020u32 => return 57u16,
+        0xff50u32 => return 102u16,
+        0xff52u32 => return 103u16,
+        0xff55u32 => return 104u16,
+        0xff51u32 => return 105u16,
+        0xff53u32 => return 106u16,
+        0xff57u32 => return 107u16,
+        0xff54u32 => return 108u16,
+        0xff56u32 => return 109u16,
+        0xff63u32 => return 110u16,
+        0xffffu32 => return 111u16,
+        0xffe1u32 => return 42u16,
+        0xffe2u32 => return 54u16,
+        0xffe3u32 => return 29u16,
+        0xffe4u32 => return 97u16,
+        0xffe9u32 => return 56u16,
+        0xffeau32 => return 100u16,
+        0xffebu32 => return 125u16,
+        0xffbeu32 => return 59u16,
+        0xffbfu32 => return 60u16,
+        0xffc0u32 => return 61u16,
+        0xffc1u32 => return 62u16,
+        0xffc2u32 => return 63u16,
+        0xffc3u32 => return 64u16,
+        0xffc4u32 => return 65u16,
+        0xffc5u32 => return 66u16,
+        0xffc6u32 => return 67u16,
+        0xffc7u32 => return 68u16,
+        0xffc8u32 => return 87u16,
+        0xffc9u32 => return 88u16,
+        0x002du32 => return 12u16,
+        0x003du32 => return 13u16,
+        0x005bu32 => return 26u16,
+        0x005du32 => return 27u16,
+        0x003bu32 => return 39u16,
+        0x0027u32 => return 40u16,
+        0x0060u32 => return 41u16,
+        0x005cu32 => return 43u16,
+        0x002cu32 => return 51u16,
+        0x002eu32 => return 52u16,
+        0x002fu32 => return 53u16,
+        _ => (),
+    }
+    if sym >= 0x0031u32 && sym <= 0x0039u32 {
+        return (2u16 + (sym - 0x0031u32).to_u16())
+    }
+    if sym == 0x0030u32 { return 11u16 }
+    let k = if sym >= 0x0041u32 && sym <= 0x005Au32 { sym + 32u32 } else { sym }
+    if k >= 0x0061u32 && k <= 0x007Au32 {
+        return dt_alpha_keycode(k)
+    }
+    0u16
+}
+
+priv const DT_ASCII_NAMES: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+priv fn dt_keysym_name(sym: u32) -> str {
+    match sym {
+        0xff1bu32 => return "Escape",
+        0xff08u32 => return "BackSpace",
+        0xff09u32 => return "Tab",
+        0xff0du32 => return "Return",
+        0x0020u32 => return "space",
+        0xff50u32 => return "Home",
+        0xff52u32 => return "Up",
+        0xff55u32 => return "Page_Up",
+        0xff51u32 => return "Left",
+        0xff53u32 => return "Right",
+        0xff57u32 => return "End",
+        0xff54u32 => return "Down",
+        0xff56u32 => return "Page_Down",
+        0xff63u32 => return "Insert",
+        0xffffu32 => return "Delete",
+        0xffe1u32 => return "Shift_L",
+        0xffe2u32 => return "Shift_R",
+        0xffe3u32 => return "Control_L",
+        0xffe4u32 => return "Control_R",
+        0xffe9u32 => return "Alt_L",
+        0xffeau32 => return "Alt_R",
+        0xffebu32 => return "Super_L",
+        0xffbeu32 => return "F1",
+        0xffbfu32 => return "F2",
+        0xffc0u32 => return "F3",
+        0xffc1u32 => return "F4",
+        0xffc2u32 => return "F5",
+        0xffc3u32 => return "F6",
+        0xffc4u32 => return "F7",
+        0xffc5u32 => return "F8",
+        0xffc6u32 => return "F9",
+        0xffc7u32 => return "F10",
+        0xffc8u32 => return "F11",
+        0xffc9u32 => return "F12",
+        _ => (),
+    }
+    if sym >= 0x0020u32 && sym <= 0x007eu32 {
+        let i = (sym - 0x0020u32).to_u64()
+        return DT_ASCII_NAMES[i..i + 1u64].clone()
+    }
+    ""
+}
+
+priv fn dt_inject_key(ds: DesktopSession, keysym: u32, pressed: bool) needs { std.sys.Process } {
+    if ds.backend is .Test { return }
+    if ds.backend is .X11 {
+        let name = dt_keysym_name(keysym)
+        if name.is_empty() { return }
+        let verb = if pressed { "keydown" } else { "keyup" }
+        let args: Vec<str> = [verb, name]
+        dt_run_input("xdotool", args, ds.in_container, 350_000_000u64)
+    } else {
+        let code = dt_keysym_code(keysym)
+        if code == 0u16 { return }
+        let spec = if pressed { "${code}:1" } else { "${code}:0" }
+        let args: Vec<str> = ["key", spec]
+        dt_run_input("ydotool", args, ds.in_container, 350_000_000u64)
+    }
 }
