@@ -1,5 +1,359 @@
+/// `zuko`: private remote terminals and on-demand desktop sharing over Blood P2P.
 namespace zuko
 
-fn main() -> u8 {
-    0u8
+@derive(cli.Command)
+@cli.Command(
+    name: "zuko",
+    about: "Private remote terminals and on-demand desktop sharing over Blood P2P",
+    version: "zuko 0.3.0",
+    after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko share --count 1 --timeout 300",
+)
+pub enum Cli {
+    @cli.Command(root: true, help: "Pick a saved host interactively, or list saved hosts")
+    Home,
+    @cli.Command(help: "Connect to a saved host by name")
+    Connect {
+        @cli.Command(positional: true, help: "Saved host name")
+        name: str,
+    },
+    @cli.Command(alias: "claim", help: "Pair with a host using a pairing code or URL")
+    Pair {
+        @cli.Command(positional: true, help: "Pairing code or URL")
+        input: str,
+        @cli.Command(short: "a", long: "as", alias: "label", help: "Save the host under NAME")
+        as_name: str = "",
+        @cli.Command(long: "url", help: "Relay URL override")
+        url: str = "",
+        @cli.Command(long: "no-connect", help: "Save the host without connecting")
+        no_connect: bool = false,
+    },
+    @cli.Command(help: "Serve terminals and desktop sharing")
+    Host {
+        @cli.Command(long: "local", help: "Only listen on loopback (no relay)")
+        local: bool = false,
+        @cli.Command(long: "port", help: "Local port (0 disables the LAN PWA server)")
+        port: u16 = 7654u16,
+        @cli.Command(long: "relay", help: "Relay URL override")
+        relay: str = "",
+        @cli.Command(long: "shell", help: "Shell binary (default: environment SHELL or /bin/bash)")
+        shell: str = "",
+        @cli.Command(long: "shell-args", help: "Repeatable shell arguments")
+        shell_args: Vec<str>,
+        @cli.Command(long: "cwd", help: "Initial working directory for spawned shells")
+        cwd: str = "",
+        @cli.Command(long: "label", help: "Host display label")
+        label: str = "",
+        @cli.Command(long: "desktop-backend", help: "Desktop backend: auto, gamescope, portal, x11 or test")
+        desktop_backend: str = "auto",
+        @cli.Command(long: "desktop-fps", help: "Desktop target frame rate (1..30)")
+        desktop_fps: u8 = 20u8,
+        @cli.Command(long: "web-dir", help: "Directory holding PWA assets")
+        web_dir: str = "",
+        @cli.Command(long: "turn", help: "TURN server URL")
+        turn_url: str = "",
+        @cli.Command(long: "turn-user", help: "TURN username")
+        turn_user: str = "",
+        @cli.Command(long: "turn-pass", help: "TURN password")
+        turn_pass: str = "",
+        @cli.Command(long: "view-only", help: "Serve read-only terminals")
+        view_only: bool = false,
+        @cli.Command(long: "no-desktop", help: "Disable desktop sharing")
+        no_desktop: bool = false,
+        @cli.Command(long: "ask", help: "Ask before each share/pair approval")
+        ask_approve: bool = false,
+    },
+    @cli.Command(help: "Generate one-time pairing code, URL and QR")
+    Share {
+        @cli.Command(long: "url", help: "PWA base URL override")
+        url: str = "",
+        @cli.Command(long: "count", help: "Number of pairing codes")
+        count: u64 = 1u64,
+        @cli.Command(long: "timeout", help: "Pairing expiry in seconds")
+        timeout_secs: u64 = 300u64,
+    },
+    @cli.Command(help: "Capture plain terminal screen from a host VT mirror")
+    Capture {
+        @cli.Command(positional: true, help: "Saved host name")
+        name: str,
+        @cli.Command(short: "n", long: "lines", help: "Lines to capture")
+        lines: u64 = 40u64,
+    },
+    @cli.Command(help: "Send text into the active remote PTY")
+    Send {
+        @cli.Command(positional: true, help: "Saved host name")
+        name: str,
+        @cli.Command(short: "e", long: "enter", help: "Append Enter (CR)")
+        enter: bool = false,
+        @cli.Command(long: "raw", help: "Send text without sanitizing")
+        raw: bool = false,
+        @cli.Command(positional: true, help: "Text to send")
+        texts: Vec<str>,
+    },
+    @cli.Command(help: "List saved hosts and authorized devices")
+    Ls {
+        @cli.Command(long: "saved-only", help: "Only list saved host names")
+        saved_only: bool = false,
+    },
+    @cli.Command(help: "Remove a saved host and/or authorized device")
+    Rm {
+        @cli.Command(positional: true, help: "Host or device name")
+        name: str,
+    },
+    @cli.Command(help: "Rotate host identity and clear saved hosts/devices")
+    Reset {
+        @cli.Command(short: "y", long: "yes", help: "Confirm destructive reset")
+        yes: bool = false,
+    },
+    @cli.Command(help: "Check configuration, identity and desktop tool availability")
+    Doctor {
+        @cli.Command(long: "json", help: "Print one JSON object")
+        json: bool = false,
+    },
+    @cli.Command(help: "Manage the systemd user service (install, uninstall, status)")
+    Service {
+        @cli.Command(positional: true, help: "Action: install, uninstall or status")
+        action: str,
+    },
+    @cli.Command(help: "Print shell completions (bash, zsh or fish)")
+    Completions {
+        @cli.Command(positional: true, help: "Shell: bash, zsh or fish")
+        shell: str,
+    },
+}
+
+/// Whether `s` looks like a pairing code (22 chars) or a pairing URL.
+pub fn mc_is_pair_input(s: str) -> bool {
+    s.contains("://") || s.contains("#") || s.len() == 22u64
+}
+
+/// Known subcommand names (including the `claim` alias).
+pub fn mc_is_subcommand(name: str) -> bool {
+    name == "connect"
+        || name == "pair"
+        || name == "claim"
+        || name == "host"
+        || name == "share"
+        || name == "capture"
+        || name == "send"
+        || name == "ls"
+        || name == "rm"
+        || name == "reset"
+        || name == "doctor"
+        || name == "service"
+        || name == "completions"
+        || name == "help"
+}
+
+/// Short host key prefix for listings.
+pub fn mc_short_key(s: str) -> str {
+    if s.len() <= 12u64 { s.clone() } else { s[0u64..12u64].clone() }
+}
+
+/// Rewrites bare `zuko <target>` / `zuko claim ...` forms into explicit subcommands
+/// before `std.cli` parses them.
+pub fn mc_normalize_args(move args: Vec<str>) -> Vec<str> {
+    if args.is_empty() { return args }
+    let first = args[0u64].clone()
+    if first == "help" {
+        let out: Vec<str> = Vec.new()
+        if args.len() <= 1u64 {
+            out.push("--help")
+            return out
+        }
+        out.push(args[1u64].clone())
+        out.push("--help")
+        for i in 2u64..args.len() {
+            out.push(args[i].clone())
+        }
+        return out
+    }
+    if first == "claim" {
+        let out: Vec<str> = Vec.new()
+        out.push("pair")
+        for i in 1u64..args.len() {
+            let a = args[i].clone()
+            if a == "--label" {
+                out.push("--as")
+            } else if a.starts_with("--label=") {
+                let tail = a[7u64..a.len()].clone()
+                out.push("--as$tail")
+            } else {
+                out.push(a)
+            }
+        }
+        return out
+    }
+    if mc_is_subcommand(first) || first.starts_with("-") {
+        return args
+    }
+    let prefix = if mc_is_pair_input(first) { "pair" } else { "connect" }
+    let out: Vec<str> = Vec.new()
+    out.push(prefix)
+    for i in 0u64..args.len() {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn mc_out(s: str) needs { std.sys.Stdio } fails { ZukoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
+        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write to stdout" },
+    }
+}
+
+/// Interactive host picker for bare `zuko` on a TTY.
+pub fn mc_pick_host(hosts: Vec<SavedHost>) -> Option<str> needs { std.sys.Stdio } {
+    if hosts.is_empty() { return .None }
+    std.sys.Stdio.eprintln("Select a host to connect (number or name, empty to cancel):")
+    for i in 0u64..hosts.len() {
+        std.sys.Stdio.eprintln("  ${i + 1u64}) ${hosts[i].name}  (${hosts[i].relay_url})")
+    }
+    std.sys.Stdio.eprintln("> ")
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => return .None }
+    if n == 0u64 { return .None }
+    let raw = std.text.from_utf8_lossy(buf.view_of())
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { return .None }
+    let sel: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+    if sel is .Some(num) {
+        if num >= 1u64 && num <= hosts.len() {
+            return .Some(hosts[num - 1u64].name.clone())
+        }
+        return .None
+    }
+    for i in 0u64..hosts.len() {
+        if hosts[i].name == trimmed { return .Some(hosts[i].name.clone()) }
+    }
+    for i in 0u64..hosts.len() {
+        if hosts[i].name.contains(trimmed) { return .Some(hosts[i].name.clone()) }
+    }
+    .None
+}
+
+priv fn mc_home() -> ()
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns }
+    fails { ZukoError } {
+    let hosts = load_hosts(hosts_path())?
+    if hosts.is_empty() {
+        mc_out("No saved hosts yet. Run `zuko <pair-code-or-link>` or `zuko host` then `zuko share`.\n")?
+        return ()
+    }
+    let tty = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+    if !tty {
+        for i in 0u64..hosts.len() {
+            let h = hosts[i]
+            mc_out("${h.name}\t${mc_short_key(h.host_pub_hex)}\t${h.relay_url}\n")?
+        }
+        return ()
+    }
+    match mc_pick_host(hosts) {
+        .Some(name) => connect_by_name(name)?,
+        .None => (),
+    }
+}
+
+priv fn mc_completions(shell: str) -> () needs { std.sys.Stdio } fails { ZukoError } {
+    let sh: cli.Shell = if shell == "bash" {
+        cli.Shell.Bash
+    } else if shell == "zsh" {
+        cli.Shell.Zsh
+    } else if shell == "fish" {
+        cli.Shell.Fish
+    } else {
+        fail ZukoError.InvalidArg { msg: "unknown shell '$shell' (expected bash, zsh or fish)" }
+    }
+    let spec: cli.Spec = cli.describe<Cli>("zuko")
+    let text: str = cli.complete(spec, sh)
+    mc_out(text)?
+}
+
+priv fn mc_dispatch(move c: Cli) -> ()
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns }
+    fails { ZukoError } {
+    match c {
+        Cli.Home => mc_home()?,
+        Cli.Connect { name } => connect_by_name(name)?,
+        Cli.Pair { input, as_name, url, no_connect } => pair_and_connect(input, as_name, url, no_connect)?,
+        Cli.Host { local, port, relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, view_only, no_desktop, ask_approve } => {
+            let relay_url = if relay.is_empty() { DEFAULT_RELAY_URL.clone() } else { relay }
+            run_host(HostLaunchOptions {
+                local_only: local,
+                port,
+                relay_url,
+                shell,
+                shell_args,
+                cwd,
+                label,
+                desktop_backend,
+                desktop_fps,
+                web_dir,
+                turn_url,
+                turn_user,
+                turn_pass,
+                view_only,
+                no_desktop,
+                ask_approve,
+            })?
+        },
+        Cli.Share { url, count, timeout_secs } => run_share(url, count, timeout_secs)?,
+        Cli.Capture { name, lines } => run_capture(name, lines)?,
+        Cli.Send { name, enter, raw, texts } => {
+            if texts.is_empty() {
+                fail ZukoError.InvalidArg { msg: "send requires text to send (usage: zuko send <host> [--enter] [--raw] <text...>)" }
+            }
+            let text: str = std.text.join(texts, " ")
+            run_send(name, text, enter, raw)?
+        },
+        Cli.Ls { saved_only } => run_ls(saved_only)?,
+        Cli.Rm { name } => run_rm(name)?,
+        Cli.Reset { yes } => {
+            if !yes {
+                fail ZukoError.InvalidArg { msg: "pass --yes to rotate identity and clear saved hosts/devices" }
+            }
+            run_reset()?
+        },
+        Cli.Doctor { json } => run_doctor(json)?,
+        Cli.Service { action } => {
+            if action != "install" && action != "uninstall" && action != "status" {
+                fail ZukoError.InvalidArg { msg: "unknown service action '$action' (expected install, uninstall or status)" }
+            }
+            run_service(action)?
+        },
+        Cli.Completions { shell } => mc_completions(shell)?,
+    }
+}
+
+priv fn mc_run() -> u8
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+    let raw = std.os.args()
+    let args = mc_normalize_args(raw)
+    let parsed: Cli = try {
+        cli.parse<Cli>(args)?
+    } catch {
+        u => return cli.report(u),
+    }
+    match try mc_dispatch(move parsed) {
+        .Ok(()) => 0u8,
+        .Err(ZukoError.ForceExit) => 130u8,
+        .Err(ZukoError.InvalidArg { msg }) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: $e")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host, pty.PtySys, crypto.awslc.Sys, crypto.awslc.Live } {
+        mc_run()
+    }
 }
