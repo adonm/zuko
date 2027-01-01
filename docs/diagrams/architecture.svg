@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 524" width="920" height="524" role="img" aria-labelledby="zuko-arch-title zuko-arch-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-labelledby="zuko-arch-title zuko-arch-desc">
   <title id="zuko-arch-title">Zuko system architecture</title>
-  <desc id="zuko-arch-desc">Mobile or desktop Web PWA (powered by zero-import zuko_vt.wasm and WebCodecs H.264/JPEG) and the native Blood CLI connect over either direct LAN (port 7654) or zero-inbound-port OpenTunnel (blind TLS 1.3 terminated locally inside zuko via pkg/tls) to a single native Blood zuko host binary owning HTTP/WebSocket ticket auth, PTY and pkg/vt mirror with 512 KiB lossless resume ring, on-demand desktop capture (Gamescope, Wayland Portal, X11, or pure-Blood test), and an atomic XDG state store.</desc>
+  <desc id="zuko-arch-desc">A Web PWA using native browser WebRTC, WebCrypto and a wasm32 VT engine, plus the native Blood CLI using the zuko/1 carrier protocol, connect through blood-p2p WebRTC with direct UDP or blind relayed DataChannels to one native zuko host process. The host owns two endpoints: ep_main carrier with DTLS and device-key allowlist, and ep_raw raw DataChannel with AEAD for pairing and browser sessions. It also owns PTY mirror sessions with a 512 KiB ring, per-channel dirty-tile desktop capture, loopback control, static LAN HTTP, and atomic 0600 XDG state.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -40,13 +40,13 @@
     }
     text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--accent); }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.12em; fill: var(--accent); }
     .title { font-size: 19px; font-weight: 700; }
-    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
-    .label { font-size: 13px; font-weight: 700; }
-    .body { font-size: 11.2px; font-weight: 600; }
-    .small { font-size: 10.4px; fill: var(--muted); }
-    .tiny { font-size: 9.6px; fill: var(--muted); }
+    .sec { font-size: 11px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
+    .label { font-size: 14px; font-weight: 700; }
+    .body { font-size: 12px; font-weight: 700; }
+    .small { font-size: 11.4px; font-weight: 600; }
+    .tiny { font-size: 11px; fill: var(--muted); }
     .box { stroke-width: 1.5; rx: 12; }
     .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
     .client { fill: var(--client-bg); stroke: var(--client-line); }
@@ -62,107 +62,114 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="920" height="524" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="560" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
 
-  <text x="28" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE</text>
-  <text x="28" y="57" class="title">Private remote shells &amp; live desktop in one Blood binary</text>
-  <text x="892" y="55" text-anchor="end" class="small mono">zero inbound ports · zero custom FFI</text>
+  <text x="28" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE · 0.3.0</text>
+  <text x="28" y="57" class="title">Private remote shells &amp; live desktop over blood-p2p WebRTC</text>
+  <text x="892" y="55" text-anchor="end" class="small mono">zero inbound ports · direct or relayed</text>
 
-  <!-- COLUMN HEADERS -->
   <text x="28" y="88" class="sec mono">CLIENTS</text>
-  <text x="328" y="88" class="sec mono">TRANSPORT</text>
+  <text x="316" y="88" class="sec mono">NETWORK</text>
   <text x="592" y="88" class="sec mono">HOST DAEMON · zuko host</text>
 
-  <!-- LEFT COLUMN: CLIENTS -->
-  <rect x="28" y="98" width="256" height="156" class="box client"/>
+  <!-- LEFT: PWA -->
+  <rect x="28" y="98" width="260" height="196" class="box client"/>
   <text x="44" y="122" class="label">Web PWA</text>
-  <text x="268" y="122" text-anchor="end" class="tiny mono">web/</text>
-  <text x="44" y="140" class="small">Installable iOS, Android &amp; desktop app</text>
-  <rect x="42" y="152" width="228" height="36" class="chip"/>
-  <text x="52" y="168" class="body mono">zuko_vt.wasm</text>
-  <text x="52" y="182" class="tiny">pkg/vt → wasm32 (zero host imports)</text>
-  <rect x="42" y="196" width="228" height="44" class="chip"/>
-  <text x="52" y="212" class="body">Touch Toolbar &amp; Desktop View</text>
-  <text x="52" y="226" class="tiny">WebCodecs H.264/JPEG · Trackpad · Gamepad</text>
-  <text x="52" y="237" class="tiny">Offline Service Worker · #pair URL scrub</text>
+  <text x="272" y="122" text-anchor="end" class="tiny mono">web/</text>
+  <text x="44" y="140" class="small">Installable PWA · native WebRTC</text>
+  <rect x="42" y="152" width="232" height="40" class="chip"/>
+  <text x="52" y="169" class="body">p2p.js + WebCrypto</text>
+  <text x="52" y="184" class="tiny">Ed25519 · X25519 · HKDF · AES-GCM</text>
+  <rect x="42" y="198" width="232" height="40" class="chip"/>
+  <text x="52" y="215" class="body">VT WASM only</text>
+  <text x="52" y="230" class="tiny">zuko_vt.wasm (pkg/vt → wasm32)</text>
+  <rect x="42" y="244" width="232" height="38" class="chip"/>
+  <text x="52" y="260" class="body">Direct · P2P / Relayed</text>
+  <text x="52" y="274" class="tiny">badge from WebRTC path mode</text>
 
-  <rect x="28" y="272" width="256" height="156" class="box client"/>
-  <text x="44" y="296" class="label">Native Blood CLI</text>
-  <text x="268" y="296" text-anchor="end" class="tiny mono">zuko</text>
-  <text x="44" y="314" class="small">Single static binary, raw TTY attach</text>
-  <rect x="42" y="326" width="228" height="42" class="chip"/>
-  <text x="52" y="342" class="body">Interactive Attach &amp; Pairing</text>
-  <text x="52" y="356" class="tiny">std.sys.Tty raw mode · fuzzy picker · QR</text>
-  <rect x="42" y="376" width="228" height="40" class="chip"/>
-  <text x="52" y="392" class="body">Scriptable Control</text>
-  <text x="52" y="406" class="tiny mono">capture, send, share, claim, ls, rm</text>
+  <!-- LEFT: CLI -->
+  <rect x="28" y="310" width="260" height="164" class="box client"/>
+  <text x="44" y="334" class="label">Native Blood CLI</text>
+  <text x="272" y="334" text-anchor="end" class="tiny mono">zuko</text>
+  <text x="44" y="352" class="small">Single binary · raw TTY attach</text>
+  <rect x="42" y="364" width="232" height="40" class="chip"/>
+  <text x="52" y="381" class="body">Carrier client zuko/1</text>
+  <text x="52" y="396" class="tiny">device key allowlist · DTLS</text>
+  <rect x="42" y="410" width="232" height="54" class="chip"/>
+  <text x="52" y="427" class="body">capture · send · share · doctor</text>
+  <text x="52" y="442" class="tiny">pair · connect · reset · service</text>
+  <text x="52" y="456" class="tiny">Ctrl-C ×3 detach · 10 min lease</text>
 
-  <!-- MIDDLE COLUMN: TRANSPORT -->
-  <rect x="328" y="106" width="220" height="140" class="box net"/>
-  <text x="344" y="130" class="label">OpenTunnel (Remote)</text>
-  <text x="344" y="148" class="tiny mono">https://zuko.&lt;id&gt;.opentunnel.xyz</text>
-  <rect x="342" y="160" width="192" height="72" class="chip"/>
-  <text x="352" y="177" class="body">Blind TLS 1.3 Bridge</text>
-  <text x="352" y="192" class="tiny">Terminated locally via pkg/tls</text>
-  <text x="352" y="206" class="tiny">Auto-provisioned P-256 + CSR</text>
-  <text x="352" y="220" class="tiny">Zero port forwarding or VPN</text>
+  <!-- MIDDLE: NETWORK -->
+  <rect x="316" y="98" width="244" height="376" class="box net"/>
+  <rect x="332" y="112" width="212" height="104" class="chip"/>
+  <text x="342" y="132" class="body">WebRTC DataChannel</text>
+  <text x="342" y="149" class="tiny">ICE/STUN → direct UDP or relay</text>
+  <text x="342" y="164" class="tiny">DTLS-SRTP + SCTP streams</text>
+  <text x="342" y="179" class="tiny mono">wss://p2p.anoma.ly/ws</text>
+  <text x="342" y="194" class="tiny">STUN p2p.anoma.ly:3478 · TURN opt</text>
+  <rect x="332" y="224" width="212" height="82" class="chip"/>
+  <text x="342" y="244" class="body">zuko-pair/1 rendezvous</text>
+  <text x="342" y="261" class="tiny">22-char single-use code (~5 min)</text>
+  <text x="342" y="276" class="tiny">published via ep_raw retry queue</text>
+  <text x="342" y="291" class="tiny">blind relay · token lookup</text>
+  <rect x="332" y="314" width="212" height="68" class="chip"/>
+  <text x="342" y="334" class="body">zuko/1 carrier</text>
+  <text x="342" y="350" class="tiny">multi-stream over one P2P conn</text>
+  <text x="342" y="365" class="tiny">StreamHello term / RPC / desktop</text>
+  <rect x="332" y="390" width="212" height="68" class="chip"/>
+  <text x="342" y="410" class="body">LAN static HTTP :7654</text>
+  <text x="342" y="426" class="tiny">/api/ping · /api/info · PWA files</text>
+  <text x="342" y="441" class="tiny">no session or pairing API</text>
 
-  <rect x="328" y="274" width="220" height="140" class="box net"/>
-  <text x="344" y="298" class="label">Direct LAN Fast-Path</text>
-  <text x="344" y="316" class="tiny mono">http://&lt;lan-ip&gt;:7654</text>
-  <rect x="342" y="328" width="192" height="72" class="chip"/>
-  <text x="352" y="345" class="body">Automatic Local Switch</text>
-  <text x="352" y="360" class="tiny">CLI auto-probes GET /api/ping</text>
-  <text x="352" y="374" class="tiny">PWA one-tap LAN / Remote toggle</text>
-  <text x="352" y="388" class="tiny">Shares token without re-pairing</text>
+  <!-- RIGHT: HOST -->
+  <rect x="592" y="98" width="300" height="376" class="box host"/>
+  <rect x="606" y="112" width="272" height="84" class="chip"/>
+  <text x="618" y="130" class="body">ep_main · carrier (DTLS)</text>
+  <text x="866" y="130" text-anchor="end" class="tiny mono">zuko/1</text>
+  <text x="618" y="147" class="tiny">device allowlist · PTY mirror</text>
+  <text x="618" y="162" class="tiny">StreamHello 0x01 term · 0x02 RPC</text>
+  <text x="618" y="177" class="tiny">StreamHello 0x03 desktop · 512 KiB ring</text>
 
-  <!-- RIGHT COLUMN: HOST DAEMON -->
-  <rect x="592" y="98" width="300" height="330" class="box host"/>
-  <rect x="608" y="114" width="268" height="66" class="chip"/>
-  <text x="620" y="132" class="body">HTTP / WebSocket Edge</text>
-  <text x="864" y="132" text-anchor="end" class="tiny mono">pkg/http</text>
-  <text x="620" y="148" class="tiny mono">/api/pair, /ticket, /info, /ping</text>
-  <text x="620" y="162" class="tiny">Same-origin WS guard · 30 s single-use tickets</text>
-  <text x="620" y="174" class="tiny">Serves PWA + zuko_vt.wasm with strict CSP</text>
+  <rect x="606" y="204" width="272" height="84" class="chip"/>
+  <text x="618" y="222" class="body">ep_raw · raw (AEAD)</text>
+  <text x="866" y="222" text-anchor="end" class="tiny mono">AES-GCM</text>
+  <text x="618" y="239" class="tiny">zuko-pair/1 · zuko-web/1</text>
+  <text x="618" y="254" class="tiny">ClientAuth 163 B → ServerAuth 129 B</text>
+  <text x="618" y="269" class="tiny">X25519 + HKDF → AES-256-GCM frames</text>
+  <text x="618" y="283" class="tiny">8 auth fails → 30 s lockout</text>
 
-  <rect x="608" y="190" width="268" height="74" class="chip"/>
-  <text x="620" y="208" class="body">PTY Lease &amp; VT Mirror</text>
-  <text x="864" y="208" text-anchor="end" class="tiny mono">pkg/pty + vt</text>
-  <text x="620" y="224" class="tiny">512 KiB rolling ring for lossless byte resume</text>
-  <text x="620" y="238" class="tiny">VT snapshot rehydration · centralized DSR/DA1</text>
-  <text x="620" y="252" class="tiny">Explicit writer/resize ownership · safe paste</text>
+  <rect x="606" y="296" width="272" height="68" class="chip"/>
+  <text x="618" y="314" class="body">Desktop capture · 64×64 tiles</text>
+  <text x="866" y="314" text-anchor="end" class="tiny mono">tiles</text>
+  <text x="618" y="330" class="tiny">per-channel session · raw DEFLATE</text>
+  <text x="618" y="344" class="tiny">gamescope · portal · x11 · test</text>
+  <text x="618" y="358" class="tiny">input via xdotool / ydotool</text>
 
-  <rect x="608" y="274" width="268" height="72" class="chip"/>
-  <text x="620" y="292" class="body">Live Desktop Capture</text>
-  <text x="864" y="292" text-anchor="end" class="tiny mono">/ws/desktop</text>
-  <text x="620" y="308" class="tiny">Gamescope (PipeWire+uinput) · Wayland Portal</text>
-  <text x="620" y="322" class="tiny">X11/Xwayland (x11grab+XTest) · Blood test</text>
-  <text x="620" y="336" class="tiny">GPU H.264 / JPEG · starts/stops on demand</text>
+  <rect x="606" y="372" width="272" height="88" class="chip"/>
+  <text x="618" y="390" class="body">Control + static HTTP + state</text>
+  <text x="618" y="406" class="tiny">control socket (0600) · share/status</text>
+  <text x="618" y="420" class="tiny">/api/ping · /api/info · PWA whitelist</text>
+  <text x="618" y="434" class="tiny">~/.config/zuko · identity.key 0600</text>
+  <text x="618" y="448" class="tiny">hosts · devices · portal_restore_token</text>
 
-  <rect x="608" y="356" width="268" height="58" class="chip"/>
-  <text x="620" y="374" class="body">Atomic XDG State Store</text>
-  <text x="864" y="374" text-anchor="end" class="tiny mono">~/.config/zuko</text>
-  <text x="620" y="390" class="tiny">Host key · SHA-256 client tokens · saved hosts</text>
-  <text x="620" y="404" class="tiny">OpenTunnel identity (~/.local/share/opentunnel)</text>
+  <!-- ARROWS CONNECTIONS -->
+  <path d="M288 180 L313 180" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M288 265 L313 265" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M288 350 L313 350" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M563 150 L589 150" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M563 246 L589 246" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <path d="M563 350 C580 350 580 186 589 186" class="arrow" marker-end="url(#arr)"/>
+  <path d="M563 424 L589 424" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
 
-  <!-- ARROWS: CLIENTS <-> TRANSPORT -->
-  <path d="M287 176 L325 176" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-  <path d="M287 344 L325 344" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-  <path d="M287 216 C306 216 306 314 325 314" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-  <path d="M287 314 C306 314 306 216 325 216" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-
-  <!-- ARROWS: TRANSPORT <-> HOST -->
-  <path d="M551 176 L589 156" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-  <path d="M551 344 L589 170" class="arrow" marker-start="url(#arr)" marker-end="url(#arr)"/>
-
-  <!-- FOOTER TARGETS STRIP -->
-  <rect x="28" y="448" width="864" height="52" class="box foot"/>
-  <text x="44" y="470" class="sec mono">PURE BLOOD 0.0.28 BUILD TARGETS</text>
-  <text x="44" y="488" class="small">Workspace: <tspan class="mono">pkg/zuko</tspan> + <tspan class="mono">pkg/web_vt</tspan> · CI: <tspan class="mono">blood check</tspan>, <tspan class="mono">test</tspan> &amp; <tspan class="mono">bandage</tspan></text>
-  <rect x="576" y="460" width="96" height="28" class="chip"/>
-  <text x="624" y="478" text-anchor="middle" class="tiny mono">linux-x86_64</text>
-  <rect x="680" y="460" width="90" height="28" class="chip"/>
-  <text x="725" y="478" text-anchor="middle" class="tiny mono">linux-arm64</text>
-  <rect x="778" y="460" width="98" height="28" class="chip"/>
-  <text x="827" y="478" text-anchor="middle" class="tiny mono">macos-arm64</text>
+  <!-- FOOTER -->
+  <rect x="28" y="488" width="864" height="52" class="box foot"/>
+  <text x="44" y="510" class="sec mono">PURE BLOOD 0.0.28 BUILD · 16 LOCKED DEPS</text>
+  <text x="44" y="528" class="small">Workspace <tspan class="mono">pkg/zuko</tspan> + <tspan class="mono">pkg/web_vt</tspan> · blood-p2p rev <tspan class="mono">d51a055</tspan> · CI: check, test, lint</text>
+  <rect x="576" y="500" width="96" height="28" class="chip"/>
+  <text x="624" y="518" text-anchor="middle" class="tiny mono">linux-x86_64</text>
+  <rect x="680" y="500" width="90" height="28" class="chip"/>
+  <text x="725" y="518" text-anchor="middle" class="tiny mono">linux-arm64</text>
+  <rect x="778" y="500" width="98" height="28" class="chip"/>
+  <text x="827" y="518" text-anchor="middle" class="tiny mono">macos-arm64</text>
 </svg>

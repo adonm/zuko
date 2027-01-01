@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-labelledby="zuko-desk-title zuko-desk-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 484" width="920" height="484" role="img" aria-labelledby="zuko-desk-title zuko-desk-desc">
   <title id="zuko-desk-title">Zuko on-demand desktop streaming pipeline</title>
-  <desc id="zuko-desk-desc">On-demand desktop sharing over /ws/desktop starts capture on the first viewer and stops on the last leave. Host backends support Gamescope PipeWire plus /dev/uinput, Wayland xdg-desktop-portal RemoteDesktop and ScreenCast, X11 x11grab plus libXtst, and a pure-Blood test canvas. Video negotiates VA-API H.264 for WebCodecs over HTTPS or GPU JPEG over direct LAN, while the Web PWA renders to canvas and sends pointer, scroll, keyboard, trackpad, and Steam gamepad events back to the host.</desc>
+  <desc id="zuko-desk-desc">Each attached desktop channel starts one DesktopSession and capture child: Gamescope via XWayland x11grab window capture and ydotool, Wayland XDG ScreenCast portal via a short Python Gio bootstrap that execs gst-launch-1.0 plus ydotool, X11 via ffmpeg x11grab and xdotool, or the pure-Blood test pattern. Frames are encoded as 64x64 dirty tiles using Solid, Raw, or DeflateRaw encodings, chunked under 190 KB, sealed in 200 KB AEAD frames, decoded in the browser with DecompressionStream deflate-raw and drawn sequentially to canvas, with pointer, scroll, and key input sent back.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -40,13 +40,13 @@
     }
     text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
-    .title { font-size: 18px; font-weight: 700; }
-    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.09em; fill: var(--muted); }
-    .label { font-size: 12.5px; font-weight: 700; }
-    .body { font-size: 11px; font-weight: 600; }
-    .small { font-size: 10.5px; fill: var(--muted); }
-    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 18.5px; font-weight: 700; }
+    .sec { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; fill: var(--muted); }
+    .label { font-size: 13.5px; font-weight: 700; }
+    .body { font-size: 12px; font-weight: 700; }
+    .small { font-size: 11.2px; fill: var(--muted); }
+    .tiny { font-size: 11px; fill: var(--muted); }
     .box { stroke-width: 1.5; rx: 12; }
     .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
     .client { fill: var(--client-bg); stroke: var(--client-line); }
@@ -67,78 +67,87 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="920" height="432" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="484" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
 
-  <text x="28" y="32" class="eyebrow mono">ON-DEMAND LIVE DESKTOP · /ws/desktop</text>
-  <text x="28" y="54" class="title">Zero idle capture, hardware-accelerated frames, low-latency input</text>
-  <text x="892" y="52" text-anchor="end" class="small mono">starts on first viewer · stops on last leave</text>
+  <text x="28" y="32" class="eyebrow mono">ON-DEMAND LIVE DESKTOP · 64×64 DIRTY TILES</text>
+  <text x="28" y="54" class="title">One capture session per desktop channel, pure-Blood tile codec</text>
+  <text x="892" y="52" text-anchor="end" class="small mono">attach → capture → DEFLATE tiles → canvas</text>
 
-  <!-- COLUMN 1: HOST BACKENDS -->
-  <rect x="28" y="76" width="286" height="278" class="box host"/>
+  <!-- LEFT: BACKENDS -->
+  <rect x="28" y="76" width="288" height="294" class="box host"/>
   <text x="44" y="98" class="sec mono">HOST BACKENDS (--desktop-backend)</text>
 
-  <rect x="44" y="110" width="254" height="52" class="chip"/>
-  <text x="56" y="129" class="body">gamescope <tspan class="tiny mono">(Steam / Bazzite)</tspan></text>
-  <text x="56" y="146" class="tiny">PipeWire node capture · /dev/uinput + libei</text>
+  <rect x="44" y="110" width="256" height="58" class="chip"/>
+  <text x="56" y="129" class="body">gamescope · XWayland window</text>
+  <text x="56" y="146" class="tiny">ffmpeg x11grab -window_id · ydotool</text>
+  <text x="56" y="160" class="tiny">largest top-level window on :0–:2</text>
 
-  <rect x="44" y="170" width="254" height="52" class="chip"/>
-  <text x="56" y="189" class="body">portal <tspan class="tiny mono">(Universal Wayland)</tspan></text>
-  <text x="56" y="206" class="tiny">xdg-desktop-portal · restore_token · PipeWire</text>
+  <rect x="44" y="176" width="256" height="64" class="chip"/>
+  <text x="56" y="195" class="body">portal · XDG ScreenCast</text>
+  <text x="56" y="212" class="tiny">python3 Gio D-Bus → execvp gst-launch</text>
+  <text x="56" y="227" class="tiny">pipewiresrc fd/path · restore_token</text>
 
-  <rect x="44" y="230" width="254" height="52" class="chip"/>
-  <text x="56" y="249" class="body">x11 <tspan class="tiny mono">(X11 / Xwayland)</tspan></text>
-  <text x="56" y="266" class="tiny">ffmpeg x11grab stream · libXtst injection</text>
+  <rect x="44" y="248" width="256" height="50" class="chip"/>
+  <text x="56" y="267" class="body">x11 · ffmpeg x11grab</text>
+  <text x="56" y="283" class="tiny">root window · xdotool input</text>
 
-  <rect x="44" y="290" width="254" height="50" class="chip"/>
-  <text x="56" y="309" class="body">test <tspan class="tiny mono">(Pure Blood · pkg/image)</tspan></text>
-  <text x="56" y="326" class="tiny">Deterministic animated JPEG canvas (640×360)</text>
+  <rect x="44" y="306" width="256" height="50" class="chip"/>
+  <text x="56" y="325" class="body">test · pure-Blood pattern</text>
+  <text x="56" y="341" class="tiny">zero external tools · always available</text>
 
-  <!-- COLUMN 2: ENCODER & BINARY CHANNEL -->
-  <rect x="348" y="76" width="224" height="278" class="box codec"/>
-  <text x="364" y="98" class="sec mono">NEGOTIATED CODEC</text>
+  <!-- MIDDLE: CODEC & CHANNEL -->
+  <rect x="348" y="76" width="224" height="294" class="box codec"/>
+  <text x="364" y="98" class="sec mono">TILE CODEC &amp; CHANNEL</text>
 
-  <rect x="364" y="110" width="192" height="74" class="chip"/>
-  <text x="376" y="129" class="body">VA-API H.264 <tspan class="tiny mono">(0x23)</tspan></text>
-  <text x="376" y="146" class="tiny">HTTPS + WebCodecs VideoDecoder</text>
-  <text x="376" y="162" class="tiny">Ordered Access Units · IDR on demand</text>
+  <rect x="364" y="110" width="192" height="92" class="chip"/>
+  <text x="376" y="129" class="body">64×64 dirty tiles</text>
+  <text x="376" y="146" class="tiny">0 Solid · 4 B RGBA</text>
+  <text x="376" y="161" class="tiny">1 Raw · tw×th×4 RGBA</text>
+  <text x="376" y="176" class="tiny">2 DeflateRaw · level 1</text>
+  <text x="376" y="191" class="tiny">unchanged tiles skipped</text>
 
-  <rect x="364" y="194" width="192" height="74" class="chip"/>
-  <text x="376" y="213" class="body">GPU / Software JPEG <tspan class="tiny mono">(0x21)</tspan></text>
-  <text x="376" y="230" class="tiny">Direct LAN HTTP or fallback path</text>
-  <text x="376" y="246" class="tiny">Drops stale backlog to latest frame</text>
+  <rect x="364" y="212" width="192" height="74" class="chip"/>
+  <text x="376" y="231" class="body">Tile chunk ≤190 KB</text>
+  <text x="376" y="247" class="tiny">frame hdr 8 B LE · record 14 B</text>
+  <text x="376" y="262" class="tiny">inside 200 KB AEAD plaintext</text>
+  <text x="376" y="277" class="tiny">keyframe bit0 forces all tiles</text>
 
-  <rect x="364" y="278" width="192" height="62" class="box transport"/>
-  <text x="376" y="298" class="body">Binary WS Control</text>
-  <text x="376" y="314" class="tiny mono">ATTACH · INFO · STATUS · KEYFRAME</text>
-  <text x="376" y="329" class="tiny mono">MOVE · BTN · SCROLL · KEY</text>
+  <rect x="364" y="296" width="192" height="68" class="chip"/>
+  <text x="376" y="314" class="body">Desktop tags</text>
+  <text x="376" y="329" class="tiny mono">0x20 INFO · 0x22 STATUS</text>
+  <text x="376" y="343" class="tiny mono">0x24 TILES · 0x30 ATTACH</text>
+  <text x="376" y="357" class="tiny mono">0x31–0x35 input / keyframe</text>
 
-  <!-- COLUMN 3: WEB PWA VIEWER -->
-  <rect x="606" y="76" width="286" height="278" class="box client"/>
+  <!-- RIGHT: PWA -->
+  <rect x="606" y="76" width="286" height="294" class="box client"/>
   <text x="622" y="98" class="sec mono">WEB PWA VIEWER (DESKTOP TAB)</text>
 
-  <rect x="622" y="110" width="254" height="72" class="chip"/>
-  <text x="634" y="130" class="body">Adaptive Canvas Renderer</text>
-  <text x="634" y="147" class="tiny">WebCodecs H.264 or ImageBitmap JPEG</text>
-  <text x="634" y="163" class="tiny">1–30 fps target · HUD shows codec &amp; fps</text>
+  <rect x="622" y="110" width="254" height="78" class="chip"/>
+  <text x="634" y="130" class="body">tiles.js in-browser decode</text>
+  <text x="634" y="147" class="tiny">DecompressionStream('deflate-raw')</text>
+  <text x="634" y="161" class="tiny">fillRect / putImageData per tile</text>
+  <text x="634" y="175" class="tiny">offscreen frame → #desktop-canvas</text>
 
-  <rect x="622" y="192" width="254" height="72" class="chip"/>
-  <text x="634" y="212" class="body">Touch Trackpad &amp; Direct Mode</text>
-  <text x="634" y="229" class="tiny">Normalized 0..65535 pointer coordinates</text>
-  <text x="634" y="245" class="tiny">Tap-to-click · two-finger scroll · Esc/Tab/Super</text>
+  <rect x="622" y="196" width="254" height="58" class="chip"/>
+  <text x="634" y="215" class="body">Sequential tileChain</text>
+  <text x="634" y="231" class="tiny">tile ops applied strictly in order</text>
+  <text x="634" y="245" class="tiny">reconnect bumps seq, drops old queue</text>
 
-  <rect x="622" y="274" width="254" height="66" class="chip"/>
-  <text x="634" y="294" class="body">On-Screen Steam Gamepad</text>
-  <text x="634" y="311" class="tiny">D-pad · A/B/X/Y · Guide &amp; Quick Access</text>
-  <text x="634" y="327" class="tiny">One-tap LAN handoff preserves Desktop mode</text>
+  <rect x="622" y="262" width="254" height="66" class="chip"/>
+  <text x="634" y="281" class="body">Input &amp; controls</text>
+  <text x="634" y="297" class="tiny">normalized 0..65535 pointer · keysyms</text>
+  <text x="634" y="311" class="tiny">PAD trackpad · TOUCH · STEAM gamepad</text>
+  <text x="634" y="325" class="tiny">keyframe request on tab visible</text>
 
   <!-- ARROWS -->
-  <path d="M316 175 L346 175" class="arrow-accent" marker-end="url(#ao)"/>
-  <path d="M574 175 L604 175" class="arrow-accent" marker-end="url(#ao)"/>
-  <path d="M604 309 L574 309" class="arrow" marker-end="url(#a)"/>
-  <path d="M346 309 L316 309" class="arrow" marker-end="url(#a)"/>
+  <path d="M318 170 L345 170" class="arrow-accent" marker-end="url(#ao)"/>
+  <path d="M576 170 L603 170" class="arrow-accent" marker-end="url(#ao)"/>
+  <path d="M603 290 L576 290" class="arrow" marker-end="url(#a)"/>
+  <path d="M345 290 L318 290" class="arrow" marker-end="url(#a)"/>
 
-  <!-- FOOTER STRIP -->
-  <rect x="28" y="370" width="864" height="42" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.1"/>
-  <text x="44" y="395" class="small">Auth: <tspan class="mono">POST /api/ticket { purpose: "desktop" }</tspan> (30 s, single-use) · terminal tickets cannot open desktop sockets</text>
-  <text x="876" y="395" text-anchor="end" class="tiny mono">auto: gamescope → portal → x11 → test</text>
+  <!-- FOOTER -->
+  <rect x="28" y="388" width="864" height="68" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.1"/>
+  <text x="44" y="408" class="small">Capture starts on ATTACH (0x30) and closes with its channel · auto order: gamescope → portal → x11 → test</text>
+  <text x="44" y="426" class="small">Gamescope uses XWayland window capture (ffmpeg x11grab -window_id), never Gamescope's internal PipeWire source</text>
+  <text x="44" y="444" class="small">Portal monitor ScreenCast persists restore_token · one DesktopSession per channel · xdotool / ydotool input</text>
 </svg>

@@ -29,7 +29,6 @@ pub const DTAG_KEYFRAME: u8 = 0x35u8
 pub const RESUME_MODE_DELTA: u8 = 0x00u8
 pub const RESUME_MODE_REHYDRATE: u8 = 0x01u8
 
-pub const ERR_AUTH: u8 = 0x01u8
 pub const ERR_PROTOCOL: u8 = 0x02u8
 
 // P2P stream role hello (first frame on a new native carrier stream).
@@ -50,8 +49,6 @@ pub enum WireError {
     Incomplete,
     PayloadTooLarge { len: u64 },
     MalformedFrame { why: str },
-    InvalidUtf8,
-    InvalidToken,
 }
 
 @derive(Eq, Show)
@@ -90,52 +87,53 @@ pub fn consume_bytes(mut buf: std.bytes.Bytes, n: u64) {
     }
 }
 
-priv fn read_u16_be(buf: [u8], at: u64) -> u16 {
+pub fn read_u16_be(buf: [u8], at: u64) -> u16 {
     (buf[at].to_u16() << 8u16) | buf[at + 1u64].to_u16()
 }
 
-priv fn read_u32_be(buf: [u8], at: u64) -> u32 {
+pub fn read_u32_be(buf: [u8], at: u64) -> u32 {
     (buf[at].to_u32() << 24u32) | (buf[at + 1u64].to_u32() << 16u32) | (buf[at + 2u64].to_u32() << 8u32) | buf[at + 3u64].to_u32()
 }
 
-priv fn read_u64_be(buf: [u8], at: u64) -> u64 {
+pub fn read_u64_be(buf: [u8], at: u64) -> u64 {
     let acc: u64 = 0u64
     for i in 0u64..8u64 { acc = (acc << 8u64) | buf[at + i].to_u64() }
     acc
 }
 
-priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+pub fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
     out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
     out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
     out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
     out.push_byte((v & 0xFFu32).to_u8())
 }
 
-priv fn read_i16_be(buf: [u8], at: u64) -> i16 {
+pub fn read_i16_be(buf: [u8], at: u64) -> i16 {
     let u = read_u16_be(buf, at).to_i32()
     let signed = if u >= 32768i32 { u - 65536i32 } else { u }
     signed.to_i16()
 }
 
-priv fn read_16(buf: [u8], at: u64) -> [u8; 16] {
+pub fn read_16(buf: [u8], at: u64) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
     for i in 0u64..16u64 { out[i] = buf[at + i] }
     out
 }
 
-priv fn push_16(mut out: std.bytes.Bytes, arr: [u8; 16]) {
+pub fn push_16(mut out: std.bytes.Bytes, arr: [u8; 16]) {
     for i in 0u64..16u64 { out.push_byte(arr[i]) }
 }
 
-priv fn slice_vec(buf: [u8], from: u64, to: u64) -> Vec<u8> {
+pub fn slice_vec(buf: [u8], from: u64, to: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(to - from)
     for i in from..to { out.push(buf[i]) }
     out
 }
 
-priv fn str_at(buf: [u8], at: u64, len: u64) -> str fails { WireError } {
-    std.text.from_utf8_slice(buf[at..at + len]) catch { _ => fail WireError.InvalidUtf8 }
+pub fn str_at(buf: [u8], at: u64, len: u64) -> str {
+    std.text.from_utf8_lossy(buf[at..at + len])
 }
+
 
 /// Encodes `frame` onto the end of `out`.
 pub fn encode_frame(frame: Frame, mut out: std.bytes.Bytes) fails { WireError } {
@@ -248,7 +246,7 @@ pub fn decode_frame(buf: [u8]) -> (Frame, u64) fails { WireError } {
         else { fail WireError.MalformedFrame { why: "PONG must be 0 or 8 bytes" } }
     } else if tag == TAG_ERROR {
         if plen < 1u64 { fail WireError.MalformedFrame { why: "ERROR must be >= 1 byte" } }
-        Frame.Error { code: buf[body_at], message: str_at(buf, body_at + 1u64, plen - 1u64)? }
+        Frame.Error { code: buf[body_at], message: str_at(buf, body_at + 1u64, plen - 1u64) }
     } else if tag == TAG_RESUME {
         if plen != 33u64 { fail WireError.MalformedFrame { why: "RESUME must be 33 bytes" } }
         Frame.Resume { token: read_16(buf, body_at), last_offset: read_u64_be(buf, body_at + 16u64), cols: read_u16_be(buf, body_at + 24u64), rows: read_u16_be(buf, body_at + 26u64), pixel_width: read_u16_be(buf, body_at + 28u64), pixel_height: read_u16_be(buf, body_at + 30u64), passive: buf[body_at + 32u64] != 0u8 }
@@ -280,20 +278,7 @@ pub fn derive_session_token(client_secret: [u8; 32], host_id: str) -> [u8; 16] {
     read_16(h, 0u64)
 }
 
-pub fn is_zero_token(tok: [u8; 16]) -> bool {
-    let z: [u8; 16] = [0u8; 16]
-    std.crypto.ct_eq(tok, z)
-}
-
-pub fn token_ct_eq(a: [u8; 16], b: [u8; 16]) -> bool { std.crypto.ct_eq(a, b) }
-
 pub fn token_to_hex(tok: [u8; 16]) -> str { std.enc.hex_str(tok) }
-
-pub fn token_from_hex(s: str) -> [u8; 16] fails { WireError } {
-    let decoded = std.enc.hex_decode_vec(s.trim()) catch { _ => fail WireError.InvalidToken }
-    if decoded.len() != 16u64 { fail WireError.InvalidToken }
-    read_16(decoded, 0u64)
-}
 
 /// Strips ESC, C0/C1 controls (preserving `\t`, `\n`, `\r`), DEL, and Unicode BiDi overrides/isolates.
 pub fn sanitize_paste_text(input: str) -> str {
@@ -376,8 +361,8 @@ pub fn encode_stream_hello(kind: u8) -> Vec<u8> {
 
 @derive(Eq, Show)
 pub enum RpcRequest {
-    Capture { lines: u64 },
-    Send { text: str, enter: bool, raw: bool },
+    Capture { token: [u8; 16], lines: u64 },
+    Send { token: [u8; 16], text: str, enter: bool, raw: bool },
     Info,
     Bad { why: str },
 }
@@ -390,16 +375,18 @@ pub enum RpcReply {
     Bad { why: str },
 }
 
-pub fn encode_rpc_capture(lines: u64) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(9u64)
+pub fn encode_rpc_capture(lines: u64, token: [u8; 16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(25u64)
     b.push_byte(RPC_REQ_CAPTURE)
+    push_16(mut b, token)
     b.push_u64_be(lines)
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn encode_rpc_send(text: str, enter: bool, raw: bool) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(6u64 + text.len())
+pub fn encode_rpc_send(text: str, enter: bool, raw: bool, token: [u8; 16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(23u64 + text.len())
     b.push_byte(RPC_REQ_SEND)
+    push_16(mut b, token)
     b.push_byte(if enter { 1u8 } else { 0u8 })
     b.push_byte(if raw { 1u8 } else { 0u8 })
     push_u32_be(mut b, text.len().to_u32())
@@ -407,20 +394,18 @@ pub fn encode_rpc_send(text: str, enter: bool, raw: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-pub fn encode_rpc_info() -> Vec<u8> { [RPC_REQ_INFO] }
 
 pub fn decode_rpc_request(buf: [u8]) -> RpcRequest {
     if buf.len < 1u64 { return RpcRequest.Bad { why: "empty rpc" } }
     if buf[0u64] == RPC_REQ_CAPTURE {
-        if buf.len != 9u64 { return RpcRequest.Bad { why: "bad capture len" } }
-        return RpcRequest.Capture { lines: read_u64_be(buf, 1u64) }
+        if buf.len != 25u64 { return RpcRequest.Bad { why: "bad capture len" } }
+        return RpcRequest.Capture { token: read_16(buf, 1u64), lines: read_u64_be(buf, 17u64) }
     }
     if buf[0u64] == RPC_REQ_SEND {
-        if buf.len < 7u64 { return RpcRequest.Bad { why: "short send" } }
-        let slen = read_u32_be(buf, 3u64).to_u64()
-        if 7u64 + slen != buf.len { return RpcRequest.Bad { why: "bad send len" } }
-        let text = str_at(buf, 7u64, slen) catch { _ => return RpcRequest.Bad { why: "utf8" } }
-        return RpcRequest.Send { text, enter: buf[1u64] != 0u8, raw: buf[2u64] != 0u8 }
+        if buf.len < 23u64 { return RpcRequest.Bad { why: "short send" } }
+        let slen = read_u32_be(buf, 19u64).to_u64()
+        if 23u64 + slen != buf.len { return RpcRequest.Bad { why: "bad send len" } }
+        return RpcRequest.Send { token: read_16(buf, 1u64), text: str_at(buf, 23u64, slen), enter: buf[17u64] != 0u8, raw: buf[18u64] != 0u8 }
     }
     if buf[0u64] == RPC_REQ_INFO { return RpcRequest.Info }
     RpcRequest.Bad { why: "unknown rpc tag" }
@@ -433,7 +418,6 @@ pub fn encode_rpc_capture_reply(text: str) -> Vec<u8> {
     b.push_str(text)
     std.bytes.Bytes.into_vec(move b)
 }
-
 pub fn encode_rpc_send_reply(ok: bool, msg: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(6u64 + msg.len())
     b.push_byte(RPC_RESP_SEND)
@@ -442,7 +426,6 @@ pub fn encode_rpc_send_reply(ok: bool, msg: str) -> Vec<u8> {
     b.push_str(msg)
     std.bytes.Bytes.into_vec(move b)
 }
-
 pub fn encode_rpc_info_reply(host_id: str, name: str, version: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(13u64 + host_id.len() + name.len() + version.len())
     b.push_byte(RPC_RESP_INFO)
@@ -461,13 +444,13 @@ pub fn decode_rpc_reply(buf: [u8]) -> RpcReply {
     if tag == RPC_RESP_CAPTURE {
         let n = read_u32_be(buf, 1u64).to_u64()
         if 5u64 + n != buf.len { return RpcReply.Bad { why: "bad capture reply len" } }
-        return RpcReply.Capture { text: str_at(buf, 5u64, n) catch { _ => return RpcReply.Bad { why: "utf8" } } }
+        return RpcReply.Capture { text: str_at(buf, 5u64, n) }
     }
     if tag == RPC_RESP_SEND {
         if buf.len < 6u64 { return RpcReply.Bad { why: "short send reply" } }
         let n = read_u32_be(buf, 2u64).to_u64()
         if 6u64 + n != buf.len { return RpcReply.Bad { why: "bad send reply len" } }
-        return RpcReply.Send { ok: buf[1u64] != 0u8, msg: str_at(buf, 6u64, n) catch { _ => return RpcReply.Bad { why: "utf8" } } }
+        return RpcReply.Send { ok: buf[1u64] != 0u8, msg: str_at(buf, 6u64, n) }
     }
     if tag == RPC_RESP_INFO {
         if buf.len < 13u64 { return RpcReply.Bad { why: "short info reply" } }
@@ -480,9 +463,9 @@ pub fn decode_rpc_reply(buf: [u8]) -> RpcReply {
         let n3 = read_u32_be(buf, p3).to_u64()
         if p3 + 4u64 + n3 != buf.len { return RpcReply.Bad { why: "info n3" } }
         return RpcReply.Info {
-            host_id: str_at(buf, 5u64, n1) catch { _ => return RpcReply.Bad { why: "utf8" } },
-            name: str_at(buf, p2 + 4u64, n2) catch { _ => return RpcReply.Bad { why: "utf8" } },
-            version: str_at(buf, p3 + 4u64, n3) catch { _ => return RpcReply.Bad { why: "utf8" } },
+            host_id: str_at(buf, 5u64, n1),
+            name: str_at(buf, p2 + 4u64, n2),
+            version: str_at(buf, p3 + 4u64, n3),
         }
     }
     RpcReply.Bad { why: "unknown reply tag" }

@@ -93,6 +93,7 @@ class ZukoWebApp {
     this.attached = false;
     this.isOwner = true;
     this.lastRxOffset = 0n;
+    this.termTail = '';
     this.stickyCtrl = false;
     this.stickyAlt = false;
     this.kbdOpen = false;
@@ -440,11 +441,13 @@ class ZukoWebApp {
       const offset = dv.getBigUint64(0, false);
       const chunk = f.payload.subarray(8);
       this.lastRxOffset = offset + BigInt(chunk.length);
+      this.termTail = (this.termTail + textDec.decode(chunk, { stream: true })).slice(-8192);
       if (!this.vt) return;
       const { dirty, title } = this.vt.feed(chunk);
       if (dirty) this.vt.render();
       if (title) this.titleEl.textContent = title;
     } else if (f.tag === TAG_DATA) {
+      this.termTail = (this.termTail + textDec.decode(f.payload, { stream: true })).slice(-8192);
       if (!this.vt) return;
       const { dirty, title } = this.vt.feed(f.payload);
       if (dirty) this.vt.render();
@@ -1190,6 +1193,7 @@ class ZukoWebApp {
         deskFrameH: app.deskFrameH,
         desktopHud: app.deskHud.textContent,
         lastOffset: String((app.term && app.term.lastOffset) || 0n),
+        termTail: app.termTail || '',
       }),
       waitForAttached: (timeoutMs = 20000) => new Promise((resolve, reject) => {
         const start = performance.now();

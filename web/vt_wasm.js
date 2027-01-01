@@ -198,7 +198,7 @@ export class BloodVtCanvas {
 }
 
 export async function loadBloodVt(canvas) {
-  const resp = await fetch('/zuko_vt.wasm');
+  const resp = await fetch('zuko_vt.wasm');
   if (!resp.ok) throw new Error(`Failed to fetch /zuko_vt.wasm (${resp.status})`);
   const bytes = await resp.arrayBuffer();
   const { module, instance } = await WebAssembly.instantiate(bytes, {});

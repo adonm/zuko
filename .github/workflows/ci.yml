@@ -11,6 +11,7 @@ permissions:
 env:
   BLOOD_VERSION: "0.0.28"
   BANDAGE_VERSION: "0.2.1"
+  BLOOD_CC: clang
 
 jobs:
   check:
@@ -43,13 +44,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install wasm-ld (Linux x86_64)
-        if: matrix.check_wasm
+      - name: Install clang and lld (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          sudo apt-get install -y --no-install-recommends clang lld
 
       - name: Cache Blood toolchain
         id: blood-cache
@@ -124,9 +125,22 @@ jobs:
         shell: bash
         run: blood check --all-errors
 
+      - name: Lint
+        shell: bash
+        run: blood lint
+
       - name: Run Blood tests
         shell: bash
         run: blood test pkg/zuko pkg/web_vt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run web crypto and tile tests
+        shell: bash
+        run: node scripts/test_web_p2p.mjs
 
       - name: Build release binary and smoke test
         shell: bash
@@ -143,4 +157,6 @@ jobs:
           blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o "${RUNNER_TEMP}/zuko_vt.wasm"
           test -s "${RUNNER_TEMP}/zuko_vt.wasm"
           sh -n docs/install.sh
+          bash -n scripts/build_p2p_vendor.sh
+          bash -n scripts/e2e.sh
           python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")) + ["docs/zuko-logo.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'

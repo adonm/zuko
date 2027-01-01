@@ -10,17 +10,17 @@ priv enum SessionOutcome {
     FatalError { msg: str },
 }
 
-priv fn wout(text: str) needs { std.sys.Stdio } {
+pub fn wout(text: str) needs { std.sys.Stdio } {
     let _ = write_stdout_all(std.bytes.of_str(text))
 }
 
-priv fn eff_relay(r: str) -> str needs { std.sys.Env } {
+pub fn eff_relay(r: str) -> str needs { std.sys.Env } {
     if !r.trim().is_empty() { return r.trim() }
     if std.sys.Env.var("ZUKO_RELAY") is .Some(v) && !v.is_empty() { return v }
     DEFAULT_RELAY_URL
 }
 
-priv fn resolve_target_host(name: str) -> SavedHost needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn resolve_target_host(name: str) -> SavedHost needs { std.os.Libc, pty.PtySys, std.sys.Fs, std.sys.Env } fails { ZukoError } {
     let hp = hosts_path()
     match try lookup_host(hp, name) {
         .Ok(h) => h,
@@ -33,7 +33,7 @@ priv fn resolve_target_host(name: str) -> SavedHost needs { std.sys.Process, std
     }
 }
 
-priv fn bind_client_ep(device_seed: [u8; 32], relay: str) -> p2p_endpoint.Endpoint needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn bind_client_ep(device_seed: [u8; 32], relay: str) -> p2p_endpoint.Endpoint needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let cfg = pu_build_ep_cfg(device_seed, false, relay, relay.is_empty(), false, "", "", "")
     match p2p_endpoint.me_bind(cfg) {
         .Ok(e) => e,
@@ -43,7 +43,7 @@ priv fn bind_client_ep(device_seed: [u8; 32], relay: str) -> p2p_endpoint.Endpoi
 
 // --- Pairing ---
 
-priv fn pair_session_body(mut ep: p2p_endpoint.Endpoint, device_seed: [u8; 32], tok_str: str, name: str, relay: str) -> SavedHost needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn pair_session_body(mut ep: p2p_endpoint.Endpoint, device_seed: [u8; 32], tok_str: str, name: str, relay: str) -> SavedHost needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     if !relay.is_empty() {
         match p2p_endpoint.me_wait_ready(mut ep, 15_000u64) {
             .Ok(_) => (),
@@ -54,9 +54,16 @@ priv fn pair_session_body(mut ep: p2p_endpoint.Endpoint, device_seed: [u8; 32], 
         .Ok(k) => k,
         .Err(e) => fail ZukoError.Auth { msg: "invalid pairing token: $e" },
     }
-    let found = match p2p_endpoint.me_pair_lookup(mut ep, keys.lookup_pub, true, 15_000u64) {
-        .Ok(f) => f,
-        .Err(err) => fail ZukoError.Io { msg: "pair lookup failed: $err" },
+    let found: Option<p2p_endpoint.PairFound> = .None
+    let attempt: u64 = 0u64
+    while attempt < 8u64 {
+        attempt += 1u64
+        match p2p_endpoint.me_pair_lookup(mut ep, keys.lookup_pub, true, 8_000u64) {
+            .Ok(.Some(r)) => { found = .Some(r); break },
+            .Ok(.None) => (),
+            .Err(_) => (),
+        }
+        std.sys.Clock.sleep(std.time.millis(350))
     }
     let rec = match found {
         .Some(r) => r,
@@ -115,7 +122,7 @@ priv fn pair_session_body(mut ep: p2p_endpoint.Endpoint, device_seed: [u8; 32], 
     sh
 }
 
-priv fn pair_host(input: str, name: str, relay_url: str) -> SavedHost needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn pair_host(input: str, name: str, relay_url: str) -> SavedHost needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let tok_str = pu_canonical_pair_token(input)?
     let relay = eff_relay(relay_url)
     let device_seed = load_or_create_key(identity_path())?
@@ -125,22 +132,21 @@ priv fn pair_host(input: str, name: str, relay_url: str) -> SavedHost needs { st
     res?
 }
 
-pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool) -> () needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let h = pair_host(input, name, relay_url)?
     std.sys.Stdio.eprintln("[zuko] paired '${h.name}' (host key ${h.host_pub_hex[0u64..8u64].clone()}) — saved to hosts")
     if no_connect { return }
     connect_saved(h)?
 }
 
-pub fn run_claim(input: str, name: str, web_url: str, label: str, no_connect: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let _ = web_url
-    let n = if !name.is_empty() { name } else { label }
-    pair_and_connect(input, n, "", no_connect)?
-}
-
 // --- Stream RPC (`capture`, `send`) ---
 
-priv fn rpc_session(mut ep: p2p_endpoint.Endpoint, host_pub: [u8; 32], req_bytes: [u8]) -> RpcReply needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub enum ClientRpc {
+    Cap { lines: u64 },
+    Send { text: str, enter: bool, raw: bool },
+}
+
+pub fn rpc_session(mut ep: p2p_endpoint.Endpoint, host_pub: [u8; 32], tok: [u8; 16], move call: ClientRpc) -> RpcReply needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let opts = p2p_endpoint.me_dial_options()
     opts.protocol = ZUKO_PROTO_TERM
     opts.expected_peer_key = .RemoteKey
@@ -148,7 +154,11 @@ priv fn rpc_session(mut ep: p2p_endpoint.Endpoint, host_pub: [u8; 32], req_bytes
     let conn = pu_me(p2p_endpoint.me_dial(mut ep, host_pub, opts))?
     let st = pu_me(p2p_endpoint.me_open_stream(mut ep, conn.id))?
     pu_me(p2p_endpoint.me_send(mut ep, conn.id, st.id, encode_stream_hello(STREAM_KIND_RPC), 5_000u64))?
-    pu_me(p2p_endpoint.me_send(mut ep, conn.id, st.id, req_bytes, 5_000u64))?
+    let req_b = match move call {
+        ClientRpc.Cap { lines } => encode_rpc_capture(lines, tok),
+        ClientRpc.Send { text, enter, raw } => encode_rpc_send(text, enter, raw, tok),
+    }
+    pu_me(p2p_endpoint.me_send(mut ep, conn.id, st.id, req_b.view_of(), 5_000u64))?
     let rb = match p2p_endpoint.me_recv(mut ep, conn.id, st.id, 15_000u64) {
         .Ok(.Some(b)) => b,
         _ => fail ZukoError.Io { msg: "rpc stream closed without reply" },
@@ -157,18 +167,19 @@ priv fn rpc_session(mut ep: p2p_endpoint.Endpoint, host_pub: [u8; 32], req_bytes
     decode_rpc_reply(rb.view_of())
 }
 
-priv fn do_rpc(name: str, req_bytes: [u8]) -> RpcReply needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn do_rpc(name: str, move call: ClientRpc) -> RpcReply needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let h = resolve_target_host(name)?
     let device_seed = load_or_create_key(identity_path())?
     let host_pub = pu_hex32(h.host_pub_hex)?
+    let tok = derive_session_token(device_seed, h.host_pub_hex)
     let ep = bind_client_ep(device_seed, eff_relay(h.relay_url))?
-    let res = try rpc_session(mut ep, host_pub, req_bytes)
+    let res = try rpc_session(mut ep, host_pub, tok, move call)
     p2p_endpoint.me_close(move ep, .None, 150u64)
     res?
 }
 
-pub fn run_capture(name: str, lines: u64) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let r = do_rpc(name, encode_rpc_capture(lines))?
+pub fn run_capture(name: str, lines: u64) -> () needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    let r = do_rpc(name, ClientRpc.Cap { lines })?
     match r {
         .Capture { text } => wout(text),
         .Bad { why } => fail ZukoError.Io { msg: why },
@@ -176,12 +187,11 @@ pub fn run_capture(name: str, lines: u64) -> () needs { std.sys.Process, std.os.
     }
 }
 
-pub fn run_send(name: str, text: str, enter: bool, raw: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let r = do_rpc(name, encode_rpc_send(text, enter, raw))?
+pub fn run_send(name: str, text: str, enter: bool, raw: bool) -> () needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    let r = do_rpc(name, ClientRpc.Send { text: text.clone(), enter, raw })?
     match r {
         .Send { ok, msg } => {
             if !ok { fail ZukoError.Io { msg } }
-            if !msg.is_empty() { std.sys.Stdio.eprintln("$msg") }
         },
         .Bad { why } => fail ZukoError.Io { msg: why },
         _ => fail ZukoError.Io { msg: "unexpected rpc reply" },
@@ -190,7 +200,7 @@ pub fn run_send(name: str, text: str, enter: bool, raw: bool) -> () needs { std.
 
 // --- Interactive terminal session ---
 
-priv fn send_frame_p2p(mut ep: p2p_endpoint.Endpoint, conn_id: p2p_core.ConnId, sid: u16, f: Frame) -> bool needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+pub fn send_frame_p2p(mut ep: p2p_endpoint.Endpoint, conn_id: p2p_core.ConnId, sid: u16, f: Frame) -> bool needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let enc = match try encode_frame_bytes(f) {
         .Ok(b) => b,
         .Err(_) => return false,
@@ -207,7 +217,7 @@ priv fn process_term_frame(
     mut ep: p2p_endpoint.Endpoint,
     conn_id: p2p_core.ConnId,
     sid: u16,
-) -> SessionOutcome needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+) -> SessionOutcome needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     match f {
         Frame.Resumed { base_offset, is_owner: own, .. } => {
             attached = true
@@ -250,7 +260,7 @@ priv fn drain_term_once(
     mut is_owner: bool,
     mut attached: bool,
     max_frames: u64,
-) -> SessionOutcome needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+) -> SessionOutcome needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let n: u64 = 0u64
     while n < max_frames {
         let rr = p2p_endpoint.me_try_recv(mut ep, conn_id, sid)
@@ -274,13 +284,13 @@ priv fn drain_term_once(
     .Continue
 }
 
-priv fn run_attached_loop(
+pub fn run_attached_loop(
     mut ep: p2p_endpoint.Endpoint,
     conn_id: p2p_core.ConnId,
     sid: u16,
     is_owner_in: bool,
     mut last_rx_offset: u64,
-) -> SessionOutcome needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+) -> SessionOutcome needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let raw_tty = RawTty.enter()
     defer RawTty.restore(move raw_tty)
     let is_owner = is_owner_in
@@ -338,13 +348,13 @@ priv fn run_attached_loop(
     .Disconnected
 }
 
-priv fn session_io(
+pub fn session_io(
     mut ep: p2p_endpoint.Endpoint,
     host_pub: [u8; 32],
     token: [u8; 16],
     mut last_rx_offset: u64,
     passive: bool,
-) -> SessionOutcome needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+) -> SessionOutcome needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let opts = p2p_endpoint.me_dial_options()
     opts.protocol = ZUKO_PROTO_TERM
     opts.expected_peer_key = .RemoteKey
@@ -383,14 +393,14 @@ priv fn session_io(
     run_attached_loop(mut ep, conn.id, st.id, is_owner, mut last_rx_offset)
 }
 
-priv fn run_one_conn(
+pub fn run_one_conn(
     device_seed: [u8; 32],
     host_pub: [u8; 32],
     relay: str,
     token: [u8; 16],
     mut last_rx_offset: u64,
     passive: bool,
-) -> SessionOutcome needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+) -> SessionOutcome needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let ep0 = p2p_endpoint.me_bind(pu_build_ep_cfg(device_seed, false, relay, relay.is_empty(), false, "", "", ""))
     let ep = match ep0 {
         .Ok(e) => e,
@@ -401,11 +411,15 @@ priv fn run_one_conn(
     out
 }
 
-pub fn connect_saved(h: SavedHost) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn connect_saved(h: SavedHost) -> () needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let device_seed = load_or_create_key(identity_path())?
     let host_pub = pu_hex32(h.host_pub_hex)?
     let relay = eff_relay(h.relay_url)
     let token = derive_session_token(device_seed, h.host_pub_hex)
+    match try touch_host(hosts_path(), h.name) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("[zuko] warning: could not update host MRU timestamp"),
+    }
     let last_rx_offset: u64 = 0u64
     let passive = false
     let backoff_ms: u64 = 1_000u64
@@ -425,7 +439,7 @@ pub fn connect_saved(h: SavedHost) -> () needs { std.sys.Process, std.os.Libc, p
     }
 }
 
-pub fn connect_by_name(name: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn connect_by_name(name: str) -> () needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     match try lookup_host(hosts_path(), name) {
         .Ok(h) => connect_saved(h)?,
         .Err(e) => {
@@ -444,7 +458,7 @@ pub fn connect_by_name(name: str) -> () needs { std.sys.Process, std.os.Libc, pt
 
 // --- Local host control (`zuko share`) ---
 
-priv fn print_share_one(web_url: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn print_share_one(web_url: str) -> () needs { std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
     let cmd = if web_url.trim().is_empty() { "share" } else { "share ${web_url.trim()}" }
     let reply = pu_control_request(cmd)?
     let lines = reply.lines()
@@ -465,8 +479,7 @@ priv fn print_share_one(web_url: str) -> () needs { std.sys.Process, std.os.Libc
     }
 }
 
-pub fn run_share(web_url: str, count: u64, timeout_secs: u64) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let _ = timeout_secs
+pub fn run_share(web_url: str, count: u64) -> () needs { std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
     let n = if count == 0u64 { 1u64 } else if count > 8u64 { 8u64 } else { count }
     for i in 0u64..n {
         if i > 0u64 { std.sys.Stdio.eprintln("") }
@@ -476,7 +489,7 @@ pub fn run_share(web_url: str, count: u64, timeout_secs: u64) -> () needs { std.
 
 // --- Listing, revocation, reset ---
 
-pub fn run_ls(saved_only: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn run_ls(saved_only: bool) -> () needs { std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
     let hosts = load_hosts(hosts_path())?
     if hosts.is_empty() {
         wout("No saved hosts yet. Pair with: zuko <pair-code-or-url>\n")
@@ -502,7 +515,7 @@ pub fn run_ls(saved_only: bool) -> () needs { std.sys.Process, std.os.Libc, pty.
     }
 }
 
-pub fn run_rm(name: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn run_rm(name: str) -> () needs { std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { ZukoError } {
     let rh = remove_host(hosts_path(), name)?
     let rd = remove_device(devices_path(), name)?
     if !rh && !rd {
@@ -511,7 +524,7 @@ pub fn run_rm(name: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys,
     wout("Removed '$name'\n")
 }
 
-pub fn run_reset() -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+pub fn run_reset() -> () needs { std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } fails { ZukoError } {
     let fresh = pu_rand32()?
     write_private_bytes(identity_path(), std.bytes.of_str(std.enc.hex_str(fresh)))?
     save_hosts_all(hosts_path(), [])?

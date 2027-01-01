@@ -5,32 +5,32 @@
 <h1 align="center">zuko</h1>
 
 <p align="center">
-  Private remote terminals and on-demand live desktop sharing in one pure-<a href="https://github.com/anomalyco/blood">Blood</a> binary — zero open inbound ports.
+  Private remote terminals and on-demand live desktop sharing in one native <a href="https://github.com/anomalyco/blood">Blood</a> binary — peer-to-peer WebRTC with zero inbound ports.
 </p>
 
-> **Pre-alpha notice:** Blood's `std.crypto`, `pkg/tls`, and `pkg/http` are unaudited pre-alpha packages. Review before high-risk production use.
+> **Pre-alpha notice:** Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Review before high-risk production use.
 
 ![Zuko system architecture](diagrams/architecture.svg)
 
 ## Why zuko
 
-- **Zero inbound ports:** `zuko host` opens a single outbound blind-TLS [OpenTunnel](https://opentunnel.xyz) bridge while also serving direct LAN (`:7654`) for sub-millisecond local sessions.
-- **Installable Web PWA:** Served directly by the host and powered by Blood's `pkg/vt` compiled to zero-import `wasm32` (`zuko_vt.wasm`). No app stores required.
-- **Lossless resume & safe multi-viewer ownership:** Every PTY is mirrored in `pkg/vt` alongside a 512 KiB rolling ring buffer. Reconnects replay exact missed bytes (`DELTA`) or a clean state snapshot (`REHYDRATE`), and passive reconnects never shrink an active viewer's terminal.
-- **On-demand live desktop:** Switch to the **Desktop** tab in the PWA to stream Gamescope, Wayland (`xdg-desktop-portal`), or X11 via VA-API H.264 or GPU JPEG. Capture starts on first viewer and stops immediately on last leave.
+- **Zero inbound ports:** `zuko host` runs two `blood-p2p` endpoints in one process. NAT traversal uses ICE/STUN; if direct UDP fails, encrypted payloads ride the public blind relay `wss://p2p.anoma.ly/ws` (or your own relay / optional TURN).
+- **Installable Web PWA:** `https://zuko.adonm.dev/app/` (or static files from `web/`). Networking and pairing are browser-native WebRTC + WebCrypto via vendored `web/vendor/p2p.js`; WebAssembly powers only the `pkg/vt` terminal emulator (`zuko_vt.wasm`) rendered on canvas.
+- **Lossless resume & safe multi-viewer ownership:** Every PTY is mirrored in `pkg/vt` alongside a 512 KiB rolling ring buffer. Reconnects replay exact missed bytes (`DELTA`) or a clean state snapshot (`REHYDRATE`), and passive reconnects never shrink an active viewer's terminal. Detached shells live for 10 minutes.
+- **On-demand live desktop:** Switch to the **Desktop** tab in the PWA to stream Gamescope, Wayland ScreenCast portal, X11/XWayland, or the built-in pure-Blood test pattern as dirty 64×64 tiles. Capture starts when a desktop channel attaches and stops when it closes.
 
 ## Quick start
 
 ```sh
-# 1. Start the host (OpenTunnel HTTPS/WSS + direct LAN :7654)
+# 1. Start the host (blood-p2p relay + LAN static PWA on :7654)
 zuko host
 
-# 2. Mint a one-time pairing URL + terminal QR code
+# 2. Mint another single-use pairing code, link, and terminal QR (host must be running)
 zuko share
 
-# 3. Scan the QR on mobile, or claim from another machine's CLI
-zuko claim 'https://zuko.<id>.opentunnel.xyz/#pair=<code-here>' --as home
+# 3. Scan the QR in a browser, or pair and connect from another machine's CLI
+zuko pair 'https://zuko.adonm.dev/app/#<code-here>' --as home
 zuko home
 ```
 
-Next: [Getting started](getting-started.md) · [Host daemon](host.md) · [Web PWA & CLI](clients.md) · [Protocol (`zuko/3`)](protocol.md)
+Next: [Getting started](getting-started.md) · [Host daemon](host.md) · [Web PWA & CLI](clients.md) · [Live desktop](desktop.md) · [Protocol (zuko/1 & WebRTC)](protocol.md)

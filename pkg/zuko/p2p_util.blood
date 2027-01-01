@@ -99,7 +99,7 @@ pub fn pu_resolve_bin(cand: str) -> Option<str> needs { std.sys.Env, std.sys.Fs 
     let trimmed = cand.trim()
     if trimmed.is_empty() { return .None }
     if trimmed.starts_with("/") {
-        let ok = std.sys.Fs.exists(trimmed) catch { _ => false }
+        let ok = std.sys.Fs.exists(trimmed) catch { std.sys.IoError { .. } => false }
         return if ok { .Some(trimmed.clone()) } else { .None }
     }
     if std.sys.Env.var("PATH") is .Some(path_env) {
@@ -107,7 +107,7 @@ pub fn pu_resolve_bin(cand: str) -> Option<str> needs { std.sys.Env, std.sys.Fs 
         for i in 0u64..dirs.len() {
             if !dirs[i].is_empty() {
                 let full = std.path.join(dirs[i], trimmed)
-                let ok = std.sys.Fs.exists(full) catch { _ => false }
+                let ok = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
                 if ok { return .Some(full) }
             }
         }
@@ -161,7 +161,7 @@ pub fn pu_control_request(cmd_line: str) -> str
     let fd = std.sys.Net.connect(addr, .None) catch {
         _ => fail ZukoError.Io { msg: "local zuko host control socket unreachable" },
     }
-    std.sys.Net.set_nonblocking(fd, true) catch { _ => () }
+    match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => (), .Err(_) => () }
     let req = std.bytes.of_str("${ci.token_hex}\t${cmd_line}\n")
     let tx = std.bytes.Bytes.new()
     tx.push_bytes(req.view_of())

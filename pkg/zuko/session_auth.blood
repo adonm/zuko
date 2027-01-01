@@ -19,6 +19,7 @@ pub enum SessionAuthError {
     TooLarge,
 }
 
+@derive(Copy)
 pub struct SessionCrypto {
     pub key: [u8; 32],
     pub tx_ctr: u64,
@@ -33,36 +34,36 @@ pub struct ClientAuthParts {
     pub c_eph_pub: [u8; 32],
 }
 
-priv fn read_arr32(b: [u8], off: u64) -> [u8; 32] {
+pub fn read_arr32(b: [u8], off: u64) -> [u8; 32] {
     let out: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 { out[i] = b[off + i] }
     out
 }
 
-priv fn read_arr64(b: [u8], off: u64) -> [u8; 64] {
+pub fn read_arr64(b: [u8], off: u64) -> [u8; 64] {
     let out: [u8; 64] = [0u8; 64]
     for i in 0u64..64u64 { out[i] = b[off + i] }
     out
 }
 
-priv fn sa_read_u64_be(b: [u8], off: u64) -> u64 {
+pub fn sa_read_u64_be(b: [u8], off: u64) -> u64 {
     let v: u64 = 0u64
     for i in 0u64..8u64 { v = (v << 8u64) | b[off + i].to_u64() }
     v
 }
 
-priv fn sa_push_u64_be(mut b: std.bytes.Bytes, v: u64) {
+pub fn sa_push_u64_be(mut b: std.bytes.Bytes, v: u64) {
     for i in 0u64..8u64 {
         let shift = 56u64 - i * 8u64
         b.push_byte(((v >> shift) & 0xFFu64).to_u8())
     }
 }
 
-priv fn sa_push32(mut b: std.bytes.Bytes, a: [u8; 32]) {
+pub fn sa_push32(mut b: std.bytes.Bytes, a: [u8; 32]) {
     for i in 0u64..32u64 { b.push_byte(a[i]) }
 }
 
-priv fn derive_session_key(dh: [u8; 32], host_pub: [u8; 32], device_pub: [u8; 32], h_nonce: [u8; 32], c_nonce: [u8; 32], kind: u8) -> [u8; 32] fails { SessionAuthError } {
+pub fn derive_session_key(dh: [u8; 32], host_pub: [u8; 32], device_pub: [u8; 32], h_nonce: [u8; 32], c_nonce: [u8; 32], kind: u8) -> [u8; 32] fails { SessionAuthError } {
     let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("zuko-session-v1"), dh)
     let info = std.bytes.Bytes.new()
     info.push_str("key")
@@ -74,10 +75,6 @@ priv fn derive_session_key(dh: [u8; 32], host_pub: [u8; 32], device_pub: [u8; 32
     let okm = std.crypto.hkdf_sha256_expand(prk, info.view_of(), 32u64) catch { _ => fail SessionAuthError.BadDh }
     if okm.len() != 32u64 { fail SessionAuthError.BadDh }
     read_arr32(okm, 0u64)
-}
-
-pub fn auth_ed_public(sk: [u8; 32]) -> [u8; 32] {
-    std.crypto.ed25519_public(sk)
 }
 
 /// Builds `ClientAuth` (163 bytes): `0xA1 0x01 kind || device_pub || c_nonce || c_eph_pub || sig`.
@@ -222,4 +219,50 @@ pub fn session_open(mut sc: SessionCrypto, wire: [u8]) -> Vec<u8> fails { Sessio
     std.crypto.aes_gcm_open(sc.key, nonce.view_of(), [], wire[8u64..wire.len], mut out) catch { _ => fail SessionAuthError.BadTag }
     sc.rx_ctr += 1u64
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pure crypto self-test used by `zuko doctor` (Ed25519 + X25519 + HKDF + AES-GCM roundtrip).
+pub fn session_auth_self_test() -> bool {
+    let host_sk: [u8; 32] = [0u8; 32]
+    let device_sk: [u8; 32] = [0u8; 32]
+    let c_nonce: [u8; 32] = [0u8; 32]
+    let c_eph: [u8; 32] = [0u8; 32]
+    let h_nonce: [u8; 32] = [0u8; 32]
+    let h_eph: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        host_sk[i] = i.to_u8()
+        device_sk[i] = (i + 32u64).to_u8()
+        c_nonce[i] = (i + 64u64).to_u8()
+        c_eph[i] = (i + 96u64).to_u8()
+        h_nonce[i] = (i + 128u64).to_u8()
+        h_eph[i] = (i + 160u64).to_u8()
+    }
+    let host_pub = std.crypto.ed25519_public(host_sk)
+    let ca = match try build_client_auth(device_sk, host_pub, c_nonce, c_eph, AUTH_KIND_TERM) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let parts = match try parse_client_auth(ca.view_of(), host_pub) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let (sbytes, hsc) = match try build_server_auth(host_sk, host_pub, parts, h_nonce, h_eph) {
+        .Ok(pair) => pair,
+        .Err(_) => return false,
+    }
+    let csc = match try verify_server_auth(device_sk, host_pub, c_nonce, c_eph, AUTH_KIND_TERM, sbytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !std.crypto.ct_eq(hsc.key, csc.key) { return false }
+    let msg = std.bytes.of_str("zuko-self-test")
+    let sealed = match try session_seal(mut csc, msg.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let opened = match try session_open(mut hsc, sealed.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    std.crypto.ct_eq(opened.view_of(), msg.view_of())
 }

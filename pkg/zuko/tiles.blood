@@ -26,9 +26,7 @@ pub enum TileEncoding {
 /// Errors produced while encoding a frame.
 @derive(Copy, Eq, Show)
 pub enum TileError {
-    InvalidDimensions
     BufferSizeMismatch { got: u64, want: u64 }
-    UnknownEncoding { raw: u8 }
 }
 
 /// Statistics returned after encoding a single frame.
@@ -48,15 +46,6 @@ pub fn TileEncoding.to_u8(e: TileEncoding) -> u8 {
         .Solid => 0u8
         .Raw => 1u8
         .DeflateRaw => 2u8
-    }
-}
-
-pub fn TileEncoding.from_u8(raw: u8) -> TileEncoding fails { TileError } {
-    match raw {
-        0u8 => .Solid
-        1u8 => .Raw
-        2u8 => .DeflateRaw
-        _ => fail .UnknownEncoding { raw }
     }
 }
 

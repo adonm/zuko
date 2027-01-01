@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
         type: string
 
@@ -16,6 +16,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.28"
+  BLOOD_CC: clang
 
 jobs:
   build:
@@ -45,13 +46,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install wasm-ld (Linux x86_64)
-        if: matrix.build_wasm
+      - name: Install clang and lld (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          sudo apt-get install -y --no-install-recommends clang lld
 
       - name: Cache Blood toolchain
         id: blood-cache
@@ -128,8 +129,10 @@ jobs:
           cp "${RUNNER_TEMP}/zuko" "${stage}/zuko"
           chmod 755 "${stage}/zuko"
           cp -R web "${stage}/web"
+          chmod -R a+rX "${stage}/web"
           if [ -s "${RUNNER_TEMP}/zuko_vt.wasm" ]; then
             cp "${RUNNER_TEMP}/zuko_vt.wasm" "${stage}/web/zuko_vt.wasm"
+            chmod 755 "${stage}/web/zuko_vt.wasm"
           fi
           cp LICENSE README.md "${stage}/"
           archive="dist/zuko-${TAG}-${TARGET}.tar.gz"

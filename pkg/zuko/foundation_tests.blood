@@ -7,8 +7,9 @@ test "wire frames, rpc and desktop msgs round-trip" {
     assert n == enc.len()
     assert dec is .Resume { last_offset: 42u64, .. }
 
-    let req = decode_rpc_request(encode_rpc_send("ls -la", true, false).view_of())
-    assert req is .Send { text: "ls -la", enter: true, raw: false }
+    let rt: [u8; 16] = [3u8; 16]
+    let req = decode_rpc_request(encode_rpc_send("ls -la", true, false, rt).view_of())
+    assert req is .Send { text: "ls -la", enter: true, raw: false, .. }
     let r = decode_rpc_reply(encode_rpc_info_reply("abcd", "home", "0.3.0").view_of())
     assert r is .Info { host_id: "abcd", name: "home", .. }
     assert sanitize_paste_text("ok\x1b[31m\u{202e}bad") == "ok[31mbad"
@@ -25,7 +26,7 @@ test "store keys, hosts, devices and control round-trip" {
         assert std.crypto.ct_eq(k1, k2)
 
         let hp = std.path.join(base, "hosts")
-        let h = SavedHost { name: "home", host_pub_hex: "ab".clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 }
+        let h = SavedHost { name: "home", host_pub_hex: "ab", relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 }
         // use valid 64-hex string for parser
         let hx = std.enc.hex_str(k1)
         save_host(hp, SavedHost { name: "home", host_pub_hex: hx.clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 })?

@@ -111,6 +111,7 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
     }
     let kpath = identity_path()
     let key = load_or_create_key(kpath)?
+    let crypto_ok = session_auth_self_test()
     let pub_hex = std.enc.hex_str(std.crypto.ed25519_public(key))
     let hosts: Vec<SavedHost> = load_hosts(hosts_path())?
     let devices: Vec<DeviceRecord> = load_devices(devices_path())?
@@ -175,6 +176,10 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
         out.push(":")
         out.push(std.json.encode(relay_source))
         out.push(",")
+        out.push(std.json.encode("crypto_selftest"))
+        out.push(":")
+        out.push(svc_bool_str(crypto_ok))
+        out.push(",")
         out.push(std.json.encode("tools"))
         out.push(":{")
         out.push(std.json.encode("host-spawn"))
@@ -206,6 +211,7 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
         svc_println("[ok] config dir: $cdir")
         svc_println("[ok] identity key: $kpath")
         svc_println("[ok] public key: $pub_hex")
+        svc_println(svc_tool_line("crypto self-test", crypto_ok))
         svc_println("[ok] saved hosts: ${hosts.len()}")
         svc_println("[ok] authorized devices: ${devices.len()}")
         if host_running {

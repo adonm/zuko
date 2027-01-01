@@ -1,11 +1,5 @@
-/// Cross-platform raw TTY guard, window-size reader, and interactive host picker
-/// backed by Blood's `std.sys.Tty`, `std.sys.Stdio`, and `std.sys.Poll` (zero FFI).
+/// Cross-platform raw TTY guard and window-size reader backed by Blood's `std.sys.Tty`, `std.sys.Stdio`, and `std.sys.Poll` (zero FFI).
 namespace zuko
-
-/// Returns `true` when both stdin (0) and stdout (1) are TTYs.
-pub fn is_interactive_tty() -> bool needs { std.sys.Stdio } {
-    std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
-}
 
 /// Reads the current terminal window size in cells and pixels via `std.sys.Tty.winsize`.
 pub fn query_tty_size() -> std.sys.Winsize needs { std.sys.Tty } {
@@ -100,55 +94,4 @@ pub fn RawTty.restore(move t: RawTty) needs { std.sys.Stdio, std.sys.Tty, std.sy
 pub fn write_stdout_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
     true
-}
-
-/// Interactive numbered/fuzzy host picker for bare `zuko` on a TTY.
-pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
-    needs { std.sys.Stdio } {
-    if hosts.is_empty() { return .None }
-    std.sys.Stdio.eprintln("Select a host to connect (enter number or name filter, empty to cancel):")
-    for i in 0u64..hosts.len() {
-        std.sys.Stdio.eprintln("  ${i + 1u64}) ${hosts[i].name}  (${hosts[i].relay_url})")
-    }
-    std.sys.Stdio.eprintln("> ")
-    let line_buf = std.bytes.Bytes.new()
-    let n = std.sys.Stdio.read_in(mut line_buf) catch { std.sys.IoError { .. } => return .None }
-    if n == 0u64 { return .None }
-    let raw = std.text.from_utf8_lossy(line_buf.view_of())
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
-
-    let parsed_num: Option<u64> = try std.num.parse_u64(trimmed)
-    if parsed_num is .Some(num) {
-        if num >= 1u64 && num <= hosts.len() {
-            let h = hosts[num - 1u64]
-            return .Some(h.clone())
-        }
-    }
-
-    // Score using Blood's `pkg/fuzzy` matcher!
-    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
-    let needle = std.bytes.of_str(trimmed)
-    let best_idx: Option<u64> = .None
-    let best_score: i64 = -1i64
-    for i in 0u64..hosts.len() {
-        if hosts[i].name == trimmed {
-            let h = hosts[i]
-            return .Some(h.clone())
-        }
-        let hay = std.bytes.of_str(hosts[i].name)
-        if matcher.score_only(needle.view_of(), hay.view_of()) is .Some(sc) {
-            if sc > best_score {
-                best_score = sc
-                best_idx = .Some(i)
-            }
-        }
-    }
-    match best_idx {
-        .Some(idx) => {
-            let h = hosts[idx]
-            .Some(h.clone())
-        },
-        .None => .None,
-    }
 }

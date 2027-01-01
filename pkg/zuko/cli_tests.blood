@@ -147,14 +147,13 @@ test "subcommand --help exits 0 and bogus flags exit 2" {
 test "parses host flags and defaults" {
     let c = ct_parse(["host", "--local", "--port", "9000", "--view-only"])?
     match c {
-        Cli.Host { local, port, view_only, desktop_fps, desktop_backend, no_desktop, ask_approve, shell_args, .. } => {
+        Cli.Host { local, port, view_only, desktop_fps, desktop_backend, no_desktop, shell_args, .. } => {
             assert local
             assert port == 9000u16
             assert view_only
             assert desktop_fps == 20u8
             assert desktop_backend == "auto"
             assert !no_desktop
-            assert !ask_approve
             assert shell_args.len() == 0u64
         },
         _ => assert false,
@@ -174,10 +173,9 @@ test "parses host flags and defaults" {
         "--turn-user", "u",
         "--turn-pass", "p",
         "--no-desktop",
-        "--ask",
     ])?
     match full {
-        Cli.Host { relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, no_desktop, ask_approve, .. } => {
+        Cli.Host { relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, no_desktop, .. } => {
             assert relay == "wss://r"
             assert shell == "/bin/zsh"
             assert shell_args == ["a", "b"]
@@ -190,7 +188,6 @@ test "parses host flags and defaults" {
             assert turn_user == "u"
             assert turn_pass == "p"
             assert no_desktop
-            assert ask_approve
         },
         _ => assert false,
     }
@@ -223,14 +220,14 @@ test "parses capture, send, share, ls, rm, reset, doctor, service, completions" 
         _ => assert false,
     }
     match ct_parse(["share"])? {
-        Cli.Share { url, count, timeout_secs } => {
-            assert url == "" && count == 1u64 && timeout_secs == 300u64
+        Cli.Share { url, count } => {
+            assert url == "" && count == 1u64
         },
         _ => assert false,
     }
-    match ct_parse(["share", "--url", "https://x", "--count", "3", "--timeout", "60"])? {
-        Cli.Share { url, count, timeout_secs } => {
-            assert url == "https://x" && count == 3u64 && timeout_secs == 60u64
+    match ct_parse(["share", "--url", "https://x", "--count", "3"])? {
+        Cli.Share { url, count } => {
+            assert url == "https://x" && count == 3u64
         },
         _ => assert false,
     }

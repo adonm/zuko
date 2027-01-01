@@ -8,12 +8,12 @@
 curl -fsSL https://zuko.adonm.dev/install.sh | sh
 ```
 
-The installer downloads the matching drop-in tarball from [GitHub Releases](https://github.com/adonm/zuko/releases), verifies `SHA256SUMS.txt`, unpacks `zuko` and `web/` to `~/.local/share/zuko`, and symlinks `~/.local/bin/zuko`.
+The installer downloads the matching drop-in tarball from [GitHub Releases](https://github.com/adonm/zuko/releases), verifies `SHA256SUMS.txt`, unpacks `zuko` and `web/` to `~/.local/share/zuko` (`$XDG_DATA_HOME/zuko` or `ZUKO_HOME`), and symlinks `~/.local/bin/zuko` (`ZUKO_BIN_DIR`).
 
-Pin a release or install path with environment variables:
+Pin a release with `ZUKO_VERSION`:
 
 ```sh
-ZUKO_VERSION=v0.2.0 ZUKO_BIN_DIR="$HOME/bin" \
+ZUKO_VERSION=v0.3.0 ZUKO_BIN_DIR="$HOME/bin" \
   curl -fsSL https://zuko.adonm.dev/install.sh | sh
 ```
 
@@ -28,7 +28,7 @@ tar -xzf zuko-<tag>-<target>.tar.gz
 
 ### Build from source
 
-Requires Blood `0.0.28` (`blood`) and `clang` (`lld` / `wasm-ld` only if rebuilding `web/zuko_vt.wasm`):
+Requires Blood `0.0.28` (`blood`), a C compiler (`clang`, used for FFI static archives), and `lld`/`wasm-ld` only if rebuilding `web/zuko_vt.wasm`:
 
 ```sh
 git clone https://github.com/adonm/zuko.git
@@ -40,40 +40,51 @@ blood build zuko.main --release -o zuko
 ## Run the host
 
 ```sh
-# Public HTTPS/WSS via OpenTunnel + direct LAN (:7654)
+# Public blood-p2p relay + LAN static PWA server on :7654
 zuko host
 
-# Local network / loopback only (no OpenTunnel)
+# Direct / LAN only: no public relay URLs and no automatic STUN (add --turn if needed)
 zuko host --local --port 7654
 ```
 
-`zuko host` looks for PWA assets in `--web-dir`, then `./web`, then `$XDG_DATA_HOME/zuko/web` (default `~/.local/share/zuko/web`).
+On startup `zuko host` loads or creates `~/.config/zuko/identity.key`, binds two `blood-p2p` endpoints, starts the loopback control socket, serves the static PWA on port 7654, and prints its host key, relay, an initial single-use pairing code/link, and a terminal QR code.
+
+PWA assets are resolved from `--web-dir`, then `./web`, then `$XDG_DATA_HOME/zuko/web`, then `~/.local/share/zuko/web`.
 
 ## Pair a device
 
-On the host, generate a one-time pairing code (`<adjective>-<noun>-<hex>`), URL, and Unicode QR code:
+Every pairing code is 22 base64url characters (128-bit), single-use, and valid for about 5 minutes. `zuko host` prints one at startup; mint more while the host is running with:
 
 ```sh
 zuko share
 ```
 
-- **Phone / browser:** Scan the QR code. The Web PWA consumes the `#pair=<code>` fragment, scrubs it from the URL, derives a host-scoped token, and connects automatically.
-- **CLI client:** Claim and save the host on another machine:
+This prints the pair URL and QR to the terminal (the bare URL goes to stdout; the code, instructions, and QR go to stderr). The default link is `https://zuko.adonm.dev/app/#<22-char-code>`; override the PWA base with `zuko share --url https://example.com/app/`.
+
+- **Phone / desktop browser:** Open the link or scan the QR. The Web PWA consumes the `#<code>` (or `#pair=<code>`) fragment on load, scrubs it from the URL bar with `history.replaceState`, pairs, and connects automatically. You can also paste the code or full link into the landing page. The browser needs a secure context (`https://` or `http://localhost`/`127.0.0.1`) for `crypto.subtle`.
+- **CLI client:** Pair and save the host from another machine:
 
 ```sh
-zuko claim 'https://zuko.<id>.opentunnel.xyz/#pair=<code-here>' --as home
+zuko pair 'https://zuko.adonm.dev/app/#<22-char-code>' --as home
+# or just the code:
+zuko <22-char-code> --as home
 ```
 
-Reconnect later by name or with the interactive picker:
+Then reconnect later by name or with the interactive picker:
 
 ```sh
 zuko home      # direct connect
-zuko           # interactive fuzzy picker (TTY) or host list
+zuko           # interactive picker (TTY) or saved-host list
 ```
 
-## Automatic LAN fast-path
+CLI pairing enrolls the client's device public key on the host (`~/.config/zuko/devices`). Later native connections are accepted only when that device key is authorized. Browser pairing likewise enrolls the browser's persistent device key; desktop sessions reuse it.
 
-When `zuko host` runs over OpenTunnel, it also advertises its direct LAN URL (`http://<lan-ip>:7654`) in `/api/info`:
+## Migration from 0.2.x
 
-- The **CLI** probes `/api/ping` on the LAN address first and switches transparently when reachable.
-- The **Web PWA** shows a one-tap **LAN / Remote** button that transfers the session token without re-pairing.
+Version `0.3.0` replaced the OpenTunnel WebSocket transport with `blood-p2p` WebRTC. Saved hosts and authorized devices from older releases are not interoperable; re-pair each device once with a fresh 22-character code or link from `zuko host` / `zuko share`.
+
+## Troubleshooting
+
+- Run `zuko doctor` (or `zuko doctor --json`) to check the identity key, the `session_auth` crypto self-test, the configured relay, whether a local host is running, container detection, and desktop tool availability.
+- If the browser reports a missing `crypto.subtle`, open the PWA over `https://` (or `http://localhost`).
+- If pairing says the code is expired, run `zuko share` again on the host; codes are single-use and expire after about 5 minutes.

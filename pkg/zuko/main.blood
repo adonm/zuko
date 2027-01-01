@@ -6,7 +6,7 @@ namespace zuko
     name: "zuko",
     about: "Private remote terminals and on-demand desktop sharing over Blood P2P",
     version: "zuko 0.3.0",
-    after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko share --count 1 --timeout 300",
+    after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko share --count 1",
 )
 pub enum Cli {
     @cli.Command(root: true, help: "Pick a saved host interactively, or list saved hosts")
@@ -29,7 +29,7 @@ pub enum Cli {
     },
     @cli.Command(help: "Serve terminals and desktop sharing")
     Host {
-        @cli.Command(long: "local", help: "Only listen on loopback (no relay)")
+        @cli.Command(long: "local", help: "Direct/LAN P2P only: no relay and STUN disabled (pair from LAN or pre-paired peers)")
         local: bool = false,
         @cli.Command(long: "port", help: "Local port (0 disables the LAN PWA server)")
         port: u16 = 7654u16,
@@ -45,7 +45,7 @@ pub enum Cli {
         label: str = "",
         @cli.Command(long: "desktop-backend", help: "Desktop backend: auto, gamescope, portal, x11 or test")
         desktop_backend: str = "auto",
-        @cli.Command(long: "desktop-fps", help: "Desktop target frame rate (1..30)")
+        @cli.Command(long: "desktop-fps", help: "Desktop target frame rate (1..60)")
         desktop_fps: u8 = 20u8,
         @cli.Command(long: "web-dir", help: "Directory holding PWA assets")
         web_dir: str = "",
@@ -59,8 +59,6 @@ pub enum Cli {
         view_only: bool = false,
         @cli.Command(long: "no-desktop", help: "Disable desktop sharing")
         no_desktop: bool = false,
-        @cli.Command(long: "ask", help: "Ask before each share/pair approval")
-        ask_approve: bool = false,
     },
     @cli.Command(help: "Generate one-time pairing code, URL and QR")
     Share {
@@ -68,8 +66,6 @@ pub enum Cli {
         url: str = "",
         @cli.Command(long: "count", help: "Number of pairing codes")
         count: u64 = 1u64,
-        @cli.Command(long: "timeout", help: "Pairing expiry in seconds")
-        timeout_secs: u64 = 300u64,
     },
     @cli.Command(help: "Capture plain terminal screen from a host VT mirror")
     Capture {
@@ -237,7 +233,7 @@ pub fn mc_pick_host(hosts: Vec<SavedHost>) -> Option<str> needs { std.sys.Stdio 
 }
 
 priv fn mc_home() -> ()
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns }
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns }
     fails { ZukoError } {
     let hosts = load_hosts(hosts_path())?
     if hosts.is_empty() {
@@ -280,7 +276,7 @@ priv fn mc_dispatch(move c: Cli) -> ()
         Cli.Home => mc_home()?,
         Cli.Connect { name } => connect_by_name(name)?,
         Cli.Pair { input, as_name, url, no_connect } => pair_and_connect(input, as_name, url, no_connect)?,
-        Cli.Host { local, port, relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, view_only, no_desktop, ask_approve } => {
+        Cli.Host { local, port, relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, view_only, no_desktop } => {
             let relay_url = if relay.is_empty() { DEFAULT_RELAY_URL.clone() } else { relay }
             run_host(HostLaunchOptions {
                 local_only: local,
@@ -298,10 +294,9 @@ priv fn mc_dispatch(move c: Cli) -> ()
                 turn_pass,
                 view_only,
                 no_desktop,
-                ask_approve,
             })?
         },
-        Cli.Share { url, count, timeout_secs } => run_share(url, count, timeout_secs)?,
+        Cli.Share { url, count } => run_share(url, count)?,
         Cli.Capture { name, lines } => run_capture(name, lines)?,
         Cli.Send { name, enter, raw, texts } => {
             if texts.is_empty() {

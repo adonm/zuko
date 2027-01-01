@@ -11,6 +11,6 @@
 
 # Internals
 
-- [Protocol (`zuko/3`)](protocol.md)
+- [Protocol (zuko/1 & WebRTC)](protocol.md)
 - [Security](security.md)
 - [Building & CI](building.md)

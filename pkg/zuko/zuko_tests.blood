@@ -1,1 +1,57 @@
+/// Consolidated unit tests for `zuko`: frame codec, paste sanitizer, token helpers, QR, and OutputMirror.
 namespace zuko
+
+test "zuko frames round-trip and paste sanitizer strips ESC and BiDi" {
+    let tok: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let frames: Vec<Frame> = [
+        Frame.Resume { token: tok, last_offset: 123456u64, cols: 120u16, rows: 40u16, pixel_width: 960u16, pixel_height: 640u16, passive: true },
+        Frame.Resumed { token: tok, base_offset: 123456u64, mode: RESUME_MODE_DELTA, is_owner: false },
+        Frame.Takeover { cols: 100u16, rows: 30u16, pixel_width: 800u16, pixel_height: 480u16 },
+        Frame.Ownership { is_owner: true },
+        Frame.DataChunk { offset: 999u64, bytes: [65u8, 66u8, 67u8] },
+        Frame.Resize { cols: 80u16, rows: 24u16, pixel_width: 0u16, pixel_height: 0u16 },
+        Frame.Ping { nonce: 42u64 },
+        Frame.Pong { nonce: 42u64 },
+        Frame.Error { code: 0x01u8, message: "denied" },
+    ]
+    for i in 0u64..frames.len() {
+        let encoded = encode_frame_bytes(frames[i])?
+        let (decoded, used) = decode_frame(encoded.view_of())?
+        assert used == encoded.len()
+        assert decoded == frames[i]
+    }
+    let dirty = "echo \x1b[31mhi\t\n\r\x07\x7f\u{202E}evil\u{2066}ok"
+    assert sanitize_paste_text(dirty) == "echo [31mhi\t\n\revilok"
+}
+
+test "session token derivation, hex roundtrip, and blood-qr render" {
+    let key: [u8; 32] = [7u8; 32]
+    let t1 = derive_session_token(key, "host-a")
+    let t2 = derive_session_token(key, "host-b")
+    assert !std.crypto.ct_eq(t1, t2)
+    assert token_to_hex(t1).len() == 32u64
+    let .Some(m) = qr.QrMatrix.encode("https://zuko.adonm.dev/app/#AbCdEfGhIjKlMnOpQrStAw") else { assert false; return }
+    assert m.size >= 21u64
+    assert !m.to_terminal().is_empty()
+}
+
+test "OutputMirror supports delta resume, VT rehydration, plain capture, and DSR replies" {
+    let m = OutputMirror.new(24u16, 80u16)
+    m.record(std.bytes.of_str("hello ").view_of())
+    let off1 = m.stream_offset
+    assert off1 == 6u64
+    m.record(std.bytes.of_str("world\r\n").view_of())
+
+    let .Some(delta) = m.resume_delta(off1) else { assert false; return }
+    let .Ok(delta_str) = try std.text.from_utf8(delta) else { assert false; return }
+    assert delta_str == "world\r\n"
+    assert m.resume_delta(0u64) == .None
+    assert m.resume_delta(m.stream_offset + 1u64) == .None
+
+    let .Ok(snap) = try std.text.from_utf8(m.rehydrate_vt()) else { assert false; return }
+    assert snap.contains("hello world")
+    assert m.capture_plain(100u64).contains("hello world")
+
+    m.record(std.bytes.of_str("\x1b[6n").view_of())
+    assert !m.pending_replies.is_empty()
+}

@@ -2,7 +2,11 @@ Workspace {
     toolchain: "0.0.28"
     members: ["pkg/*"]
     grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["p2p_conn", "p2p_dtls"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_dtls" }, caps: [.Fs] }
+        Grant { via: ["p2p_conn", "p2p_ice"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Grant { via: ["p2p_conn", "p2p_relay"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Grant { via: ["p2p_conn", "p2p_sctp"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_sctp" }, caps: [.Fs] }
+        Grant { via: ["p2p_conn", "p2p_stun"], source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Grant { via: ["p2p_core", "tls"], source: .Blood, caps: [.Fs] }
     ]
 }
