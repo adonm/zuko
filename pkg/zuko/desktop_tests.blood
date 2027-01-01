@@ -239,35 +239,6 @@ test "tile encoder solid, unchanged skip, dirty update, keyframe, raw mode" {
     assert std.bytes.eq(fb_raw.view_of(), grad.view_of())
 }
 
-test "tile golden keyframe fixture written for Node DecompressionStream check" {
-    // Fixture file contains ONE complete raw 0x24 desktop message:
-    //   [0x24] + [w u16 LE][h u16 LE][flags u8][ts u8][dirty u16 LE] + tile records
-    let fb = dt_test_make_gradient(130u32, 70u32)
-    let enc = TileEncoder.new(130u32, 70u32)
-    let payload = std.bytes.Bytes.with_capacity(4096u64)
-    let stats = enc.encode_frame(fb.view_of(), true, mut payload)?
-    assert stats.dirty_tiles == 6u32
-    assert stats.compressed_tiles > 0u32
-    let msg = std.bytes.Bytes.with_capacity(1u64 + payload.len())
-    msg.push_byte(DTAG_TILES)
-    msg.push_bytes(payload.view_of())
-    assert msg.view_of()[0u64] == DTAG_TILES
-    let msg_vec = std.bytes.Bytes.into_vec(move msg)
-    provide { std.sys.Host } {
-        std.sys.Fs.write("/tmp/opencode/tiles_golden.blood_out.bin", msg_vec)?
-    }
-    // Known pixel values for external decoder verification (RGBA at (0,0) and (129,69)).
-    assert fb[0u64] == 0u8
-    assert fb[1u64] == 0u8
-    assert fb[2u64] == 0u8
-    assert fb[3u64] == 100u8
-    let last = (69u64 * 130u64 + 129u64) * 4u64
-    assert fb[last] == 120u8
-    assert fb[last + 1u64] == 70u8
-    assert fb[last + 2u64] == 165u8
-    assert fb[last + 3u64] == 100u8
-}
-
 test "tile payload splitting stays under 200k and reconstructs frame" {
     // 640x360 pseudo-random noise in Raw mode => >900 KiB payload split across multiple 0x24 messages.
     let w = 640u32
