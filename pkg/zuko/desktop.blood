@@ -1,7 +1,7 @@
 /// Placeholder desktop session matching target API (replaced by desktop agent).
 namespace zuko
 
-pub linear struct DesktopSession {
+pub struct DesktopSession {
     started: bool,
     backend_name: str,
     fps: u8,

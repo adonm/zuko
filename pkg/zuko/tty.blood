@@ -108,7 +108,7 @@ pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
     if hosts.is_empty() { return .None }
     std.sys.Stdio.eprintln("Select a host to connect (enter number or name filter, empty to cancel):")
     for i in 0u64..hosts.len() {
-        std.sys.Stdio.eprintln("  ${i + 1u64}) ${hosts[i].name}  (${hosts[i].url})")
+        std.sys.Stdio.eprintln("  ${i + 1u64}) ${hosts[i].name}  (${hosts[i].relay_url})")
     }
     std.sys.Stdio.eprintln("> ")
     let line_buf = std.bytes.Bytes.new()
@@ -122,7 +122,7 @@ pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
     if parsed_num is .Some(num) {
         if num >= 1u64 && num <= hosts.len() {
             let h = hosts[num - 1u64]
-            return .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+            return .Some(h.clone())
         }
     }
 
@@ -134,7 +134,7 @@ pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
     for i in 0u64..hosts.len() {
         if hosts[i].name == trimmed {
             let h = hosts[i]
-            return .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+            return .Some(h.clone())
         }
         let hay = std.bytes.of_str(hosts[i].name)
         if matcher.score_only(needle.view_of(), hay.view_of()) is .Some(sc) {
@@ -147,7 +147,7 @@ pub fn pick_host_interactive(hosts: Vec<SavedHost>) -> Option<SavedHost>
     match best_idx {
         .Some(idx) => {
             let h = hosts[idx]
-            .Some(SavedHost { name: h.name.clone(), url: h.url.clone(), host_id: h.host_id.clone() })
+            .Some(h.clone())
         },
         .None => .None,
     }
