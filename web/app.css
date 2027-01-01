@@ -699,3 +699,232 @@ dialog::backdrop {
     font-size: 0.8rem;
   }
 }
+
+/* ---- P2P landing & host list ---- */
+[hidden] {
+  display: none !important;
+}
+
+.path-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.path-badge[data-path="direct"] {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.path-badge[data-path="relayed"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.landing {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding: 1.25rem max(0.75rem, env(safe-area-inset-left, 0px)) 1.5rem max(0.75rem, env(safe-area-inset-right, 0px));
+  background:
+    radial-gradient(circle at 50% 0%, rgba(239, 125, 60, 0.10), transparent 55%),
+    var(--bg-page);
+}
+
+.landing-card {
+  inline-size: min(100%, 30rem);
+  display: grid;
+  gap: 1.1rem;
+  padding: 1.15rem;
+  border-radius: 1rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+}
+
+.landing-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.landing-logo {
+  flex: none;
+}
+
+.landing-title {
+  margin: 0;
+  font-size: 1.35rem;
+  letter-spacing: 0.01em;
+}
+
+.landing-sub {
+  margin: 0.15rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.landing-section {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.landing-section h2 {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.landing-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+.landing-help {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.landing-help code,
+.advanced-section code {
+  padding: 0.05rem 0.3rem;
+  border-radius: 0.3rem;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.optional {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.hosts-list {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.host-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+.host-connect {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.6rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.host-connect:hover,
+.host-connect:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.host-name {
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.host-meta {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.host-badge {
+  margin-inline-start: auto;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  color: var(--accent);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.host-remove {
+  flex: none;
+  inline-size: 2.25rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.host-remove:hover,
+.host-remove:focus-visible {
+  color: var(--err);
+  border-color: var(--err);
+  outline: none;
+}
+
+.pair-inline-form {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.btn-wide {
+  inline-size: 100%;
+  min-block-size: 2.4rem;
+}
+
+.landing-advanced {
+  border-block-start: 1px solid var(--border-subtle);
+  padding-block-start: 0.7rem;
+  display: grid;
+  gap: 0.55rem;
+  font-size: 0.85rem;
+}
+
+.landing-advanced summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.landing-advanced[open] summary {
+  margin-block-end: 0.55rem;
+}
+
+.landing-advanced .field {
+  margin-block-end: 0.55rem;
+}
+
+.status-pill[data-state="reconnecting"] {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+@media (prefers-color-scheme: light) {
+  .desktop-hud {
+    background: rgba(255, 255, 255, 0.86);
+  }
+}
