@@ -1,528 +1,61 @@
-/// Unified `zuko/3` client: OTP pairing (`share`/`claim` with `adonm/blood-qr`),
-/// remote HTTP ops (`mint_ws_ticket`, `run_capture`, `run_send`), and raw-TTY
-/// interactive terminal session (`connect_host`) with lossless resume & takeover.
 namespace zuko
 
-@derive(Eq, Show)
-pub struct ShareOptions {
-    pub url_override: str = "",
-    pub count: u64 = 1u64,
-    pub timeout_secs: u64 = 300u64,
+pub struct HostLaunchOptions {
+    pub local_only: bool,
+    pub port: u16,
+    pub relay_url: str,
+    pub shell: str,
+    pub shell_args: Vec<str>,
+    pub cwd: str,
+    pub label: str,
+    pub desktop_backend: str,
+    pub desktop_fps: u8,
+    pub web_dir: str,
+    pub turn_url: str,
+    pub turn_user: str,
+    pub turn_pass: str,
+    pub view_only: bool,
+    pub no_desktop: bool,
+    pub ask_approve: bool,
 }
 
-@derive(Eq, Show)
-pub struct ClaimOptions {
-    pub input: str,
-    pub url_override: str = "",
-    pub save_as: str = "",
-    pub client_label: str = "",
-    pub no_connect: bool = false,
+pub fn run_host(opts: HostLaunchOptions) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    let _ = opts
+    fail ZukoError.Io { msg: "stub" }
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000u64
+pub fn connect_by_name(name: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $name" }
 }
 
-/// Generates a one-time pairing code, persists its salted SHA-256 hash in `pending_shares`,
-/// and prints the mobile pairing URL + scannable QR code (via `adonm/blood-qr`).
-pub fn run_share(opts: ShareOptions)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { ZukoError } {
-    let now_s = now_epoch_secs()
-    let base_url: str = if !opts.url_override.is_empty() {
-        strip_trailing_slash(opts.url_override.trim())
-    } else {
-        let ep_opt = read_current_endpoint(current_endpoint_path()) catch {
-            _ => fail ZukoError.Store { msg: "failed to read current_endpoint" },
-        }
-        let .Some(ep) = ep_opt else {
-            fail ZukoError.InvalidArg { msg: "no running zuko host found (start `zuko host` or pass `--url <url>`)" }
-        }
-        if now_s > ep.updated_epoch_secs + ENDPOINT_STALE_SECS {
-            fail ZukoError.InvalidArg { msg: "host endpoint is stale (>5 min old); restart `zuko host` or pass `--url <url>`" }
-        }
-        ep.url
-    }
-
-    let rand4 = std.sys.Random.bytes(4u64) catch {
-        _ => fail ZukoError.Io { msg: "failed to read entropy for pairing code" },
-    }
-    let code = generate_pairing_code_from_bytes([rand4[0u64], rand4[1u64], rand4[2u64], rand4[3u64]])
-
-    let salt_vec = std.sys.Random.bytes(16u64) catch {
-        _ => fail ZukoError.Io { msg: "failed to read entropy for OTP salt" },
-    }
-    let salt: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 { salt[i] = salt_vec[i] }
-    let digest = hash_pairing_code(code, salt)
-
-    let expires: u64 = if opts.timeout_secs == 0u64 { 0u64 } else { now_s + opts.timeout_secs }
-    let count: u64 = if opts.count == 0u64 { 1u64 } else { opts.count }
-    add_pending_share(pending_shares_path(), PendingShare {
-        salt_hex: std.enc.hex_str(salt),
-        hash_hex: std.enc.hex_str(digest),
-        expires_epoch_secs: expires,
-        remaining: count,
-    }, now_s) catch {
-        _ => fail ZukoError.Store { msg: "failed to record pending share" },
-    }
-
-    let pair_url = build_pair_url(base_url, code)
-    std.sys.Stdio.write_out(std.bytes.of_str("$pair_url\n").view_of()) catch {
-        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write pairing URL to stdout" },
-    }
-    std.sys.Stdio.eprintln("")
-    std.sys.Stdio.eprintln("Pairing code: $code")
-    std.sys.Stdio.eprintln("Mobile PWA:   scan the QR code below or open the URL above")
-    std.sys.Stdio.eprintln("CLI client:   zuko claim '$pair_url'")
-    if opts.timeout_secs > 0u64 {
-        std.sys.Stdio.eprintln("Valid for ${opts.timeout_secs}s (${count} use(s)).")
-    }
-    if qr.QrMatrix.encode(pair_url) is .Some(m) {
-        std.sys.Stdio.eprintln("")
-        std.sys.Stdio.eprintln(m.to_terminal())
-    }
+pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $input $name $relay_url $no_connect" }
 }
 
-/// Claims a one-time pairing URL (`https://.../#pair=<code>`) or `<code>` + `--url`.
-pub fn run_claim(opts: ClaimOptions) -> SavedHost
-    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
-    fails { ZukoError } {
-    let (base_url, code): (str, str) = match parse_pair_url(opts.input) {
-        .Some(parsed) => (parsed.base_url, parsed.code),
-        .None => {
-            if opts.url_override.is_empty() {
-                fail ZukoError.InvalidArg { msg: "pass a full pairing URL (`https://.../#pair=<code>`) or `--url <host-url>`" }
-            }
-            (strip_trailing_slash(opts.url_override.trim()), normalize_code(opts.input))
-        },
-    }
-
-    let info_req = http.ClientRequest.get("${base_url}/api/info")
-        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
-    let info_resp = http.Client.execute(info_req) catch {
-        _ => fail ZukoError.Http { msg: "failed to reach ${base_url}/api/info" },
-    }
-    if info_resp.status != 200u16 {
-        fail ZukoError.Http { msg: "${base_url}/api/info returned HTTP ${info_resp.status}" }
-    }
-    let info_txt = std.text.from_utf8(info_resp.body) catch {
-        std.Malformed { .. } => fail ZukoError.Http { msg: "invalid UTF-8 from /api/info" },
-    }
-    let info = std.json.decode<HostInfoJson>(info_txt) catch {
-        std.json.Bad { .. } => fail ZukoError.Http { msg: "invalid JSON from /api/info" },
-    }
-
-    let client_key = load_or_create_key(client_key_path()) catch {
-        _ => fail ZukoError.Store { msg: "failed to load/create client_key" },
-    }
-    let token = derive_session_token(client_key, info.host_id)
-    let my_label = if !opts.client_label.is_empty() {
-        sanitize_name(opts.client_label, "cli")
-    } else {
-        sanitize_name(std.sys.Env.hostname() catch { std.sys.IoError { .. } => "cli" }, "cli")
-    }
-
-    let payload = std.json.encode<PairRequestJson>(PairRequestJson {
-        code,
-        token_hex: token_to_hex(token),
-        label: my_label,
-    })
-    let pair_req = http.ClientRequest.post("${base_url}/api/pair")
-        .with_json_body(payload)
-        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
-    let pair_resp = http.Client.execute(pair_req) catch {
-        _ => fail ZukoError.Http { msg: "failed to POST ${base_url}/api/pair" },
-    }
-    if pair_resp.status != 200u16 {
-        let err_body = std.text.from_utf8_lossy(pair_resp.body)
-        fail ZukoError.Auth { msg: "pairing rejected (HTTP ${pair_resp.status}): $err_body" }
-    }
-
-    let save_name = if !opts.save_as.is_empty() {
-        sanitize_name(opts.save_as, "host")
-    } else {
-        sanitize_name(info.label, "host")
-    }
-    let saved = SavedHost { name: save_name.clone(), url: base_url, host_id: info.host_id }
-    save_host(hosts_path(), saved) catch {
-        _ => fail ZukoError.Store { msg: "failed to save host '$save_name'" },
-    }
-    std.sys.Stdio.eprintln("paired and saved host '$save_name' -> ${saved.url}")
-    saved
+pub fn run_share(web_url: str, count: u64, timeout_secs: u64) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $web_url $count $timeout_secs" }
 }
 
-pub fn request_ws_ticket(base_url: str, token: [u8; 16], purpose: str) -> str
-    needs { http.Client }
-    fails { ZukoError } {
-    let body = std.json.encode<TicketRequestJson>(TicketRequestJson {
-        token_hex: token_to_hex(token),
-        purpose: purpose.clone(),
-    })
-    let req = http.ClientRequest.post("${base_url}/api/ticket")
-        .with_json_body(body)
-        .with_timeout(http.ClientTimeout { total_ms: 10_000u64 })
-    let resp = http.Client.execute(req) catch {
-        _ => fail ZukoError.Http { msg: "failed to request websocket ticket from ${base_url}" },
-    }
-    if resp.status == 401u16 || resp.status == 403u16 {
-        fail ZukoError.Auth { msg: "client token not authorized by host" }
-    }
-    if resp.status != 200u16 {
-        fail ZukoError.Http { msg: "ticket endpoint returned HTTP ${resp.status}" }
-    }
-    let text = std.text.from_utf8(resp.body) catch {
-        std.Malformed { .. } => fail ZukoError.Http { msg: "non-UTF-8 ticket response" },
-    }
-    let parsed = std.json.decode<TicketResponseJson>(text) catch {
-        std.json.Bad { .. } => fail ZukoError.Http { msg: "malformed ticket JSON" },
-    }
-    if parsed.ticket.is_empty() {
-        fail ZukoError.Http { msg: "empty websocket ticket returned" }
-    }
-    parsed.ticket
+pub fn run_claim(input: str, name: str, web_url: str, label: str, no_connect: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    pair_and_connect(input, if name.is_empty() { label } else { name }, web_url, no_connect)?
 }
 
-pub fn run_capture(host: SavedHost, lines: u64)
-    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
-    fails { ZukoError } {
-    let key = load_or_create_key(client_key_path()) catch {
-        _ => fail ZukoError.Store { msg: "failed to load client_key" },
-    }
-    let body = std.json.encode<CaptureRequestJson>(CaptureRequestJson {
-        token_hex: token_to_hex(derive_session_token(key, host.host_id)),
-        lines,
-    })
-    let req = http.ClientRequest.post("${host.url}/api/capture")
-        .with_json_body(body)
-        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
-    let resp = http.Client.execute(req) catch {
-        _ => fail ZukoError.Http { msg: "failed to reach ${host.url}/api/capture" },
-    }
-    if resp.status == 401u16 || resp.status == 403u16 {
-        fail ZukoError.Auth { msg: "client token not authorized by host '${host.name}'" }
-    }
-    if resp.status == 404u16 {
-        fail ZukoError.Http { msg: "no active session on host '${host.name}'" }
-    }
-    if resp.status != 200u16 {
-        fail ZukoError.Http { msg: "capture failed with HTTP ${resp.status}" }
-    }
-    let text = std.text.from_utf8(resp.body) catch {
-        std.Malformed { .. } => fail ZukoError.Http { msg: "non-UTF-8 capture response" },
-    }
-    let cap = std.json.decode<CaptureResponseJson>(text) catch {
-        std.json.Bad { .. } => fail ZukoError.Http { msg: "malformed capture JSON" },
-    }
-    std.sys.Stdio.write_out(std.bytes.of_str(cap.text).view_of()) catch {
-        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write capture output" },
-    }
-    if !cap.text.is_empty() && !cap.text.ends_with("\n") {
-        std.sys.Stdio.write_out(std.bytes.of_str("\n").view_of()) catch {
-            std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write trailing newline" },
-        }
-    }
+pub fn run_capture(name: str, lines: u64) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $name $lines" }
 }
 
-pub fn run_send(host: SavedHost, text: str, sanitize: bool)
-    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio }
-    fails { ZukoError } {
-    let key = load_or_create_key(client_key_path()) catch {
-        _ => fail ZukoError.Store { msg: "failed to load client_key" },
-    }
-    let body = std.json.encode<SendRequestJson>(SendRequestJson {
-        token_hex: token_to_hex(derive_session_token(key, host.host_id)),
-        text: text.clone(),
-        sanitize,
-    })
-    let req = http.ClientRequest.post("${host.url}/api/send")
-        .with_json_body(body)
-        .with_timeout(http.ClientTimeout { total_ms: 15_000u64 })
-    let resp = http.Client.execute(req) catch {
-        _ => fail ZukoError.Http { msg: "failed to reach ${host.url}/api/send" },
-    }
-    if resp.status == 401u16 || resp.status == 403u16 {
-        fail ZukoError.Auth { msg: "client token not authorized by host '${host.name}'" }
-    }
-    if resp.status == 404u16 {
-        fail ZukoError.Http { msg: "no active session on host '${host.name}'" }
-    }
-    if resp.status != 200u16 {
-        fail ZukoError.Http { msg: "send failed with HTTP ${resp.status}" }
-    }
-    let rtext = std.text.from_utf8(resp.body) catch {
-        std.Malformed { .. } => fail ZukoError.Http { msg: "non-UTF-8 send response" },
-    }
-    let parsed = std.json.decode<SendResponseJson>(rtext) catch {
-        std.json.Bad { .. } => fail ZukoError.Http { msg: "malformed send JSON" },
-    }
-    std.sys.Stdio.eprintln("sent ${parsed.bytes_written} byte(s) to '${host.name}'")
+pub fn run_send(name: str, text: str, enter: bool, raw: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $name $text $enter $raw" }
 }
 
-priv enum SessionOutcome {
-    CleanExit,
-    FatalError { msg: str },
-    ForceExit,
-    Disconnected,
+pub fn run_ls(saved_only: bool) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $saved_only" }
 }
 
-priv fn run_single_connection(
-    host: SavedHost,
-    token: [u8; 16],
-    mut last_rx_offset: u64,
-    passive: bool,
-) -> SessionOutcome
-    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client, tls.Tls } {
-    let ticket = match try request_ws_ticket(host.url, token, "terminal") {
-        .Ok(t) => t,
-        .Err(ZukoError.Auth { msg }) => return SessionOutcome.FatalError { msg },
-        .Err(_) => return SessionOutcome.Disconnected,
-    }
-    let .Ok(ws_url) = try ws_url_from_base(host.url, "/ws?ticket=${ticket}") else {
-        return SessionOutcome.FatalError { msg: "invalid host URL: ${host.url}" }
-    }
-    let allow_insecure = ws_url.starts_with("ws://")
-    let dial_cfg = http.WsDialConfig {
-        allow_insecure,
-        allow_private_ips: allow_insecure || host.url.contains("127.0.0.1") || host.url.contains("localhost"),
-        connect_timeout_ms: 15_000u64,
-    }
-    let .Ok(ws) = try http.WsConn.connect(ws_url, [], .None, dial_cfg) else {
-        return SessionOutcome.Disconnected
-    }
-    defer ws.abort()
-
-    let init_size = query_tty_size()
-    let .Ok(resume_bytes) = try encode_frame_bytes(Frame.Resume {
-        token,
-        last_offset: last_rx_offset,
-        cols: init_size.cols,
-        rows: init_size.rows,
-        pixel_width: init_size.x_pixels,
-        pixel_height: init_size.y_pixels,
-        passive,
-    }) else {
-        return SessionOutcome.FatalError { msg: "failed to encode RESUME" }
-    }
-    let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
-    if (try ws.send_binary(resume_bytes.view_of(), dl)) is .Err(_) {
-        return SessionOutcome.Disconnected
-    }
-
-    let zuko_rx = std.bytes.Bytes.new()
-    let attached: bool = false
-    let is_owner: bool = true
-    while !attached {
-        let .Ok(ev_opt) = try ws.next_event(dl) else { return SessionOutcome.Disconnected }
-        let .Some(ev) = ev_opt else { return SessionOutcome.Disconnected }
-        match move ev {
-            http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
-                zuko_rx.push_bytes(bin.view_of())
-                while !zuko_rx.is_empty() {
-                    match try decode_frame(zuko_rx.view_of()) {
-                        .Err(WireError.Incomplete) => break,
-                        .Err(_) => return SessionOutcome.FatalError { msg: "malformed frame from host" },
-                        .Ok((f, used)) => {
-                            consume_bytes(mut zuko_rx, used)
-                            match move f {
-                                Frame.Resumed { base_offset, is_owner: own, .. } => {
-                                    attached = true
-                                    last_rx_offset = base_offset
-                                    is_owner = own
-                                },
-                                Frame.Error { message, .. } => return SessionOutcome.FatalError { msg: message },
-                                _ => (),
-                            }
-                        },
-                    }
-                }
-            },
-            http.WsEvent.Closed(_) => return SessionOutcome.Disconnected,
-            _ => (),
-        }
-    }
-
-    let raw_tty = RawTty.enter()
-    defer RawTty.restore(move raw_tty)
-
-    let last_size = init_size
-    let last_resize_ms: u64 = now_ms()
-    let ctrl_c_count: u64 = 0u64
-    let ctrl_c_window_ms: u64 = 0u64
-    let stdin_buf = std.bytes.Bytes.new()
-
-    loop {
-        let cur_ms = now_ms()
-        let send_dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
-
-        stdin_buf.clear()
-        if raw_tty.read_nonblock(mut stdin_buf) > 0u64 {
-            let view = stdin_buf.view_of()
-            for i in 0u64..view.len {
-                if view[i] == 0x03u8 {
-                    if ctrl_c_count == 0u64 || cur_ms > ctrl_c_window_ms + 1000u64 {
-                        ctrl_c_count = 1u64
-                        ctrl_c_window_ms = cur_ms
-                    } else {
-                        ctrl_c_count += 1u64
-                    }
-                    if ctrl_c_count >= 3u64 { return SessionOutcome.ForceExit }
-                }
-            }
-            if !is_owner {
-                let cur_sz = query_tty_size()
-                last_size = cur_sz
-                if (try encode_frame_bytes(Frame.Takeover {
-                    cols: cur_sz.cols,
-                    rows: cur_sz.rows,
-                    pixel_width: cur_sz.x_pixels,
-                    pixel_height: cur_sz.y_pixels,
-                })) is .Ok(tk) && !tk.is_empty() {
-                    if (try ws.send_binary(tk.view_of(), send_dl)) is .Err(_) {
-                        return SessionOutcome.Disconnected
-                    }
-                }
-                is_owner = true
-            }
-            let chunk: Vec<u8> = Vec.with_capacity<u8>(view.len)
-            for i in 0u64..view.len { chunk.push(view[i]) }
-            if (try encode_frame_bytes(Frame.Data { bytes: move chunk })) is .Ok(framed) && !framed.is_empty() {
-                if (try ws.send_binary(framed.view_of(), send_dl)) is .Err(_) {
-                    return SessionOutcome.Disconnected
-                }
-            }
-        }
-
-        if is_owner && cur_ms >= last_resize_ms + 150u64 {
-            last_resize_ms = cur_ms
-            let cur_sz = query_tty_size()
-            if cur_sz.cols != last_size.cols || cur_sz.rows != last_size.rows {
-                last_size = cur_sz
-                if (try encode_frame_bytes(Frame.Resize {
-                    cols: cur_sz.cols,
-                    rows: cur_sz.rows,
-                    pixel_width: cur_sz.x_pixels,
-                    pixel_height: cur_sz.y_pixels,
-                })) is .Ok(rf) && !rf.is_empty() {
-                    if (try ws.send_binary(rf.view_of(), send_dl)) is .Err(_) {
-                        return SessionOutcome.Disconnected
-                    }
-                }
-            }
-        }
-
-        let poll_dl = http.read_deadline(std.sys.Clock.now(), 8u64)
-        match try ws.next_event(poll_dl) {
-            .Ok(.Some(ev)) => {
-                match move ev {
-                    http.WsEvent.Message(http.WsMessage.Binary(bin)) => {
-                        zuko_rx.push_bytes(bin.view_of())
-                        while !zuko_rx.is_empty() {
-                            match try decode_frame(zuko_rx.view_of()) {
-                                .Err(WireError.Incomplete) => break,
-                                .Err(_) => return SessionOutcome.FatalError { msg: "malformed frame" },
-                                .Ok((frame, used)) => {
-                                    consume_bytes(mut zuko_rx, used)
-                                    match move frame {
-                                        Frame.DataChunk { offset, bytes } => {
-                                            ctrl_c_count = 0u64
-                                            last_rx_offset = offset + bytes.len()
-                                            if !write_stdout_all(bytes.view_of()) { return SessionOutcome.Disconnected }
-                                        },
-                                        Frame.Data { bytes } => {
-                                            ctrl_c_count = 0u64
-                                            if !write_stdout_all(bytes.view_of()) { return SessionOutcome.Disconnected }
-                                        },
-                                        Frame.Ownership { is_owner: own } => {
-                                            if own != is_owner {
-                                                is_owner = own
-                                                if !is_owner {
-                                                    if !write_stdout_all(std.bytes.of_str("\r\n[zuko] read-only (another client took ownership; press any key to take over)\r\n").view_of()) {
-                                                        return SessionOutcome.Disconnected
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        Frame.Ping { nonce } => {
-                                            if (try encode_frame_bytes(Frame.Pong { nonce })) is .Ok(pf) && !pf.is_empty() {
-                                                if (try ws.send_binary(pf.view_of(), send_dl)) is .Err(_) {
-                                                    return SessionOutcome.Disconnected
-                                                }
-                                            }
-                                        },
-                                        Frame.Error { message, .. } => return SessionOutcome.FatalError { msg: message },
-                                        _ => (),
-                                    }
-                                },
-                            }
-                        }
-                    },
-                    http.WsEvent.Closed(http.WsClosed.Clean(_)) => return SessionOutcome.CleanExit,
-                    http.WsEvent.Closed(http.WsClosed.Abnormal) => return SessionOutcome.Disconnected,
-                    _ => (),
-                }
-            },
-            .Ok(.None) => (),
-            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
-            .Err(_) => return SessionOutcome.Disconnected,
-        }
-    }
+pub fn run_rm(name: str) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub $name" }
 }
 
-priv fn resolve_fastest_base_url(host: SavedHost) -> str needs { http.Client } {
-    if host.url.starts_with("http://192.168.") || host.url.starts_with("http://10.") || host.url.starts_with("http://127.") {
-        return host.url.clone()
-    }
-    let info_req = http.ClientRequest.get("${host.url}/api/info")
-        .with_timeout(http.ClientTimeout { total_ms: 2_500u64 })
-    if (try http.Client.execute(info_req)) is .Ok(resp) {
-        if resp.status == 200u16 {
-            if (try std.text.from_utf8(resp.body)) is .Ok(txt) {
-                if (try std.json.decode<HostInfoJson>(txt)) is .Ok(info) {
-                if !info.lan_url.is_empty() && info.host_id == host.host_id {
-                    let ping_req = http.ClientRequest.get("${info.lan_url}/api/ping")
-                        .with_timeout(http.ClientTimeout { total_ms: 300u64 })
-                    if (try http.Client.execute(ping_req)) is .Ok(presp) {
-                        if presp.status == 200u16 {
-                            return info.lan_url
-                        }
-                    }
-                }
-            }
-            }
-        }
-    }
-    host.url.clone()
-}
-
-/// Connects to `host` with automatic LAN fast-path, lossless byte-offset resume, and passive auto-reconnect.
-pub fn connect_host(host: SavedHost)
-    needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Client, tls.Tls }
-    fails { ZukoError } {
-    let key_path = client_key_path()
-    let client_key = load_or_create_key(key_path) catch {
-        _ => fail ZukoError.Store { msg: "failed to load/create client_key at $key_path" },
-    }
-    let token = derive_session_token(client_key, host.host_id)
-    let best_url = resolve_fastest_base_url(host)
-    let target = SavedHost { name: host.name.clone(), url: best_url.clone(), host_id: host.host_id.clone() }
-    if best_url != host.url {
-        std.sys.Stdio.eprintln("[zuko] local LAN reachable — switching to $best_url")
-    }
-    let backoff_ms: u64 = 1000u64
-    let last_rx_offset: u64 = 0u64
-    let passive: bool = false
-    loop {
-        match run_single_connection(target, token, mut last_rx_offset, passive) {
-            SessionOutcome.CleanExit => return,
-            SessionOutcome.ForceExit => fail ZukoError.ForceExit,
-            SessionOutcome.FatalError { msg } => fail ZukoError.Auth { msg },
-            SessionOutcome.Disconnected => {
-                passive = true
-                std.sys.Stdio.eprintln("\r\n[zuko] connection lost; reconnecting in ${backoff_ms / 1000u64}s...")
-                std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
-                backoff_ms = if backoff_ms * 2u64 > 15_000u64 { 15_000u64 } else { backoff_ms * 2u64 }
-            },
-        }
-    }
+pub fn run_reset() -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    fail ZukoError.Io { msg: "stub reset" }
 }

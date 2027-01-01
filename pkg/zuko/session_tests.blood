@@ -1,0 +1,46 @@
+namespace zuko
+
+priv fn hex32t(s: str) -> [u8; 32] {
+    let v = std.enc.hex_decode_vec(s) catch { _ => [] }
+    let o: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { o[i] = v[i] }
+    o
+}
+
+test "session_auth matches WebCrypto golden vectors byte-for-byte" {
+    let host_sk = hex32t("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let device_sk = hex32t("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+    let host_pub = hex32t("03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+    let device_pub = hex32t("29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7")
+    let c_nonce = hex32t("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")
+    let c_eph_sk = hex32t("606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f")
+    let h_nonce = hex32t("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let h_eph_sk = hex32t("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf")
+    assert std.enc.hex_str(auth_ed_public(host_sk)) == "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+    assert std.enc.hex_str(auth_ed_public(device_sk)) == "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7"
+
+    let ca = build_client_auth(device_sk, host_pub, c_nonce, c_eph_sk, 1u8)?
+    assert std.enc.hex_str(ca.view_of()) == "a1010129acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52fb6dc5c2294b51fb074abeb97b57746a6735ca7b710bf7cd1c24e7d8989d23773119e36e553925dc04923a429d438ed5cdd10acab4b973bee4196777e10a55707"
+    let parts = parse_client_auth(ca.view_of(), host_pub)?
+    assert parts.channel_kind == 1u8
+    assert std.crypto.ct_eq(parts.device_pub, device_pub)
+
+    let (sa, hsc) = build_server_auth(host_sk, host_pub, parts, h_nonce, h_eph_sk)?
+    assert std.enc.hex_str(sa.view_of()) == "a2808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23cda84b9d9f78cbc73c028a85414279f8605dec7b2bd0e0216bd4b5d3f2b71d7546e9491e5300efac70bdac896e1fb543edd728d5bf0b14d11370df2b16a0b060a"
+    let csc = verify_server_auth(device_sk, host_pub, c_nonce, c_eph_sk, 1u8, sa.view_of())?
+    assert std.enc.hex_str(hsc.key) == "2b281d0177c461b310a0cfe3c63396295a811d8f04ac34c36ea3b1fbc8671065"
+
+    let f1 = session_seal(mut csc, std.bytes.of_str("hello zuko"))?
+    assert std.enc.hex_str(f1.view_of()) == "00000000000000004d1373d9375013f60fd45180630f97207d4bd9932633341861fc"
+    let p1 = session_open(mut hsc, f1.view_of())?
+    assert std.text.from_utf8_slice(p1.view_of())? == "hello zuko"
+
+    let f2 = session_seal(mut hsc, std.bytes.of_str("world"))?
+    assert std.enc.hex_str(f2.view_of()) == "00000000000000005807fa3c27d0b4acf28d7be7424d7e427aa3ecc38c"
+    let p2 = session_open(mut csc, f2.view_of())?
+    assert std.text.from_utf8_slice(p2.view_of())? == "world"
+
+    // Tamper & counter checks fail closed
+    let bad = try session_open(mut hsc, f1.view_of())
+    assert bad is .Err(_)
+}

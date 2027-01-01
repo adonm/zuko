@@ -1,7 +1,7 @@
-/// `zuko`: private remote shells over OpenTunnel + WebSocket + installable Web PWA.
+/// `zuko`: private remote terminals and on-demand desktop sharing over Blood P2P.
 Package {
     name: "zuko"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "zuko.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
@@ -10,9 +10,19 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "pty", source: .Blood, caps: [], allow_ffi: true }
         Dep { name: "vt", source: .Blood }
-        Dep { name: "image", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", branch: "main" }, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [] }
+        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_stun", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Dep { name: "p2p_ice", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Dep { name: "p2p_dtls", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_dtls" }, caps: [.Fs] }
+        Dep { name: "p2p_sctp", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_sctp" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "p2p_pair", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_pair" }, caps: [] }
+        Dep { name: "p2p_endpoint", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_endpoint" }, caps: [.Fs, .Random, .Clock, .Net], allow_ffi: true }
     ]
     ffi: Ffi {}
 }

@@ -1,0 +1,52 @@
+namespace zuko
+
+test "wire frames, rpc and desktop msgs round-trip" {
+    let f = Frame.Resume { token: [1u8; 16], last_offset: 42u64, cols: 120u16, rows: 40u16, pixel_width: 800u16, pixel_height: 600u16, passive: true }
+    let enc = encode_frame_bytes(f)?
+    let (dec, n) = decode_frame(enc.view_of())?
+    assert n == enc.len()
+    assert dec is .Resume { last_offset: 42u64, .. }
+
+    let req = decode_rpc_request(encode_rpc_send("ls -la", true, false).view_of())
+    assert req is .Send { text: "ls -la", enter: true, raw: false }
+    let r = decode_rpc_reply(encode_rpc_info_reply("abcd", "home", "0.3.0").view_of())
+    assert r is .Info { host_id: "abcd", name: "home", .. }
+    assert sanitize_paste_text("ok\x1b[31m\u{202e}bad") == "ok[31mbad"
+}
+
+test "store keys, hosts, devices and control round-trip" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let kpath = std.path.join(base, "identity.key")
+        let k1 = load_or_create_key(kpath)?
+        let k2 = load_or_create_key(kpath)?
+        assert std.crypto.ct_eq(k1, k2)
+
+        let hp = std.path.join(base, "hosts")
+        let h = SavedHost { name: "home", host_pub_hex: "ab".clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 }
+        // use valid 64-hex string for parser
+        let hx = std.enc.hex_str(k1)
+        save_host(hp, SavedHost { name: "home", host_pub_hex: hx.clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 })?
+        let got = lookup_host(hp, "home")?
+        assert got.host_pub_hex == hx
+        touch_host(hp, "home")?
+        assert remove_host(hp, "home")?
+        assert (load_hosts(hp)?).len() == 0u64
+
+        let dp = std.path.join(base, "devices")
+        authorize_device(dp, "laptop", hx)?
+        assert is_device_authorized(dp, hx)
+        assert remove_device(dp, "laptop")?
+        assert !is_device_authorized(dp, hx)
+
+        let cp = std.path.join(base, "control")
+        write_control(cp, ControlInfo { port: 12345u16, token_hex: "deadbeef" })?
+        let ci = read_control(cp)
+        assert ci is .Some(ControlInfo { port: 12345u16, .. })
+        remove_control(cp)
+        assert read_control(cp) is .None
+        let _ = h
+    }
+}
