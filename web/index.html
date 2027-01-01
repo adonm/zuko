@@ -6,36 +6,92 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#080B10" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#F4F6F9" media="(prefers-color-scheme: light)">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Zuko">
   <title>Zuko</title>
-  <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="apple-touch-icon" href="/icon-192.png">
-  <link rel="stylesheet" href="/app.css">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./app.css">
 </head>
 <body>
   <div id="app" class="app-shell">
     <header class="topbar" role="banner">
       <div class="brand-group">
-        <img src="/icon.svg" alt="" class="brand-logo" width="22" height="22" aria-hidden="true">
+        <img src="./icon.svg" alt="" class="brand-logo" width="22" height="22" aria-hidden="true">
         <span class="brand-title" id="term-title">zuko</span>
         <span class="status-pill" id="status-pill" role="status" aria-live="polite" data-state="disconnected">offline</span>
+        <span class="path-badge" id="path-badge" hidden></span>
       </div>
-      <div class="topbar-actions">
+      <div class="topbar-actions" id="session-actions" hidden>
         <div class="mode-switch" role="tablist" aria-label="Session view">
           <button type="button" id="btn-mode-term" class="mode-btn" role="tab" aria-selected="true">Term</button>
           <button type="button" id="btn-mode-desk" class="mode-btn" role="tab" aria-selected="false">Desktop</button>
         </div>
-        <button type="button" id="btn-lan" class="btn btn-lan" aria-label="Switch LAN or Remote" hidden>LAN</button>
         <button type="button" id="btn-takeover" class="btn btn-warn" aria-label="Take over session" hidden>Take Over</button>
         <button type="button" id="btn-reconnect" class="btn btn-ghost" aria-label="Reconnect">Reconnect</button>
-        <button type="button" id="btn-pair" class="btn btn-accent" aria-label="Pair device" hidden>Pair</button>
+        <button type="button" id="btn-disconnect" class="btn btn-ghost" aria-label="Disconnect">Disconnect</button>
       </div>
     </header>
 
-    <main class="terminal-stage" id="terminal-stage" aria-label="Remote session">
+    <main id="landing" class="landing" aria-label="Connect to a host">
+      <section class="landing-card">
+        <div class="landing-brand">
+          <img src="./icon.svg" alt="" class="landing-logo" width="44" height="44" aria-hidden="true">
+          <div>
+            <h1 class="landing-title">zuko</h1>
+            <p class="landing-sub">Peer-to-peer remote shell &amp; desktop</p>
+          </div>
+        </div>
+
+        <section class="landing-section" aria-labelledby="saved-hosts-heading">
+          <h2 id="saved-hosts-heading">Saved hosts</h2>
+          <div id="hosts-list" class="hosts-list"></div>
+          <p id="hosts-empty" class="landing-note">No paired hosts yet. Pair with a code below.</p>
+        </section>
+
+        <section class="landing-section" aria-labelledby="pair-host-heading">
+          <h2 id="pair-host-heading">Pair a new host</h2>
+          <form id="pair-inline-form" class="pair-inline-form">
+            <div class="field">
+              <label for="pair-input">Pairing code or link</label>
+              <input id="pair-input" name="code" type="text" placeholder="22-char code or https://…#token" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="pair-name">Host name <span class="optional">(optional)</span></label>
+              <input id="pair-name" name="name" type="text" placeholder="my-desktop" maxlength="48" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <p id="pair-error" class="pair-error" role="alert" hidden></p>
+            <button type="submit" id="btn-pair-submit" class="btn btn-accent btn-wide">Pair &amp; Connect</button>
+          </form>
+          <p class="landing-help">On your computer run <code>zuko share</code> or <code>zuko host</code>, then paste the link or 22-character code here.</p>
+        </section>
+
+        <details class="landing-advanced">
+          <summary>Advanced: TURN relay</summary>
+          <div class="field">
+            <label for="turn-url">TURN URL</label>
+            <input id="turn-url" type="text" placeholder="turn:turn.example.com:3478" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="turn-user">Username</label>
+            <input id="turn-user" type="text" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="turn-pass">Password</label>
+            <input id="turn-pass" type="password" autocomplete="off">
+          </div>
+          <div class="dialog-actions">
+            <button type="button" id="btn-turn-save" class="btn">Save</button>
+            <span id="turn-status" class="small-note" role="status"></span>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <main id="terminal-stage" class="terminal-stage" aria-label="Remote session" hidden>
       <canvas id="term-canvas" class="term-canvas" tabindex="0" aria-label="Terminal screen"></canvas>
       <div id="desktop-view" class="desktop-view" data-dmode="pad" hidden>
         <div id="desktop-video-wrap" class="desktop-video-wrap">
@@ -89,12 +145,12 @@
         <button type="button" id="btn-banner-takeover" class="btn btn-warn">Take Over</button>
       </div>
       <div id="overlay-banner" class="overlay-banner" hidden>
-        <p id="overlay-message">Not paired with this host yet.</p>
-        <button type="button" id="btn-overlay-pair" class="btn btn-accent">Pair with code</button>
+        <p id="overlay-message">Not connected.</p>
+        <button type="button" id="btn-overlay-pair" class="btn btn-accent" hidden>Hosts</button>
       </div>
     </main>
 
-    <nav class="extra-keys" id="extra-keys" aria-label="Terminal shortcut keys">
+    <nav class="extra-keys" id="extra-keys" aria-label="Terminal shortcut keys" hidden>
       <button type="button" class="key-btn" data-seq="&#x1b;">ESC</button>
       <button type="button" class="key-btn" data-seq="&#x09;">TAB</button>
       <button type="button" class="key-btn" data-mod="ctrl" aria-pressed="false">CTRL</button>
@@ -122,31 +178,6 @@
     </nav>
   </div>
 
-  <dialog id="pair-dialog" class="pair-dialog" aria-labelledby="pair-dialog-title">
-    <form id="pair-form" class="pair-form" method="dialog">
-      <h1 id="pair-dialog-title">Pair with host</h1>
-      <p class="pair-help">Run <code>zuko share</code> on the host and enter the one-time code below.</p>
-      <div class="field">
-        <label for="pair-code">Pairing code</label>
-        <input id="pair-code" name="code" type="text" placeholder="amber-alder-abcd" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required>
-      </div>
-      <div class="field">
-        <label for="pair-label">Device name</label>
-        <input id="pair-label" name="label" type="text" placeholder="mobile-pwa" maxlength="48">
-      </div>
-      <p id="pair-error" class="pair-error" role="alert" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" id="btn-pair-cancel" class="btn btn-ghost">Cancel</button>
-        <button type="submit" id="btn-pair-submit" class="btn btn-accent">Pair &amp; Connect</button>
-      </div>
-      <details class="advanced-section">
-        <summary>Device status &amp; reset</summary>
-        <p class="small-note">Credentials stay in this browser origin only. Install via browser "Add to Home Screen" for full-screen mobile use.</p>
-        <button type="button" id="btn-forget-host" class="btn btn-danger">Forget paired token</button>
-      </details>
-    </form>
-  </dialog>
-
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>
