@@ -36,7 +36,7 @@ The same binary is the client: `zuko pair`, `connect`, `capture`, and `send` dia
 | `zuko service install\|uninstall\|status` | Manage the `systemd --user` unit |
 | `zuko completions <bash\|zsh\|fish>` | Print shell completions |
 | `zuko help [sub]` | Show help (`help host` -> `host --help`) |
-| `zuko --version` | Print `zuko 0.3.0` |
+| `zuko --version` | Print `zuko 0.13.0` |
 
 ### Interactive session behavior
 

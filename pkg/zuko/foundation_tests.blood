@@ -10,7 +10,7 @@ test "wire frames, rpc and desktop msgs round-trip" {
     let rt: [u8; 16] = [3u8; 16]
     let req = decode_rpc_request(encode_rpc_send("ls -la", true, false, rt).view_of())
     assert req is .Send { text: "ls -la", enter: true, raw: false, .. }
-    let r = decode_rpc_reply(encode_rpc_info_reply("abcd", "home", "0.3.0").view_of())
+    let r = decode_rpc_reply(encode_rpc_info_reply("abcd", "home", "0.13.0").view_of())
     assert r is .Info { host_id: "abcd", name: "home", .. }
     assert sanitize_paste_text("ok\x1b[31m\u{202e}bad") == "ok[31mbad"
 }

@@ -4,7 +4,7 @@ namespace zuko
 pub const ZUKO_PROTO_TERM: str = "zuko/1"
 pub const ZUKO_PROTO_PAIR: str = "zuko-pair/1"
 pub const ZUKO_PROTO_WEB: str = "zuko-web/1"
-pub const ZUKO_VERSION: str = "0.3.0"
+pub const ZUKO_VERSION: str = "0.13.0"
 
 pub fn pu_me<T>(move r: Result<T, p2p_endpoint.EndpointErr>) -> T fails { ZukoError } {
     match r {

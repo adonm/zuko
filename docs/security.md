@@ -31,4 +31,4 @@
 
 ## Migration note
 
-Version `0.3.0` uses new host/device keys and saved-host records. Re-pair once with a fresh 22-character code or link.
+Version `0.13.0` uses new host/device keys and saved-host records. Re-pair once with a fresh 22-character code or link.

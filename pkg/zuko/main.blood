@@ -5,7 +5,7 @@ namespace zuko
 @cli.Command(
     name: "zuko",
     about: "Private remote terminals and on-demand desktop sharing over Blood P2P",
-    version: "zuko 0.3.0",
+    version: "zuko 0.13.0",
     after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko share --count 1",
 )
 pub enum Cli {

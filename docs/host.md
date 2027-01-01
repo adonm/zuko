@@ -57,7 +57,7 @@ The only HTTP surface is a small static file server with two read-only endpoints
 | Method & Path | Response |
 |---|---|
 | `GET /api/ping` | `200` `text/plain` body `ok` |
-| `GET /api/info` | `200` `application/json` `{"host_id":"...","version":"0.3.0","transport":"blood-p2p"}` |
+| `GET /api/info` | `200` `application/json` `{"host_id":"...","version":"0.13.0","transport":"blood-p2p"}` |
 | `GET /<asset>` | Static PWA file from `--web-dir` |
 
 Static responses include `Cache-Control: no-cache`, `Access-Control-Allow-Origin: *`, and a MIME type mapped from the extension (`.html`, `.js`, `.css`, `.wasm`, `.json`, `.svg`, `.png`; `manifest.json` is `application/manifest+json`). Only an explicit whitelist of PWA files is served (`index.html`, `app.js`, `app.css`, `sw.js`, `manifest.json`, icons, `vendor/p2p.js`, `p2p_client.js`, `session_crypto.js`, `tiles.js`, `vt_wasm.js`, `zuko_vt.wasm`). Anything else returns `404`, so directory traversal is impossible. Other methods are not treated specially (the server parses the request line and responds). There is no session, pairing, or control API on HTTP, and no WebSocket upgrade endpoint. Browsers still require a secure context for `crypto.subtle`: use `https://zuko.adonm.dev/app/` (or serve `web/` yourself over HTTPS) unless opening on `http://localhost`/`127.0.0.1`.
@@ -74,7 +74,7 @@ zuko share --url http://localhost:7654/     # custom PWA base URL -> http://loca
 
 Each code is 16 random bytes encoded as 22 canonical base64url characters, inserted into the host's 8-slot single-use token table with a 300-second TTL, and published via `me_pair_publish_start` (retried every loop pass until the relay accepts it). The share URL is `<base>#<code>` (or `<base>/#<code>` when the base does not end in `/`). Codes expire after about 5 minutes and can be used once.
 
-The control socket also accepts `status` (used by `zuko ls` and `zuko doctor` liveness checks), which returns a one-line summary (`zuko 0.3.0 host=<id> sessions=N channels=N`).
+The control socket also accepts `status` (used by `zuko ls` and `zuko doctor` liveness checks), which returns a one-line summary (`zuko 0.13.0 host=<id> sessions=N channels=N`).
 
 ## Runtime model
 

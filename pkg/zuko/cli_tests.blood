@@ -99,7 +99,7 @@ test "root defaults to Home and --help/--version exit 0" {
             message
         },
     }
-    assert ver_msg == "zuko 0.3.0\n"
+    assert ver_msg == "zuko 0.13.0\n"
     let short_help: str = try {
         let _ = cli.parse<Cli>(["-h"])?
         ""

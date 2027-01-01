@@ -13,7 +13,7 @@ The installer downloads the matching drop-in tarball from [GitHub Releases](http
 Pin a release with `ZUKO_VERSION`:
 
 ```sh
-ZUKO_VERSION=v0.3.0 ZUKO_BIN_DIR="$HOME/bin" \
+ZUKO_VERSION=v0.13.0 ZUKO_BIN_DIR="$HOME/bin" \
   curl -fsSL https://zuko.adonm.dev/install.sh | sh
 ```
 
@@ -81,7 +81,7 @@ CLI pairing enrolls the client's device public key on the host (`~/.config/zuko/
 
 ## Migration from 0.2.x
 
-Version `0.3.0` replaced the OpenTunnel WebSocket transport with `blood-p2p` WebRTC. Saved hosts and authorized devices from older releases are not interoperable; re-pair each device once with a fresh 22-character code or link from `zuko host` / `zuko share`.
+Version `0.13.0` replaced the OpenTunnel WebSocket transport with `blood-p2p` WebRTC. Saved hosts and authorized devices from older releases are not interoperable; re-pair each device once with a fresh 22-character code or link from `zuko host` / `zuko share`.
 
 ## Troubleshooting
 
