@@ -1,280 +1,108 @@
 /// Diagnostics (`zuko doctor`) and systemd user-service management (`zuko service`).
 namespace zuko
 
-/// Splits a PATH-style string on `:`, dropping empty entries.
 pub fn svc_split_path(path_env: str) -> Vec<str> {
-    let raw = std.text.split(path_env, ":")
-    let out: Vec<str> = Vec.new()
-    for i in 0u64..raw.len() {
-        if !raw[i].is_empty() {
-            out.push(raw[i].clone())
-        }
-    }
+    let out: Vec<str> = []
+    for part in std.text.split(path_env, ":") { if !part.is_empty() { out.push(part.clone()) } }
     out
 }
 
-/// Returns the first directory in `dirs` that contains `cmd`.
 pub fn svc_find_in_dirs(cmd: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
-    for i in 0u64..dirs.len() {
-        if dirs[i].is_empty() { continue }
-        let cand = std.path.join(dirs[i], cmd)
-        if std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false } {
-            return .Some(cand)
-        }
+    for dir in dirs {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, cmd)
+        if fs_exists(cand) { return .Some(cand) }
     }
     .None
 }
 
-/// Resolves `cmd` against the current `PATH`.
-pub fn svc_which(cmd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let path_env: str = std.sys.Env.var("PATH") ?? ""
-    let dirs: Vec<str> = svc_split_path(path_env)
-    svc_find_in_dirs(cmd, dirs)
-}
+pub fn svc_which(cmd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } { svc_find_in_dirs(cmd, svc_split_path(std.sys.Env.var("PATH") ?? "")) }
+pub fn svc_present(o: Option<str>) -> bool { o is .Some(_) }
 
-/// Whether an optional lookup found something.
-pub fn svc_present(o: Option<str>) -> bool {
-    match o {
-        .Some(_) => true,
-        .None => false,
-    }
-}
-
-/// JSON boolean literal for `b`.
-pub fn svc_bool_str(b: bool) -> str {
-    if b { "true" } else { "false" }
-}
-
-/// Systemd user unit path: `$XDG_CONFIG_HOME/systemd/user/zuko.service` or `$HOME/.config/...`.
 pub fn svc_unit_path() -> str needs { std.sys.Env } {
-    let xdg: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    let base: str = if !xdg.is_empty() {
-        xdg.clone()
-    } else {
-        let home: str = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() { std.path.join(home, ".config") } else { ".config" }
-    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let base = if !xdg.is_empty() { xdg } else { let h = std.sys.Env.var("HOME") ?? ""; if !h.is_empty() { std.path.join(h, ".config") } else { ".config" } }
     std.path.join(std.path.join(std.path.join(base, "systemd"), "user"), "zuko.service")
 }
 
-/// Renders the systemd user service unit that runs `<self_path> host`.
 pub fn svc_render_unit(self_path: str) -> str {
     "[Unit]\nDescription=Zuko P2P remote terminal and desktop host\nAfter=network-online.target\n\n[Service]\nExecStart=${self_path} host\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
 }
 
-/// Human-readable line for one optional desktop/input tool.
-pub fn svc_tool_line(name: str, present: bool) -> str {
-    if present { "[ok] tool $name: found" } else { "[warn] tool $name: not found" }
-}
+pub fn svc_tool_line(name: str, present: bool) -> str { if present { "[ok] tool $name: found" } else { "[warn] tool $name: not found" } }
 
 priv fn svc_print(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to write stdout"),
-    }
-}
-
-priv fn svc_println(s: str) needs { std.sys.Stdio } {
-    svc_print("$s\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to write stdout") }
 }
 
 priv fn svc_run_systemctl(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ZukoError } {
-    let cmd: std.sys.Command = std.sys.command("systemctl")
-    for i in 0u64..args.len() {
-        std.sys.arg(mut cmd, args[i].clone())
-    }
-    std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to run systemctl" },
-    }
+    let cmd = std.sys.command("systemctl")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to run systemctl" } }
 }
 
-priv fn svc_output_ok(out: std.sys.Output) -> bool {
-    match out.status {
-        std.sys.Exit.Code { code } => code == 0,
-        _ => false,
+priv fn svc_must_systemctl(args: Vec<str>) needs { std.sys.Process } fails { ZukoError } {
+    let out = svc_run_systemctl(args)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let e = std.text.trim(out.stderr); let s = std.text.trim(out.stdout)
+        fail ZukoError.Io { msg: "systemctl ${std.text.join(args, " ")} failed: ${if !e.is_empty() { e } else if !s.is_empty() { s } else { "no output" }}" }
     }
-}
-
-priv fn svc_output_detail(out: std.sys.Output) -> str {
-    let err = std.text.trim(out.stderr)
-    if !err.is_empty() { return err }
-    let ok = std.text.trim(out.stdout)
-    if !ok.is_empty() { return ok }
-    "no output"
 }
 
 /// Reports local configuration, identity, running host and desktop tool availability.
-/// `json == true` prints one JSON object line; otherwise aligned `[ok]`/`[warn]` lines.
 pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { ZukoError } {
     let cdir = config_dir()
-    std.sys.Fs.make_dir_all(cdir) catch {
-        std.sys.IoError { .. } => fail ZukoError.Io { msg: "config dir is not writable: $cdir" },
-    }
-    let kpath = identity_path()
-    let key = load_or_create_key(kpath)?
-    let crypto_ok = session_auth_self_test()
-    let pub_hex = std.enc.hex_str(std.crypto.ed25519_public(key))
-    let hosts: Vec<SavedHost> = load_hosts(hosts_path())?
-    let devices: Vec<DeviceRecord> = load_devices(devices_path())?
-    let control = read_control(control_path())
-    let (host_running, control_port): (bool, u16) = match control {
-        .Some(ci) => (svc_tcp_alive(ci.port), ci.port),
-        .None => (false, 0u16),
-    }
-    let container: bool = std.sys.Fs.exists("/run/.containerenv") catch { std.sys.IoError { .. } => false }
-    let env_relay: str = std.sys.Env.var("ZUKO_RELAY") ?? ""
-    let relay_url = if env_relay.is_empty() { DEFAULT_RELAY_URL.clone() } else { env_relay.clone() }
-    let relay_source = if env_relay.is_empty() { "default" } else { "env" }
-
-    let has_host_spawn = svc_present(svc_which("host-spawn"))
-    let has_gst = svc_present(svc_which("gst-launch-1.0"))
-    let has_ffmpeg = svc_present(svc_which("ffmpeg"))
-    let has_gdbus = svc_present(svc_which("gdbus"))
-    let has_ydotool = svc_present(svc_which("ydotool"))
-    let has_xdotool = svc_present(svc_which("xdotool"))
+    std.sys.Fs.make_dir_all(cdir) catch { std.sys.IoError { .. } => fail ZukoError.Io { msg: "config dir is not writable: $cdir" } }
+    let kpath = identity_path(); let key = load_or_create_key(kpath)?
+    let crypto_ok = session_auth_self_test(); let pub_hex = std.enc.hex_str(std.crypto.ed25519_public(key))
+    let hosts = load_hosts(hosts_path())?; let devices = load_devices(devices_path())?
+    let (host_running, control_port) = match read_control(control_path()) { .Some(ci) => (svc_tcp_alive(ci.port), ci.port), .None => (false, 0u16) }
+    let container = fs_exists("/run/.containerenv")
+    let env_relay = std.sys.Env.var("ZUKO_RELAY") ?? ""
+    let (relay_url, relay_source) = if env_relay.is_empty() { (DEFAULT_RELAY_URL.clone(), "default") } else { (env_relay.clone(), "env") }
+    let tool_names: Vec<str> = ["host-spawn", "gst-launch-1.0", "ffmpeg", "gdbus", "ydotool", "xdotool"]
+    let tool_ok: Vec<bool> = []
+    for t in tool_names { tool_ok.push(svc_present(svc_which(t))) }
 
     if json {
-        let out: str = "{"
-        out.push(std.json.encode("config_dir"))
-        out.push(":")
-        out.push(std.json.encode(cdir))
-        out.push(",")
-        out.push(std.json.encode("config_dir_ok"))
-        out.push(":true")
-        out.push(",")
-        out.push(std.json.encode("identity_ok"))
-        out.push(":true")
-        out.push(",")
-        out.push(std.json.encode("identity_pub"))
-        out.push(":")
-        out.push(std.json.encode(pub_hex))
-        out.push(",")
-        out.push(std.json.encode("saved_hosts"))
-        out.push(":")
-        out.push("${hosts.len()}")
-        out.push(",")
-        out.push(std.json.encode("authorized_devices"))
-        out.push(":")
-        out.push("${devices.len()}")
-        out.push(",")
-        out.push(std.json.encode("host_running"))
-        out.push(":")
-        out.push(svc_bool_str(host_running))
-        out.push(",")
-        out.push(std.json.encode("control_port"))
-        out.push(":")
-        out.push("${control_port}")
-        out.push(",")
-        out.push(std.json.encode("container"))
-        out.push(":")
-        out.push(svc_bool_str(container))
-        out.push(",")
-        out.push(std.json.encode("relay_url"))
-        out.push(":")
-        out.push(std.json.encode(relay_url))
-        out.push(",")
-        out.push(std.json.encode("relay_source"))
-        out.push(":")
-        out.push(std.json.encode(relay_source))
-        out.push(",")
-        out.push(std.json.encode("crypto_selftest"))
-        out.push(":")
-        out.push(svc_bool_str(crypto_ok))
-        out.push(",")
-        out.push(std.json.encode("tools"))
-        out.push(":{")
-        out.push(std.json.encode("host-spawn"))
-        out.push(":")
-        out.push(svc_bool_str(has_host_spawn))
-        out.push(",")
-        out.push(std.json.encode("gst-launch-1.0"))
-        out.push(":")
-        out.push(svc_bool_str(has_gst))
-        out.push(",")
-        out.push(std.json.encode("ffmpeg"))
-        out.push(":")
-        out.push(svc_bool_str(has_ffmpeg))
-        out.push(",")
-        out.push(std.json.encode("gdbus"))
-        out.push(":")
-        out.push(svc_bool_str(has_gdbus))
-        out.push(",")
-        out.push(std.json.encode("ydotool"))
-        out.push(":")
-        out.push(svc_bool_str(has_ydotool))
-        out.push(",")
-        out.push(std.json.encode("xdotool"))
-        out.push(":")
-        out.push(svc_bool_str(has_xdotool))
-        out.push("}}")
-        svc_println(out)
+        let w = std.json.Writer.new(); w.begin_object()
+        w.field_str("config_dir", cdir); w.field_bool("config_dir_ok", true); w.field_bool("identity_ok", true); w.field_str("identity_pub", pub_hex)
+        w.field_u64("saved_hosts", hosts.len()); w.field_u64("authorized_devices", devices.len())
+        w.field_bool("host_running", host_running); w.field_u64("control_port", control_port.to_u64())
+        w.field_bool("container", container); w.field_str("relay_url", relay_url); w.field_str("relay_source", relay_source)
+        w.field_bool("crypto_selftest", crypto_ok); w.key("tools"); w.begin_object()
+        for i in 0u64..tool_names.len() { w.field_bool(tool_names[i], tool_ok[i]) }
+        w.end_object(); w.end_object()
+        svc_print("${w.finish()}\n")
     } else {
-        svc_println("[ok] config dir: $cdir")
-        svc_println("[ok] identity key: $kpath")
-        svc_println("[ok] public key: $pub_hex")
-        svc_println(svc_tool_line("crypto self-test", crypto_ok))
-        svc_println("[ok] saved hosts: ${hosts.len()}")
-        svc_println("[ok] authorized devices: ${devices.len()}")
-        if host_running {
-            svc_println("[ok] host running: yes (127.0.0.1:${control_port})")
-        } else {
-            svc_println("[warn] host running: no")
-        }
-        if container {
-            svc_println("[ok] container: /run/.containerenv present")
-        } else {
-            svc_println("[warn] container: not detected")
-        }
-        svc_println("[ok] relay: $relay_url ($relay_source)")
-        svc_println(svc_tool_line("host-spawn", has_host_spawn))
-        svc_println(svc_tool_line("gst-launch-1.0", has_gst))
-        svc_println(svc_tool_line("ffmpeg", has_ffmpeg))
-        svc_println(svc_tool_line("gdbus", has_gdbus))
-        svc_println(svc_tool_line("ydotool", has_ydotool))
-        svc_println(svc_tool_line("xdotool", has_xdotool))
+        let b = std.text.Builder.new()
+        b.push_str("[ok] config dir: $cdir\n[ok] identity key: $kpath\n[ok] public key: $pub_hex\n${svc_tool_line("crypto self-test", crypto_ok)}\n")
+        b.push_str("[ok] saved hosts: ${hosts.len()}\n[ok] authorized devices: ${devices.len()}\n")
+        b.push_str("${if host_running { "[ok] host running: yes (127.0.0.1:${control_port})" } else { "[warn] host running: no" }}\n")
+        b.push_str("${if container { "[ok] container: /run/.containerenv present" } else { "[warn] container: not detected" }}\n[ok] relay: $relay_url ($relay_source)\n")
+        for i in 0u64..tool_names.len() { b.push_str("${svc_tool_line(tool_names[i], tool_ok[i])}\n") }
+        svc_print(b.finish())
     }
 }
 
 /// Manages the per-user systemd unit `zuko.service`: `install`, `uninstall` or `status`.
 pub fn run_service(action: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ZukoError } {
     if action == "install" {
-        let self_path: str = std.sys.Process.self_path() catch {
-            std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to resolve current executable path" },
-        }
+        let self_path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to resolve current executable path" } }
         let unit_path = svc_unit_path()
-        let dir = std.path.parent(unit_path) catch {
-            std.NotFound => fail ZukoError.Io { msg: "unit path has no parent directory: $unit_path" },
-        }
-        if !dir.is_empty() && dir != "." {
-            std.sys.Fs.make_dir_all(dir) catch {
-                std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to create $dir" },
-            }
-        }
-        std.sys.Fs.write(unit_path, std.bytes.of_str(svc_render_unit(self_path))) catch {
-            std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write $unit_path" },
-        }
-        let reload = svc_run_systemctl(["--user", "daemon-reload"])?
-        if !svc_output_ok(reload) {
-            fail ZukoError.Io { msg: "systemctl --user daemon-reload failed: ${svc_output_detail(reload)}" }
-        }
-        let enable = svc_run_systemctl(["--user", "enable", "--now", "zuko.service"])?
-        if !svc_output_ok(enable) {
-            fail ZukoError.Io { msg: "systemctl --user enable --now zuko.service failed: ${svc_output_detail(enable)}" }
-        }
-        svc_println("Installed and started zuko.service (systemctl --user status zuko.service)")
+        ensure_parent(unit_path)?
+        std.sys.Fs.write(unit_path, std.bytes.of_str(svc_render_unit(self_path))) catch { std.sys.IoError { .. } => fail ZukoError.Io { msg: "failed to write $unit_path" } }
+        svc_must_systemctl(["--user", "daemon-reload"])?
+        svc_must_systemctl(["--user", "enable", "--now", "zuko.service"])?
+        svc_print("Installed and started zuko.service (systemctl --user status zuko.service)\n")
     } else if action == "uninstall" {
         let _ = svc_run_systemctl(["--user", "disable", "--now", "zuko.service"])?
         let unit_path = svc_unit_path()
-        if std.sys.Fs.exists(unit_path) catch { std.sys.IoError { .. } => false } {
-            std.sys.Fs.remove(unit_path) catch {
-                std.sys.IoError { kind, .. } => {
-                    if kind != std.sys.IoKind.NotFound {
-                        fail ZukoError.Io { msg: "failed to remove $unit_path" }
-                    }
-                },
-            }
+        if fs_exists(unit_path) {
+            std.sys.Fs.remove(unit_path) catch { std.sys.IoError { kind, .. } => if kind != std.sys.IoKind.NotFound { fail ZukoError.Io { msg: "failed to remove $unit_path" } } }
         }
         let _ = svc_run_systemctl(["--user", "daemon-reload"])?
-        svc_println("Uninstalled zuko.service")
+        svc_print("Uninstalled zuko.service\n")
     } else if action == "status" {
         let out = svc_run_systemctl(["--user", "status", "zuko.service", "--no-pager"])?
         if !out.stdout.is_empty() { svc_print(out.stdout) }
@@ -288,9 +116,6 @@ pub fn run_service(action: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.P
 pub fn svc_tcp_alive(port: u16) -> bool needs { std.sys.Net } {
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?
-        std.sys.Net.close_quiet(move fd)
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+        std.sys.Net.close_quiet(move fd); true
+    } catch { std.sys.IoError { .. } => false }
 }

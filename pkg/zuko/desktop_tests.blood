@@ -1,141 +1,68 @@
 namespace zuko
 
-// --- Test-only tile decoder (mirrors the browser decodeTileFrame format) ---
-
-priv fn dt_test_read_u16_le(src: [u8], at: u64) -> u16 {
-    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
-}
-
-priv fn dt_test_read_u32_le(src: [u8], at: u64) -> u32 {
-    src[at].to_u32()
-        | (src[at + 1u64].to_u32() << 8u32)
-        | (src[at + 2u64].to_u32() << 16u32)
-        | (src[at + 3u64].to_u32() << 24u32)
-}
-
-priv fn dt_test_read_u16_be(src: [u8], at: u64) -> u16 {
-    (src[at].to_u16() << 8u16) | src[at + 1u64].to_u16()
-}
-
 priv fn dt_test_blit(src: [u8], tw: u64, th: u64, stride: u64, x0: u64, y0: u64, mut fb: Vec<u8>) {
-    let row_bytes = tw * 4u64
-    for dy in 0..th {
-        let src_off = dy * row_bytes
-        let dst_off = (y0 + dy) * stride + x0 * 4u64
-        let dst_row = fb.items.slice_mut(dst_off, dst_off + row_bytes)
-        let i: u64 = 0u64
-        while i + 32u64 <= row_bytes {
-            let v = std.simd.u32x8.load(src, src_off + i)
-            std.simd.u32x8.store(v, mut dst_row, i)
-            i += 32u64
-        }
-        while i < row_bytes {
-            dst_row[i] = src[src_off + i]
-            i += 1u64
-        }
-    }
+    let rb = tw * 4u64
+    for dy in 0..th { fb.copy_from_slice((y0 + dy) * stride + x0 * 4u64, src, dy * rb, rb) }
 }
 
 priv fn dt_test_fill(data: [u8], tw: u64, th: u64, stride: u64, x0: u64, y0: u64, mut fb: Vec<u8>) {
     let px = std.bytes.load_u32_le(data, 0u64)
-    let fill = std.simd.u32x8.splat(px)
-    let row_bytes = tw * 4u64
     for dy in 0..th {
-        let dst_off = (y0 + dy) * stride + x0 * 4u64
-        let dst_row = fb.items.slice_mut(dst_off, dst_off + row_bytes)
-        let i: u64 = 0u64
-        while i + 32u64 <= row_bytes {
-            std.simd.u32x8.store(fill, mut dst_row, i)
-            i += 32u64
-        }
-        while i + 4u64 <= row_bytes {
-            std.bytes.store_u32_le_slice(mut dst_row, i, px)
-            i += 4u64
-        }
+        let base = (y0 + dy) * stride + x0 * 4u64
+        let dst = fb.items.slice_mut(base, base + tw * 4u64)
+        for x in 0..tw { std.bytes.store_u32_le_slice(mut dst, x * 4u64, px) }
     }
 }
 
 priv fn dt_test_decode_tiles(payload: [u8], mut fb: Vec<u8>) -> (u16, u16, u8, u64) fails { std.compress.deflate.Error } {
     assert payload.len >= 8u64
-    let w = dt_test_read_u16_le(payload, 0u64)
-    let h = dt_test_read_u16_le(payload, 2u64)
+    let w = std.bytes.load_u16_le(payload, 0u64)
+    let h = std.bytes.load_u16_le(payload, 2u64)
     let flags = payload[4u64]
     let ts = payload[5u64].to_u64()
-    let count = dt_test_read_u16_le(payload, 6u64).to_u64()
-    assert ts > 0u64
-    assert fb.len() == w.to_u64() * h.to_u64() * 4u64
+    let count = std.bytes.load_u16_le(payload, 6u64).to_u64()
+    assert ts > 0u64 && fb.len() == w.to_u64() * h.to_u64() * 4u64
     let stride = w.to_u64() * 4u64
     assert stride > 0u64
     let pos: u64 = 8u64
     let applied: u64 = 0u64
     for _t in 0..count {
         assert pos + 14u64 <= payload.len
-        let tx = dt_test_read_u16_le(payload, pos).to_u64()
-        let ty = dt_test_read_u16_le(payload, pos + 2u64).to_u64()
-        let tw = dt_test_read_u16_le(payload, pos + 4u64).to_u64()
-        let th = dt_test_read_u16_le(payload, pos + 6u64).to_u64()
+        let tx = std.bytes.load_u16_le(payload, pos).to_u64()
+        let ty = std.bytes.load_u16_le(payload, pos + 2u64).to_u64()
+        let tw = std.bytes.load_u16_le(payload, pos + 4u64).to_u64()
+        let th = std.bytes.load_u16_le(payload, pos + 6u64).to_u64()
         let enc = payload[pos + 8u64]
-        let dlen = dt_test_read_u32_le(payload, pos + 10u64).to_u64()
+        let dlen = std.bytes.load_u32_le(payload, pos + 10u64).to_u64()
         pos += 14u64
         assert pos + dlen <= payload.len
         let data = payload[pos..(pos + dlen)]
         pos += dlen
         let x0 = tx * ts
         let y0 = ty * ts
-        assert x0 + tw <= w.to_u64()
-        assert y0 + th <= h.to_u64()
+        assert x0 + tw <= w.to_u64() && y0 + th <= h.to_u64()
         let want = tw * th * 4u64
-        if enc == 0u8 {
-            assert dlen == 4u64
-            dt_test_fill(data, tw, th, stride, x0, y0, mut fb)
-        } else if enc == 1u8 {
-            assert dlen == want
-            dt_test_blit(data, tw, th, stride, x0, y0, mut fb)
-        } else if enc == 2u8 {
-            let raw = std.compress.deflate.inflate_raw(data, want)?
-            assert raw.len() == want
-            dt_test_blit(raw.view_of(), tw, th, stride, x0, y0, mut fb)
-        } else {
-            assert false
-        }
+        if enc == 0u8 { assert dlen == 4u64; dt_test_fill(data, tw, th, stride, x0, y0, mut fb) }
+        else if enc == 1u8 { assert dlen == want; dt_test_blit(data, tw, th, stride, x0, y0, mut fb) }
+        else if enc == 2u8 { let raw = std.compress.deflate.inflate_raw(data, want)?; assert raw.len() == want; dt_test_blit(raw.view_of(), tw, th, stride, x0, y0, mut fb) }
+        else { assert false }
         applied += 1u64
     }
     assert pos == payload.len
     (w, h, flags, applied)
 }
 
-priv fn dt_test_decode_tiles_ok(payload: [u8], mut fb: Vec<u8>) -> (u16, u16, u8, u64) {
-    let res = try dt_test_decode_tiles(payload, mut fb)
-    match res {
-        .Ok { value } => value,
-        .Err { error: _ } => {
-            assert false
-            (0u16, 0u16, 0u8, 0u64)
-        }
-    }
-}
-
 priv fn dt_test_make_gradient(w: u32, h: u32) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
     for y in 0u32..h {
         for x in 0u32..w {
-            let r = ((x / 20u32) % 4u32) * 60u32
-            let g = ((y / 12u32) % 4u32) * 70u32
-            let b = (((x + y) / 25u32) % 4u32) * 55u32
-            let a = 100u32 + (((x / 32u32) + (y / 16u32)) % 4u32) * 30u32
-            out.push(r.to_u8())
-            out.push(g.to_u8())
-            out.push(b.to_u8())
-            out.push(a.to_u8())
+            out.push((((x / 20u32) % 4u32) * 60u32).to_u8())
+            out.push((((y / 12u32) % 4u32) * 70u32).to_u8())
+            out.push(((((x + y) / 25u32) % 4u32) * 55u32).to_u8())
+            out.push((100u32 + (((x / 32u32) + (y / 16u32)) % 4u32) * 30u32).to_u8())
         }
     }
     out
-}
-
-priv fn dt_test_parse_info_backend(msg: [u8]) -> str {
-    assert msg.len >= 6u64
-    assert msg[0u64] == DTAG_INFO
-    std.text.from_utf8_lossy(msg[6u64..msg.len()])
 }
 
 test "tile encoder 130x70 non-multiple dims deflate round-trip" {
@@ -143,17 +70,11 @@ test "tile encoder 130x70 non-multiple dims deflate round-trip" {
     let enc = TileEncoder.new(130u32, 70u32)
     let out = std.bytes.Bytes.with_capacity(8192u64)
     let stats = enc.encode_frame(fb.view_of(), false, mut out)?
-    assert stats.total_tiles == 6u32
-    assert stats.dirty_tiles == 6u32
-    assert out.view_of()[4u64] == 1u8
-    assert out.view_of()[5u64] == 64u8
-    assert stats.compressed_tiles > 0u32
+    assert stats.total_tiles == 6u32 && stats.dirty_tiles == 6u32 && stats.compressed_tiles > 0u32
+    assert out.view_of()[4u64] == 1u8 && out.view_of()[5u64] == 64u8
     let fb_dec = Vec.filled<u8>(130u64 * 70u64 * 4u64, 0u8)
     let (dw, dh, flags, applied) = dt_test_decode_tiles(out.view_of(), mut fb_dec)?
-    assert dw == 130u16
-    assert dh == 70u16
-    assert flags == 1u8
-    assert applied == 6u64
+    assert dw == 130u16 && dh == 70u16 && flags == 1u8 && applied == 6u64
     assert std.bytes.eq(fb_dec.view_of(), fb.view_of())
 }
 
@@ -162,85 +83,50 @@ test "tile encoder solid, unchanged skip, dirty update, keyframe, raw mode" {
     let h = 70u32
     let frame_bytes = w.to_u64() * h.to_u64() * 4u64
     let fb = Vec.with_capacity<u8>(frame_bytes)
-    for _p in 0u64..(w.to_u64() * h.to_u64()) {
-        fb.push(10u8)
-        fb.push(20u8)
-        fb.push(30u8)
-        fb.push(200u8)
-    }
+    for _p in 0u64..(w.to_u64() * h.to_u64()) { fb.push_bytes([10u8, 20u8, 30u8, 200u8]) }
     let enc = TileEncoder.new(w, h)
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let s1 = enc.encode_frame(fb.view_of(), false, mut out)?
-    assert s1.dirty_tiles == 6u32
-    assert s1.solid_tiles == 6u32
-    assert s1.compressed_tiles == 0u32
-    assert s1.raw_tiles == 0u32
-    assert out.view_of()[16u64] == 0u8
-    assert dt_test_read_u32_le(out.view_of(), 18u64) == 4u32
-    assert out.view_of()[22u64] == 10u8
-    assert out.view_of()[23u64] == 20u8
-    assert out.view_of()[24u64] == 30u8
-    assert out.view_of()[25u64] == 200u8
+    assert s1.dirty_tiles == 6u32 && s1.solid_tiles == 6u32 && s1.compressed_tiles == 0u32 && s1.raw_tiles == 0u32
+    assert out.view_of()[16u64] == 0u8 && std.bytes.load_u32_le(out.view_of(), 18u64) == 4u32
+    assert out.view_of()[22u64..26u64].eq([10u8, 20u8, 30u8, 200u8])
     let fb_dec = Vec.filled<u8>(frame_bytes, 0u8)
     let (_w, _h, _f, a1) = dt_test_decode_tiles(out.view_of(), mut fb_dec)?
-    assert a1 == 6u64
-    assert std.bytes.eq(fb_dec.view_of(), fb.view_of())
+    assert a1 == 6u64 && std.bytes.eq(fb_dec.view_of(), fb.view_of())
 
-    // Unchanged frame: 0 dirty tiles, header-only payload.
     out.clear()
     let s2 = enc.encode_frame(fb.view_of(), false, mut out)?
-    assert s2.dirty_tiles == 0u32
-    assert out.len() == 8u64
-    assert dt_test_read_u16_le(out.view_of(), 6u64) == 0u16
+    assert s2.dirty_tiles == 0u32 && out.len() == 8u64 && std.bytes.load_u16_le(out.view_of(), 6u64) == 0u16
 
-    // Change one pixel in the last partial tile (tx=2, ty=1): exactly one dirty tile.
     let px_off = (69u64 * 130u64 + 129u64) * 4u64
-    fb[px_off] = 222u8
-    fb[px_off + 1u64] = 111u8
-    fb[px_off + 2u64] = 55u8
-    fb[px_off + 3u64] = 200u8
+    fb[px_off] = 222u8; fb[px_off + 1u64] = 111u8; fb[px_off + 2u64] = 55u8; fb[px_off + 3u64] = 200u8
     out.clear()
     let s3 = enc.encode_frame(fb.view_of(), false, mut out)?
-    assert s3.dirty_tiles == 1u32
-    assert out.view_of()[4u64] == 0u8
-    assert dt_test_read_u16_le(out.view_of(), 6u64) == 1u16
-    assert dt_test_read_u16_le(out.view_of(), 8u64) == 2u16
-    assert dt_test_read_u16_le(out.view_of(), 10u64) == 1u16
-    assert dt_test_read_u16_le(out.view_of(), 12u64) == 2u16
-    assert dt_test_read_u16_le(out.view_of(), 14u64) == 6u16
+    assert s3.dirty_tiles == 1u32 && out.view_of()[4u64] == 0u8
+    assert std.bytes.load_u16_le(out.view_of(), 6u64) == 1u16 && std.bytes.load_u16_le(out.view_of(), 8u64) == 2u16
+    assert std.bytes.load_u16_le(out.view_of(), 10u64) == 1u16 && std.bytes.load_u16_le(out.view_of(), 12u64) == 2u16 && std.bytes.load_u16_le(out.view_of(), 14u64) == 6u16
     let (_w3, _h3, _f3, a3) = dt_test_decode_tiles(out.view_of(), mut fb_dec)?
-    assert a3 == 1u64
-    assert std.bytes.eq(fb_dec.view_of(), fb.view_of())
+    assert a3 == 1u64 && std.bytes.eq(fb_dec.view_of(), fb.view_of())
 
-    // Force keyframe on unchanged frame emits all tiles with key flag.
-    enc.force_keyframe()
-    out.clear()
+    enc.force_keyframe(); out.clear()
     let s4 = enc.encode_frame(fb.view_of(), false, mut out)?
-    assert s4.dirty_tiles == 6u32
-    assert out.view_of()[4u64] == 1u8
+    assert s4.dirty_tiles == 6u32 && out.view_of()[4u64] == 1u8
     let fb_key = Vec.filled<u8>(frame_bytes, 0u8)
     let (_w4, _h4, f4, a4) = dt_test_decode_tiles(out.view_of(), mut fb_key)?
-    assert f4 == 1u8
-    assert a4 == 6u64
-    assert std.bytes.eq(fb_key.view_of(), fb.view_of())
+    assert f4 == 1u8 && a4 == 6u64 && std.bytes.eq(fb_key.view_of(), fb.view_of())
 
-    // Raw mode emits uncompressed tiles for non-solid content.
     let grad = dt_test_make_gradient(w, h)
     let enc_raw = TileEncoder.new(w, h)
-    enc_raw.set_mode(TileCodecMode.Raw)
+    enc_raw.compress = false
     out.clear()
     let s5 = enc_raw.encode_frame(grad.view_of(), false, mut out)?
-    assert s5.raw_tiles > 0u32
-    assert s5.compressed_tiles == 0u32
-    assert out.view_of()[16u64] == 1u8
+    assert s5.raw_tiles > 0u32 && s5.compressed_tiles == 0u32 && out.view_of()[16u64] == 1u8
     let fb_raw = Vec.filled<u8>(frame_bytes, 0u8)
     let (_w5, _h5, _f5, a5) = dt_test_decode_tiles(out.view_of(), mut fb_raw)?
-    assert a5 == 6u64
-    assert std.bytes.eq(fb_raw.view_of(), grad.view_of())
+    assert a5 == 6u64 && std.bytes.eq(fb_raw.view_of(), grad.view_of())
 }
 
 test "tile payload splitting stays under 200k and reconstructs frame" {
-    // 640x360 pseudo-random noise in Raw mode => >900 KiB payload split across multiple 0x24 messages.
     let w = 640u32
     let h = 360u32
     let frame_bytes = w.to_u64() * h.to_u64() * 4u64
@@ -248,92 +134,65 @@ test "tile payload splitting stays under 200k and reconstructs frame" {
     let state: u32 = 0x12345678u32
     for _p in 0u64..(w.to_u64() * h.to_u64()) {
         state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
-        fb.push((state >> 24u32).to_u8())
-        fb.push((state >> 16u32).to_u8())
-        fb.push((state >> 8u32).to_u8())
-        fb.push(255u8)
+        fb.push_bytes([(state >> 24u32).to_u8(), (state >> 16u32).to_u8(), (state >> 8u32).to_u8(), 255u8])
     }
     let enc = TileEncoder.new(w, h)
-    enc.set_mode(TileCodecMode.Raw)
+    enc.compress = false
     let payload = std.bytes.Bytes.with_capacity(frame_bytes + 4096u64)
     let stats = enc.encode_frame(fb.view_of(), true, mut payload)?
-    assert stats.dirty_tiles == 60u32
-    assert payload.len() > 200_000u64
-    let msgs: Vec<Vec<u8>> = Vec.new()
+    assert stats.dirty_tiles == 60u32 && payload.len() > 200_000u64
+    let msgs: Vec<Vec<u8>> = []
     dt_split_and_push(payload.view_of(), mut msgs)
     assert msgs.len() >= 2u64
     let out_fb = Vec.filled<u8>(frame_bytes, 0u8)
     let total_dirty: u64 = 0u64
-    for i in 0u64..msgs.len() {
-        let msg = msgs[i]
-        assert msg.len() <= 200_000u64
-        assert msg[0u64] == DTAG_TILES
+    for msg in msgs {
+        assert msg.len() <= 200_000u64 && msg[0u64] == DTAG_TILES
         let (mw, mh, mflags, applied) = dt_test_decode_tiles(msg[1u64..msg.len()], mut out_fb)?
-        assert mw == 640u16
-        assert mh == 360u16
-        assert mflags == 1u8
-        assert applied > 0u64
+        assert mw == 640u16 && mh == 360u16 && mflags == 1u8 && applied > 0u64
         total_dirty += applied
     }
-    assert total_dirty == 60u64
-    assert std.bytes.eq(out_fb.view_of(), fb.view_of())
+    assert total_dirty == 60u64 && std.bytes.eq(out_fb.view_of(), fb.view_of())
 }
 
 test "desktop test backend session emits info, tiles, inputs and closes cleanly" {
     provide { std.sys.Host } {
-        let ds = start_desktop_session("test", 320u16, 180u16, 10u8, false)
+        let ds = start_desktop_session("test", 320u16, 180u16, 10u8)
+        defer close_desktop_session(move ds)
         assert desktop_backend_name(ds) == "test-pattern"
         let msgs1 = desktop_poll_messages(mut ds, 0u64)
-        assert msgs1.len() >= 2u64
-        assert msgs1[0u64][0u64] == DTAG_INFO
-        assert dt_test_read_u16_be(msgs1[0u64], 1u64) == 320u16
-        assert dt_test_read_u16_be(msgs1[0u64], 3u64) == 180u16
-        assert msgs1[0u64][5u64] == 10u8
-        assert dt_test_parse_info_backend(msgs1[0u64]).contains("test-pattern")
-        assert msgs1[1u64][0u64] == DTAG_TILES
-        assert msgs1[1u64].len() <= 200_000u64
+        assert msgs1.len() >= 2u64 && msgs1[0u64].len() >= 6u64 && msgs1[0u64][0u64] == DTAG_INFO
+        assert std.bytes.load_u16_be(msgs1[0u64], 1u64) == 320u16 && std.bytes.load_u16_be(msgs1[0u64], 3u64) == 180u16 && msgs1[0u64][5u64] == 10u8
+        assert std.text.from_utf8_lossy(msgs1[0u64][6u64..msgs1[0u64].len()]).contains("test-pattern")
+        assert msgs1[1u64][0u64] == DTAG_TILES && msgs1[1u64].len() <= 200_000u64
         let fb1 = Vec.filled<u8>(320u64 * 180u64 * 4u64, 0u8)
-        let (_w1, _h1, f1, a1) = dt_test_decode_tiles_ok(msgs1[1u64][1u64..msgs1[1u64].len()], mut fb1)
-        assert f1 == 1u8
-        assert a1 == 15u64
+        let (_w1, _h1, f1, a1) = dt_test_decode_tiles(msgs1[1u64][1u64..msgs1[1u64].len()], mut fb1)?
+        assert f1 == 1u8 && a1 == 15u64
         let p: u64 = 3u64
-        while p < fb1.len() {
-            assert fb1[p] == 255u8
-            p += 4u64
-        }
+        while p < fb1.len() { assert fb1[p] == 255u8; p += 4u64 }
 
-        // Same timestamp: no new frame due.
-        let msgs_same = desktop_poll_messages(mut ds, 0u64)
-        assert msgs_same.len() == 0u64
+        assert desktop_poll_messages(mut ds, 0u64).len() == 0u64
 
-        // Next tick emits an animated delta frame.
         let msgs2 = desktop_poll_messages(mut ds, 100u64)
-        assert msgs2.len() == 1u64
-        assert msgs2[0u64][0u64] == DTAG_TILES
+        assert msgs2.len() == 1u64 && msgs2[0u64][0u64] == DTAG_TILES
         let fb2 = Vec.filled<u8>(320u64 * 180u64 * 4u64, 0u8)
-        let (_w2, _h2, f2, a2) = dt_test_decode_tiles_ok(msgs2[0u64][1u64..msgs2[0u64].len()], mut fb2)
-        assert f2 == 0u8
-        assert a2 > 0u64
-        assert !std.bytes.eq(fb1.view_of(), fb2.view_of())
+        let (_w2, _h2, f2, a2) = dt_test_decode_tiles(msgs2[0u64][1u64..msgs2[0u64].len()], mut fb2)?
+        assert f2 == 0u8 && a2 > 0u64 && !std.bytes.eq(fb1.view_of(), fb2.view_of())
 
-        // Input handling on test backend must not fail or spawn helpers.
-        desktop_handle_input(mut ds, DesktopClientMsg.Keyframe)
-        desktop_handle_input(mut ds, DesktopClientMsg.PointerMove { nx: 32768u16, ny: 16384u16 })
-        desktop_handle_input(mut ds, DesktopClientMsg.PointerButton { nx: 1000u16, ny: 2000u16, button: 0u8, pressed: true })
-        desktop_handle_input(mut ds, DesktopClientMsg.PointerButton { nx: 1000u16, ny: 2000u16, button: 0u8, pressed: false })
-        desktop_handle_input(mut ds, DesktopClientMsg.PointerScroll { dx: 0i16, dy: 2i16 })
-        desktop_handle_input(mut ds, DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: true })
-        desktop_handle_input(mut ds, DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: false })
-        desktop_handle_input(mut ds, DesktopClientMsg.Attach { token: [0u8; 16], max_width: 320u16, max_height: 180u16, fps: 10u8, want_h264: false })
-        desktop_handle_input(mut ds, DesktopClientMsg.Unknown { tag: 0x77u8 })
+        for m in [
+            DesktopClientMsg.Keyframe, DesktopClientMsg.PointerMove { nx: 32768u16, ny: 16384u16 },
+            DesktopClientMsg.PointerButton { nx: 1000u16, ny: 2000u16, button: 0u8, pressed: true },
+            DesktopClientMsg.PointerButton { nx: 1000u16, ny: 2000u16, button: 0u8, pressed: false },
+            DesktopClientMsg.PointerScroll { dx: 0i16, dy: 2i16 },
+            DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: true }, DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: false },
+            DesktopClientMsg.Attach { token: [0u8; 16], max_width: 320u16, max_height: 180u16, fps: 10u8, want_h264: false },
+            DesktopClientMsg.Unknown { tag: 0x77u8 },
+        ] { desktop_handle_input(mut ds, m) }
 
         let msgs3 = desktop_poll_messages(mut ds, 200u64)
-        assert msgs3.len() == 1u64
-        assert msgs3[0u64][0u64] == DTAG_TILES
+        assert msgs3.len() == 1u64 && msgs3[0u64][0u64] == DTAG_TILES
         let fb3 = Vec.filled<u8>(320u64 * 180u64 * 4u64, 0u8)
-        let (_w3, _h3, f3, a3) = dt_test_decode_tiles_ok(msgs3[0u64][1u64..msgs3[0u64].len()], mut fb3)
-        assert f3 == 1u8
-        assert a3 == 15u64
-        close_desktop_session(move ds)
+        let (_w3, _h3, f3, a3) = dt_test_decode_tiles(msgs3[0u64][1u64..msgs3[0u64].len()], mut fb3)?
+        assert f3 == 1u8 && a3 == 15u64
     }
 }

@@ -2,17 +2,15 @@
 # Reproducibly builds web/vendor/p2p.js from pinned upstream blood-p2p TypeScript SDK sources.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${P2P_VENDOR_OUT:-${1:-${REPO_ROOT}/web/vendor/p2p.js}}"
-if [[ "${OUT}" != /* ]]; then OUT="${REPO_ROOT}/${OUT}"; fi
+[[ "${OUT}" == /* ]] || OUT="${REPO_ROOT}/${OUT}"
 
 UPSTREAM_REV="d51a0550c44b0141b16b22d80f9f172b19ed51e4"
 UPSTREAM_BASE="https://raw.githubusercontent.com/anomalyco/blood-p2p/${UPSTREAM_REV}/sdk/ts/src"
 SRC_DIR="${P2P_SRC_DIR:-}"
-TMP=""
-cleanup() { if [[ -n "${TMP}" && -d "${TMP}" ]]; then rm -rf "${TMP}"; fi; }
-trap cleanup EXIT
+TMP="" WORK=""
+trap 'rm -rf "${TMP}" "${WORK}"' EXIT
 
 if [[ -z "${SRC_DIR}" || ! -f "${SRC_DIR}/browser.ts" ]]; then
   echo "local SDK source not found at ${SRC_DIR}; fetching pinned rev ${UPSTREAM_REV}..." >&2
@@ -25,54 +23,22 @@ if [[ -z "${SRC_DIR}" || ! -f "${SRC_DIR}/browser.ts" ]]; then
 fi
 
 WORK="$(mktemp -d)"
-trap 'cleanup; rm -rf "${WORK}"' EXIT
-
 ENTRY_DIR="${WORK}/entry"
 mkdir -p "${ENTRY_DIR}"
-# Copy sources next to entry so relative imports work regardless of source dir layout.
-cp "${SRC_DIR}/browser.ts" "${SRC_DIR}/signal.ts" "${SRC_DIR}/pair-token.ts" "${SRC_DIR}/types.ts" "${ENTRY_DIR}/"
+cp "${SRC_DIR}"/{browser,signal,pair-token,types}.ts "${ENTRY_DIR}/"
 
 cat > "${ENTRY_DIR}/entry.ts" <<'EOF'
-export {
-  bindBrowser,
-  BrowserEndpoint,
-  BrowserConn,
-  DEFAULT_ICE_SERVERS,
-  DATA_CHANNEL_LABEL,
-} from "./browser.ts"
+export { bindBrowser, BrowserEndpoint, BrowserConn, DEFAULT_ICE_SERVERS, DATA_CHANNEL_LABEL } from "./browser.ts"
 export { SignalClient, identityFromSeed, verifyEd25519 } from "./signal.ts"
-export {
-  TokenPairJoiner,
-  TokenPairError,
-  deriveTokenLookupKey,
-  encodePairToken,
-  parsePairToken,
-  generatePairToken,
-  TOKEN_PAIR_PROTOCOL,
-} from "./pair-token.ts"
-export {
-  DEFAULT_RELAY_URL,
-  DEFAULT_STUN_ADDR,
-  toHex,
-  fromHex,
-  ConnClosedError,
-  CloseReason,
-} from "./types.ts"
+export { TokenPairJoiner, TokenPairError, deriveTokenLookupKey, encodePairToken, parsePairToken, generatePairToken, TOKEN_PAIR_PROTOCOL } from "./pair-token.ts"
+export { DEFAULT_RELAY_URL, DEFAULT_STUN_ADDR, toHex, fromHex, ConnClosedError, CloseReason } from "./types.ts"
 EOF
 
-BUN_CMD=()
-if [[ -n "${BUN:-}" ]]; then
-  BUN_CMD=("${BUN}")
-elif command -v bun >/dev/null 2>&1; then
-  BUN_CMD=("$(command -v bun)")
-elif command -v mise >/dev/null 2>&1; then
-  BUN_CMD=(mise x bun@1.4.5 -- bun)
-else
-  echo "bun not found (install bun or mise, or set BUN=/path/to/bun)" >&2
-  exit 1
-fi
+if [[ -n "${BUN:-}" ]]; then BUN_CMD=("${BUN}")
+elif command -v bun >/dev/null 2>&1; then BUN_CMD=("$(command -v bun)")
+elif command -v mise >/dev/null 2>&1; then BUN_CMD=(mise x bun@1.4.5 -- bun)
+else echo "bun not found (install bun or mise, or set BUN=/path/to/bun)" >&2; exit 1; fi
 
 mkdir -p "$(dirname "${OUT}")"
 "${BUN_CMD[@]}" build "${ENTRY_DIR}/entry.ts" --target=browser --format=esm --minify --outfile="${OUT}"
-SIZE="$(wc -c < "${OUT}" | tr -d ' ')"
-echo "built ${OUT} (${SIZE} bytes)"
+echo "built ${OUT} ($(wc -c < "${OUT}" | tr -d ' ') bytes)"

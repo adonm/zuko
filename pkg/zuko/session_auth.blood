@@ -1,6 +1,5 @@
 /// Mutual Ed25519 authentication + ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM framing
 /// for raw WebRTC DataChannel connections (where transport DTLS keys are unpinned).
-/// Uses pure `std.crypto` primitives so native and browser WebCrypto match byte-for-byte.
 namespace zuko
 
 pub const AUTH_KIND_TERM: u8 = 0x01u8
@@ -8,31 +7,12 @@ pub const AUTH_KIND_DESKTOP: u8 = 0x03u8
 pub const MAX_AEAD_PLAIN: u64 = 200_000u64
 
 @derive(Copy, Eq, Show)
-pub enum SessionAuthError {
-    BadLength,
-    BadMagic,
-    BadKind,
-    BadSignature,
-    BadDh,
-    BadTag,
-    BadCounter,
-    TooLarge,
-}
+pub enum SessionAuthError { BadLength, BadMagic, BadKind, BadSignature, BadDh, BadTag, BadCounter, TooLarge }
 
 @derive(Copy)
-pub struct SessionCrypto {
-    pub key: [u8; 32],
-    pub tx_ctr: u64,
-    pub rx_ctr: u64,
-    pub dir_send: u8,
-}
+pub struct SessionCrypto { pub key: [u8; 32], pub tx_ctr: u64, pub rx_ctr: u64, pub dir_send: u8 }
 
-pub struct ClientAuthParts {
-    pub channel_kind: u8,
-    pub device_pub: [u8; 32],
-    pub c_nonce: [u8; 32],
-    pub c_eph_pub: [u8; 32],
-}
+pub struct ClientAuthParts { pub channel_kind: u8, pub device_pub: [u8; 32], pub c_nonce: [u8; 32], pub c_eph_pub: [u8; 32] }
 
 pub fn read_arr32(b: [u8], off: u64) -> [u8; 32] {
     let out: [u8; 32] = [0u8; 32]
@@ -40,68 +20,34 @@ pub fn read_arr32(b: [u8], off: u64) -> [u8; 32] {
     out
 }
 
-pub fn read_arr64(b: [u8], off: u64) -> [u8; 64] {
-    let out: [u8; 64] = [0u8; 64]
-    for i in 0u64..64u64 { out[i] = b[off + i] }
-    out
+priv fn auth_c1_msg(host_pub: [u8; 32], dev_pub: [u8; 32], c_nonce: [u8; 32], c_eph: [u8; 32], kind: u8) -> Vec<u8> {
+    let m: Vec<u8> = []; m.push_str("zuko-auth-c1"); m.push_bytes(host_pub); m.push_bytes(dev_pub); m.push_bytes(c_nonce); m.push_bytes(c_eph); m.push_byte(kind); m
 }
 
-pub fn sa_read_u64_be(b: [u8], off: u64) -> u64 {
-    let v: u64 = 0u64
-    for i in 0u64..8u64 { v = (v << 8u64) | b[off + i].to_u64() }
-    v
+priv fn auth_s1_msg(host_pub: [u8; 32], dev_pub: [u8; 32], h_nonce: [u8; 32], h_eph: [u8; 32], c_nonce: [u8; 32], c_eph: [u8; 32], kind: u8) -> Vec<u8> {
+    let m: Vec<u8> = []; m.push_str("zuko-auth-s1"); m.push_bytes(host_pub); m.push_bytes(dev_pub); m.push_bytes(h_nonce); m.push_bytes(h_eph); m.push_bytes(c_nonce); m.push_bytes(c_eph); m.push_byte(kind); m
 }
 
-pub fn sa_push_u64_be(mut b: std.bytes.Bytes, v: u64) {
-    for i in 0u64..8u64 {
-        let shift = 56u64 - i * 8u64
-        b.push_byte(((v >> shift) & 0xFFu64).to_u8())
-    }
+priv fn aead_nonce(dir: u8, ctr: u64) -> Vec<u8> {
+    let n: Vec<u8> = []; n.push_str("ZKU"); n.push_byte(dir); n.push_u64_be(ctr); n
 }
 
-pub fn sa_push32(mut b: std.bytes.Bytes, a: [u8; 32]) {
-    for i in 0u64..32u64 { b.push_byte(a[i]) }
-}
-
-pub fn derive_session_key(dh: [u8; 32], host_pub: [u8; 32], device_pub: [u8; 32], h_nonce: [u8; 32], c_nonce: [u8; 32], kind: u8) -> [u8; 32] fails { SessionAuthError } {
+pub fn derive_session_key(dh: [u8; 32], host_pub: [u8; 32], dev_pub: [u8; 32], h_nonce: [u8; 32], c_nonce: [u8; 32], kind: u8) -> [u8; 32] fails { SessionAuthError } {
     let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("zuko-session-v1"), dh)
-    let info = std.bytes.Bytes.new()
-    info.push_str("key")
-   sa_push32(mut info, host_pub)
-   sa_push32(mut info, device_pub)
-   sa_push32(mut info, h_nonce)
-   sa_push32(mut info, c_nonce)
-    info.push_byte(kind)
+    let info: Vec<u8> = []; info.push_str("key"); info.push_bytes(host_pub); info.push_bytes(dev_pub); info.push_bytes(h_nonce); info.push_bytes(c_nonce); info.push_byte(kind)
     let okm = std.crypto.hkdf_sha256_expand(prk, info.view_of(), 32u64) catch { _ => fail SessionAuthError.BadDh }
     if okm.len() != 32u64 { fail SessionAuthError.BadDh }
     read_arr32(okm, 0u64)
 }
 
-/// Builds `ClientAuth` (163 bytes): `0xA1 0x01 kind || device_pub || c_nonce || c_eph_pub || sig`.
-pub fn build_client_auth(device_sk: [u8; 32], host_pub: [u8; 32], c_nonce: [u8; 32], c_eph_sk: [u8; 32], channel_kind: u8) -> Vec<u8> fails { SessionAuthError } {
-    if channel_kind != AUTH_KIND_TERM && channel_kind != AUTH_KIND_DESKTOP { fail SessionAuthError.BadKind }
-    let device_pub = std.crypto.ed25519_public(device_sk)
-    let c_eph_pub = std.crypto.x25519_public(c_eph_sk)
-    let msg = std.bytes.Bytes.new()
-    msg.push_str("zuko-auth-c1")
-   sa_push32(mut msg, host_pub)
-   sa_push32(mut msg, device_pub)
-   sa_push32(mut msg, c_nonce)
-   sa_push32(mut msg, c_eph_pub)
-    msg.push_byte(channel_kind)
-    let sig = std.crypto.ed25519_sign_slice(device_sk, msg.view_of())
-    let out = std.bytes.Bytes.with_capacity(163u64)
-    out.push_byte(0xA1u8)
-    out.push_byte(0x01u8)
-    out.push_byte(channel_kind)
-   sa_push32(mut out, device_pub)
-   sa_push32(mut out, c_nonce)
-   sa_push32(mut out, c_eph_pub)
-    for i in 0u64..64u64 { out.push_byte(sig[i]) }
-    std.bytes.Bytes.into_vec(move out)
+pub fn build_client_auth(device_sk: [u8; 32], host_pub: [u8; 32], c_nonce: [u8; 32], c_eph_sk: [u8; 32], kind: u8) -> Vec<u8> fails { SessionAuthError } {
+    if kind != AUTH_KIND_TERM && kind != AUTH_KIND_DESKTOP { fail SessionAuthError.BadKind }
+    let dev_pub = std.crypto.ed25519_public(device_sk)
+    let c_eph = std.crypto.x25519_public(c_eph_sk)
+    let sig = std.crypto.ed25519_sign_slice(device_sk, auth_c1_msg(host_pub, dev_pub, c_nonce, c_eph, kind).view_of())
+    let out: Vec<u8> = [0xA1u8, 0x01u8, kind]; out.push_bytes(dev_pub); out.push_bytes(c_nonce); out.push_bytes(c_eph); out.push_bytes(sig); out
 }
 
-/// Parses and verifies `ClientAuth` against `expected_host_pub` (signature binds host identity).
 pub fn parse_client_auth(buf: [u8], expected_host_pub: [u8; 32]) -> ClientAuthParts fails { SessionAuthError } {
     if buf.len != 163u64 { fail SessionAuthError.BadLength }
     if buf[0u64] != 0xA1u8 || buf[1u64] != 0x01u8 { fail SessionAuthError.BadMagic }
@@ -110,159 +56,69 @@ pub fn parse_client_auth(buf: [u8], expected_host_pub: [u8; 32]) -> ClientAuthPa
     let device_pub = read_arr32(buf, 3u64)
     let c_nonce = read_arr32(buf, 35u64)
     let c_eph_pub = read_arr32(buf, 67u64)
-    let sig = read_arr64(buf, 99u64)
-    let msg = std.bytes.Bytes.new()
-    msg.push_str("zuko-auth-c1")
-   sa_push32(mut msg, expected_host_pub)
-   sa_push32(mut msg, device_pub)
-   sa_push32(mut msg, c_nonce)
-   sa_push32(mut msg, c_eph_pub)
-    msg.push_byte(kind)
-    let ok = match std.crypto.ed25519_verify_bytes(device_pub, msg.view_of(), sig) {
-        .Valid => true,
-        .Invalid => false,
-    }
-    if !ok { fail SessionAuthError.BadSignature }
+    let msg = auth_c1_msg(expected_host_pub, device_pub, c_nonce, c_eph_pub, kind)
+    if !(std.crypto.ed25519_verify_bytes(device_pub, msg.view_of(), buf[99u64..163u64]) is .Valid) { fail SessionAuthError.BadSignature }
     ClientAuthParts { channel_kind: kind, device_pub, c_nonce, c_eph_pub }
 }
 
-/// Host builds `ServerAuthOk` (129 bytes) and session cipher state after validating client.
 pub fn build_server_auth(host_sk: [u8; 32], host_pub: [u8; 32], parts: ClientAuthParts, h_nonce: [u8; 32], h_eph_sk: [u8; 32]) -> (Vec<u8>, SessionCrypto) fails { SessionAuthError } {
-    let h_eph_pub = std.crypto.x25519_public(h_eph_sk)
-    let msg = std.bytes.Bytes.new()
-    msg.push_str("zuko-auth-s1")
-   sa_push32(mut msg, host_pub)
-   sa_push32(mut msg, parts.device_pub)
-   sa_push32(mut msg, h_nonce)
-   sa_push32(mut msg, h_eph_pub)
-   sa_push32(mut msg, parts.c_nonce)
-   sa_push32(mut msg, parts.c_eph_pub)
-    msg.push_byte(parts.channel_kind)
-    let sig = std.crypto.ed25519_sign_slice(host_sk, msg.view_of())
-    let out = std.bytes.Bytes.with_capacity(129u64)
-    out.push_byte(0xA2u8)
-   sa_push32(mut out, h_nonce)
-   sa_push32(mut out, h_eph_pub)
-    for i in 0u64..64u64 { out.push_byte(sig[i]) }
+    let h_eph = std.crypto.x25519_public(h_eph_sk)
+    let sig = std.crypto.ed25519_sign_slice(host_sk, auth_s1_msg(host_pub, parts.device_pub, h_nonce, h_eph, parts.c_nonce, parts.c_eph_pub, parts.channel_kind).view_of())
+    let out: Vec<u8> = [0xA2u8]; out.push_bytes(h_nonce); out.push_bytes(h_eph); out.push_bytes(sig)
     let dh = std.crypto.x25519_shared(h_eph_sk, parts.c_eph_pub) catch { _ => fail SessionAuthError.BadDh }
     let key = derive_session_key(dh, host_pub, parts.device_pub, h_nonce, parts.c_nonce, parts.channel_kind)?
-    let sc = SessionCrypto { key, tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0x00u8 }
-    (std.bytes.Bytes.into_vec(move out), sc)
+    (out, SessionCrypto { key, tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0x00u8 })
 }
 
-/// Client verifies `ServerAuthOk` and builds matching session cipher state (`dir_send = 1`).
-pub fn verify_server_auth(device_sk: [u8; 32], host_pub: [u8; 32], c_nonce: [u8; 32], c_eph_sk: [u8; 32], channel_kind: u8, resp: [u8]) -> SessionCrypto fails { SessionAuthError } {
+pub fn verify_server_auth(device_sk: [u8; 32], host_pub: [u8; 32], c_nonce: [u8; 32], c_eph_sk: [u8; 32], kind: u8, resp: [u8]) -> SessionCrypto fails { SessionAuthError } {
     if resp.len != 129u64 { fail SessionAuthError.BadLength }
     if resp[0u64] != 0xA2u8 { fail SessionAuthError.BadMagic }
     let h_nonce = read_arr32(resp, 1u64)
-    let h_eph_pub = read_arr32(resp, 33u64)
-    let sig = read_arr64(resp, 65u64)
-    let device_pub = std.crypto.ed25519_public(device_sk)
-    let c_eph_pub = std.crypto.x25519_public(c_eph_sk)
-    let msg = std.bytes.Bytes.new()
-    msg.push_str("zuko-auth-s1")
-   sa_push32(mut msg, host_pub)
-   sa_push32(mut msg, device_pub)
-   sa_push32(mut msg, h_nonce)
-   sa_push32(mut msg, h_eph_pub)
-   sa_push32(mut msg, c_nonce)
-   sa_push32(mut msg, c_eph_pub)
-    msg.push_byte(channel_kind)
-    let ok = match std.crypto.ed25519_verify_bytes(host_pub, msg.view_of(), sig) {
-        .Valid => true,
-        .Invalid => false,
-    }
-    if !ok { fail SessionAuthError.BadSignature }
-    let dh = std.crypto.x25519_shared(c_eph_sk, h_eph_pub) catch { _ => fail SessionAuthError.BadDh }
-    let key = derive_session_key(dh, host_pub, device_pub, h_nonce, c_nonce, channel_kind)?
-    SessionCrypto { key, tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0x01u8 }
+    let h_eph = read_arr32(resp, 33u64)
+    let dev_pub = std.crypto.ed25519_public(device_sk)
+    let msg = auth_s1_msg(host_pub, dev_pub, h_nonce, h_eph, c_nonce, std.crypto.x25519_public(c_eph_sk), kind)
+    if !(std.crypto.ed25519_verify_bytes(host_pub, msg.view_of(), resp[65u64..129u64]) is .Valid) { fail SessionAuthError.BadSignature }
+    let dh = std.crypto.x25519_shared(c_eph_sk, h_eph) catch { _ => fail SessionAuthError.BadDh }
+    SessionCrypto { key: derive_session_key(dh, host_pub, dev_pub, h_nonce, c_nonce, kind)?, tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0x01u8 }
 }
 
-pub fn encode_auth_fail(reason: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(1u64 + reason.len())
-    b.push_byte(0xA3u8)
-    b.push_str(reason)
-    std.bytes.Bytes.into_vec(move b)
-}
+pub fn encode_auth_fail(reason: str) -> Vec<u8> { let b: Vec<u8> = [0xA3u8]; b.push_str(reason); b }
 
-/// Seals one app frame: `[ctr u64 BE][AES-256-GCM(key, nonce=[ZKU dir || ctr], plain)]`.
 pub fn session_seal(mut sc: SessionCrypto, plain: [u8]) -> Vec<u8> fails { SessionAuthError } {
     if plain.len > MAX_AEAD_PLAIN { fail SessionAuthError.TooLarge }
-    let ctr = sc.tx_ctr
-    sc.tx_ctr += 1u64
-    let nonce = std.bytes.Bytes.with_capacity(12u64)
-    nonce.push_byte(0x5Au8)
-    nonce.push_byte(0x4Bu8)
-    nonce.push_byte(0x55u8)
-    nonce.push_byte(sc.dir_send)
-   sa_push_u64_be(mut nonce, ctr)
+    let ctr = sc.tx_ctr; sc.tx_ctr += 1u64
     let out = std.bytes.Bytes.with_capacity(24u64 + plain.len)
-   sa_push_u64_be(mut out, ctr)
-    std.crypto.aes_gcm_seal(sc.key, nonce.view_of(), [], plain, mut out) catch { _ => fail SessionAuthError.BadTag }
+    out.push_u64_be(ctr)
+    std.crypto.aes_gcm_seal(sc.key, aead_nonce(sc.dir_send, ctr).view_of(), [], plain, mut out) catch { _ => fail SessionAuthError.BadTag }
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Opens one AEAD frame; enforces strict in-order counters (replay & reorder protection).
 pub fn session_open(mut sc: SessionCrypto, wire: [u8]) -> Vec<u8> fails { SessionAuthError } {
     if wire.len < 24u64 { fail SessionAuthError.BadLength }
     if wire.len > MAX_AEAD_PLAIN + 24u64 { fail SessionAuthError.TooLarge }
-    let ctr = sa_read_u64_be(wire, 0u64)
+    let ctr = std.bytes.load_u64_be(wire, 0u64)
     if ctr != sc.rx_ctr { fail SessionAuthError.BadCounter }
-    let peer_dir: u8 = if sc.dir_send == 0x00u8 { 0x01u8 } else { 0x00u8 }
-    let nonce = std.bytes.Bytes.with_capacity(12u64)
-    nonce.push_byte(0x5Au8)
-    nonce.push_byte(0x4Bu8)
-    nonce.push_byte(0x55u8)
-    nonce.push_byte(peer_dir)
-   sa_push_u64_be(mut nonce, ctr)
     let out = std.bytes.Bytes.new()
-    std.crypto.aes_gcm_open(sc.key, nonce.view_of(), [], wire[8u64..wire.len], mut out) catch { _ => fail SessionAuthError.BadTag }
+    std.crypto.aes_gcm_open(sc.key, aead_nonce(if sc.dir_send == 0u8 { 1u8 } else { 0u8 }, ctr).view_of(), [], wire[8u64..wire.len], mut out) catch { _ => fail SessionAuthError.BadTag }
     sc.rx_ctr += 1u64
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Pure crypto self-test used by `zuko doctor` (Ed25519 + X25519 + HKDF + AES-GCM roundtrip).
-pub fn session_auth_self_test() -> bool {
-    let host_sk: [u8; 32] = [0u8; 32]
-    let device_sk: [u8; 32] = [0u8; 32]
-    let c_nonce: [u8; 32] = [0u8; 32]
-    let c_eph: [u8; 32] = [0u8; 32]
-    let h_nonce: [u8; 32] = [0u8; 32]
-    let h_eph: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        host_sk[i] = i.to_u8()
-        device_sk[i] = (i + 32u64).to_u8()
-        c_nonce[i] = (i + 64u64).to_u8()
-        c_eph[i] = (i + 96u64).to_u8()
-        h_nonce[i] = (i + 128u64).to_u8()
-        h_eph[i] = (i + 160u64).to_u8()
-    }
+priv fn seq32(off: u64) -> [u8; 32] {
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { a[i] = (i + off).to_u8() }
+    a
+}
+
+priv fn self_test_inner() -> bool fails { SessionAuthError } {
+    let host_sk = seq32(0u64); let dev_sk = seq32(32u64); let c_n = seq32(64u64); let c_e = seq32(96u64); let h_n = seq32(128u64); let h_e = seq32(160u64)
     let host_pub = std.crypto.ed25519_public(host_sk)
-    let ca = match try build_client_auth(device_sk, host_pub, c_nonce, c_eph, AUTH_KIND_TERM) {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    let parts = match try parse_client_auth(ca.view_of(), host_pub) {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    let (sbytes, hsc) = match try build_server_auth(host_sk, host_pub, parts, h_nonce, h_eph) {
-        .Ok(pair) => pair,
-        .Err(_) => return false,
-    }
-    let csc = match try verify_server_auth(device_sk, host_pub, c_nonce, c_eph, AUTH_KIND_TERM, sbytes.view_of()) {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
+    let ca = build_client_auth(dev_sk, host_pub, c_n, c_e, AUTH_KIND_TERM)?
+    let (sbytes, hsc) = build_server_auth(host_sk, host_pub, parse_client_auth(ca.view_of(), host_pub)?, h_n, h_e)?
+    let csc = verify_server_auth(dev_sk, host_pub, c_n, c_e, AUTH_KIND_TERM, sbytes.view_of())?
     if !std.crypto.ct_eq(hsc.key, csc.key) { return false }
     let msg = std.bytes.of_str("zuko-self-test")
-    let sealed = match try session_seal(mut csc, msg.view_of()) {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    let opened = match try session_open(mut hsc, sealed.view_of()) {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    std.crypto.ct_eq(opened.view_of(), msg.view_of())
+    std.crypto.ct_eq(session_open(mut hsc, session_seal(mut csc, msg.view_of())?.view_of())?.view_of(), msg.view_of())
 }
+
+pub fn session_auth_self_test() -> bool { match try self_test_inner() { .Ok(v) => v, .Err(_) => false } }

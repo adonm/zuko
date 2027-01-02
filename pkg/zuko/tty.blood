@@ -1,4 +1,4 @@
-/// Cross-platform raw TTY guard and window-size reader backed by Blood's `std.sys.Tty`, `std.sys.Stdio`, and `std.sys.Poll` (zero FFI).
+/// Cross-platform raw TTY guard and window-size reader backed by `std.sys.Tty`, `Stdio`, and `Poll`.
 namespace zuko
 
 /// Reads the current terminal window size in cells and pixels via `std.sys.Tty.winsize`.
@@ -7,48 +7,29 @@ pub fn query_tty_size() -> std.sys.Winsize needs { std.sys.Tty } {
     let res = try std.sys.Tty.winsize(fd)
     let _ = std.os.into_raw(move fd)
     match res {
-        .Ok(ws) => std.sys.Winsize {
-            rows: if ws.rows == 0u16 { 24u16 } else { ws.rows },
-            cols: if ws.cols == 0u16 { 80u16 } else { ws.cols },
-            x_pixels: ws.x_pixels,
-            y_pixels: ws.y_pixels,
-        },
+        .Ok(ws) => std.sys.Winsize { rows: if ws.rows == 0u16 { 24u16 } else { ws.rows }, cols: if ws.cols == 0u16 { 80u16 } else { ws.cols }, x_pixels: ws.x_pixels, y_pixels: ws.y_pixels },
         .Err(_) => std.sys.Winsize { rows: 24u16, cols: 80u16, x_pixels: 0u16, y_pixels: 0u16 },
     }
 }
 
-/// Linear RAII-style raw-mode guard with a non-blocking stdin poller.
-/// Must be consumed via `RawTty.restore(move t)`.
-pub linear struct RawTty {
-    active: bool,
-    saved_mode: std.sys.TtyMode,
-    poller: Option<std.sys.Poller>,
-}
+/// Linear RAII-style raw-mode guard with a non-blocking stdin poller; consume via `RawTty.restore`.
+pub linear struct RawTty { active: bool, saved_mode: std.sys.TtyMode, poller: Option<std.sys.Poller> }
 
-/// Enters raw mode on stdin (if interactive TTY) and opens a poll handle for non-blocking reads.
 pub fn RawTty.enter() -> RawTty needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
     let empty_mode = std.sys.TtyMode { words: [0u64; 9] }
-    if !std.sys.Stdio.is_tty(0i32) {
-        return RawTty { active: false, saved_mode: empty_mode, poller: .None }
-    }
+    if !std.sys.Stdio.is_tty(0i32) { return RawTty { active: false, saved_mode: empty_mode, poller: .None } }
     let fd = std.os.from_raw(0i32)
     let mode_res = try std.sys.Tty.raw_mode(fd)
     let _ = std.os.into_raw(move fd)
-    let .Ok(saved) = mode_res else {
-        return RawTty { active: false, saved_mode: empty_mode, poller: .None }
-    }
+    let .Ok(saved) = mode_res else { return RawTty { active: false, saved_mode: empty_mode, poller: .None } }
     let poller: Option<std.sys.Poller> = match try std.sys.Poll.open() {
         .Ok(p) => {
             let p_mut = move p
-            let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
-            match try std.sys.Poll.register(mut p_mut, 0i32, std.sys.Token { raw: 1u64 }, interest) {
-                .Ok(()) => .Some(move p_mut),
-                .Err(_) => {
-                    std.sys.Poll.close(mut p_mut) catch {
-                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller"),
-                    }
-                    .None
-                },
+            if (try std.sys.Poll.register(mut p_mut, 0i32, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))) is .Ok(()) {
+                .Some(move p_mut)
+            } else {
+                std.sys.Poll.close(mut p_mut) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller") }
+                .None
             }
         },
         .Err(_) => .None,
@@ -56,13 +37,10 @@ pub fn RawTty.enter() -> RawTty needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll
     RawTty { active: true, saved_mode: saved, poller: move poller }
 }
 
-/// Non-blocking poll + read from stdin into `out`. Returns byte count (0 if nothing ready).
-pub fn RawTty.read_nonblock(mut t: RawTty, mut out: std.bytes.Bytes) -> u64
-    needs { std.sys.Poll, std.sys.Stdio } {
-    let poller_opt = std.mem.replace(mut t.poller, .None)
-    let .Some(p) = move poller_opt else { return 0u64 }
+pub fn RawTty.read_nonblock(mut t: RawTty, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Poll, std.sys.Stdio } {
+    let .Some(p) = std.mem.replace(mut t.poller, .None) else { return 0u64 }
     let p_mut = move p
-    let evs: Vec<std.sys.PollEvent> = Vec.new()
+    let evs: Vec<std.sys.PollEvent> = []
     let ready = match try std.sys.Poll.wait(mut p_mut, mut evs, .Some(0u64)) {
         .Ok(n) => n > 0u64 && !evs.is_empty() && evs[0u64].readable,
         .Err(_) => false,
@@ -72,25 +50,19 @@ pub fn RawTty.read_nonblock(mut t: RawTty, mut out: std.bytes.Bytes) -> u64
     std.sys.Stdio.read_in_max(mut out, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
 }
 
-/// Restores saved terminal attributes and closes the stdin poller.
 pub fn RawTty.restore(move t: RawTty) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
     let RawTty { active, saved_mode, poller } = t
     if move poller is .Some(p) {
         let p_mut = move p
-        std.sys.Poll.close(mut p_mut) catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller"),
-        }
+        std.sys.Poll.close(mut p_mut) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to close stdin poller") }
     }
     if active {
         let fd = std.os.from_raw(0i32)
-        std.sys.Tty.restore(fd, saved_mode) catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to restore terminal mode"),
-        }
+        std.sys.Tty.restore(fd, saved_mode) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: failed to restore terminal mode") }
         let _ = std.os.into_raw(move fd)
     }
 }
 
-/// Writes all `bytes` to stdout, returning `false` if stdout failed or closed.
 pub fn write_stdout_all(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
     true

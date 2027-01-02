@@ -1,7 +1,7 @@
 /// Zuko P2P host daemon: non-blocking reactor over `p2p_endpoint` (carrier `ep_main` for native
 /// multi-stream clients, raw WebRTC DataChannel `ep_raw` for browsers and pairing), `p2p_pair`
 /// enrollment, mutual `session_auth` on raw channels, PTY mirror/resume/ownership, RPC, and
-/// per-attachment desktop tile streams. Zero HTTP WS server, zero OpenTunnel bridge, zero tickets.
+/// per-channel desktop tile streams.
 namespace zuko
 
 pub const DETACHED_LEASE_SECS: u64 = 600u64
@@ -9,129 +9,45 @@ pub const MAX_Q_FRAMES: u64 = 512u64
 priv const CHUNK_PAYLOAD: u64 = 30_000u64
 
 pub struct HostLaunchOptions {
-    pub local_only: bool,
-    pub port: u16,
-    pub relay_url: str,
-    pub shell: str,
-    pub shell_args: Vec<str>,
-    pub cwd: str,
-    pub label: str,
-    pub desktop_backend: str,
-    pub desktop_fps: u8,
-    pub web_dir: str,
-    pub turn_url: str,
-    pub turn_user: str,
-    pub turn_pass: str,
-    pub view_only: bool,
-    pub no_desktop: bool,
+    pub local_only: bool, pub port: u16, pub relay_url: str,
+    pub shell: str, pub shell_args: Vec<str>, pub cwd: str, pub label: str,
+    pub desktop_backend: str, pub desktop_fps: u8, pub web_dir: str,
+    pub turn_url: str, pub turn_user: str, pub turn_pass: str,
+    pub view_only: bool, pub no_desktop: bool,
 }
 
-priv struct HostEnv {
-    host_id: str,
-    label: str,
-    shell: str,
-    shell_args: Vec<str>,
-    cwd: str,
-    desktop_backend: str,
-    desktop_fps: u8,
-    view_only: bool,
-    no_desktop: bool,
+priv struct HostCfg {
+    opts: HostLaunchOptions, host_seed: [u8; 32], host_pub: [u8; 32], raw_pub: [u8; 32],
+    host_id: str, label: str, relay: str, shell: str, web_dir: str, devs_path: str, desktop_fps: u8,
 }
 
-priv struct Channel {
-    conn_id: p2p_core.ConnId,
-    ep_kind: u8,
-    stream_id: u16,
-    kind: u8,
-    hello_done: bool,
-    viewer_id: u64,
-    token_hex: str,
-    attached: bool,
-    desk_started: bool,
-    tx_queue: Vec<Vec<u8>>,
-    pending_wire: Vec<u8>,
-    has_pending: bool,
-    close_after_tx: bool,
-    dead: bool,
-    crypto: SessionCrypto,
+priv linear struct Channel {
+    conn_id: p2p_core.ConnId, ep_kind: u8, stream_id: u16, kind: u8, viewer_id: u64,
+    token_hex: str, tx_queue: Vec<Vec<u8>>, pending_wire: Vec<u8>,
+    close_after_tx: bool, dead: bool, crypto: SessionCrypto, desk: Option<DesktopSession>,
 }
 
+// mode: 0 = pairing (zuko-pair/1), 1 = browser auth (zuko-web/1), 2 = draining close
 @derive(Copy)
-priv struct PreAuth {
-    conn_id: p2p_core.ConnId,
-    mode: u8,
-    born_ms: u64,
-}
-
+priv struct PreAuth { conn_id: p2p_core.ConnId, mode: u8, deadline_ms: u64 }
+priv linear struct TcpClient { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, close_after_tx: bool }
 @derive(Copy)
-priv struct DrainConn {
-    conn_id: p2p_core.ConnId,
-    close_at_ms: u64,
-}
-
-priv struct CrossMsg {
-    viewer_id: u64,
-    bytes: Vec<u8>,
-}
-
-priv linear struct DeskSlot {
-    ep_kind: u8,
-    conn_id: p2p_core.ConnId,
-    stream_id: u16,
-    ds: DesktopSession,
-}
-
-priv linear struct TcpClient {
-    fd: std.os.Fd,
-    rx: std.bytes.Bytes,
-    tx: std.bytes.Bytes,
-    is_ctrl: bool,
-    close_after_tx: bool,
-}
-
+priv struct Gate { lockout_until_ms: u64, fails: u64, next_viewer_id: u64, pair_seq: u64 }
 @derive(Copy)
-priv struct Gate {
-    lockout_until_ms: u64,
-    fails: u64,
-    next_viewer_id: u64,
-    pair_seq: u64,
+priv struct PendingPub { seed: [u8; 32], seq: u64 }
+
+priv fn close_channel(move ch: Channel) needs { std.sys.Process } {
+    let Channel { desk, .. } = move ch
+    if move desk is .Some(ds) { close_desktop_session(move ds) }
 }
 
-priv fn zero_sc() -> SessionCrypto {
-    SessionCrypto { key: [0u8; 32], tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0u8 }
-}
-
-priv fn new_channel(ep_kind: u8, conn_id: p2p_core.ConnId, stream_id: u16, kind: u8, hello_done: bool, vid: u64, move sc: SessionCrypto) -> Channel {
-    Channel {
-        conn_id,
-        ep_kind,
-        stream_id,
-        kind,
-        hello_done,
-        viewer_id: vid,
-        token_hex: "",
-        attached: false,
-        desk_started: false,
-        tx_queue: Vec.new(),
-        pending_wire: Vec.new(),
-        has_pending: false,
-        close_after_tx: false,
-        dead: false,
-        crypto: sc,
-    }
+priv fn push_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, stream_id: u16, kind: u8, mut gate: Gate, crypto: SessionCrypto) {
+    let vid = gate.next_viewer_id; gate.next_viewer_id += 1u64
+    channels.push(Channel { conn_id, ep_kind, stream_id, kind, viewer_id: vid, token_hex: "", tx_queue: [], pending_wire: [], close_after_tx: false, dead: false, crypto, desk: .None })
 }
 
 priv fn queue_frame_tx(mut txq: Vec<Vec<u8>>, f: Frame) {
-    match try encode_frame_bytes(f) {
-        .Ok(b) => {
-            if txq.len() < MAX_Q_FRAMES { txq.push(move b) }
-        },
-        .Err(_) => (),
-    }
-}
-
-priv fn queue_raw_tx(mut txq: Vec<Vec<u8>>, bytes: Vec<u8>) {
-    if txq.len() < MAX_Q_FRAMES { txq.push(bytes.clone()) }
+    if (try encode_frame_bytes(f)) is .Ok(b) && txq.len() < MAX_Q_FRAMES { txq.push(move b) }
 }
 
 priv fn queue_chunks_tx(mut txq: Vec<Vec<u8>>, raw: [u8], start_offset: u64, with_offset: bool) {
@@ -139,609 +55,299 @@ priv fn queue_chunks_tx(mut txq: Vec<Vec<u8>>, raw: [u8], start_offset: u64, wit
     let off: u64 = 0u64
     while off < raw.len {
         let end = if off + CHUNK_PAYLOAD < raw.len { off + CHUNK_PAYLOAD } else { raw.len }
-        let chunk: Vec<u8> = Vec.with_capacity<u8>(end - off)
-        for i in off..end { chunk.push(raw[i]) }
-        if with_offset {
-            queue_frame_tx(mut txq, Frame.DataChunk { offset: start_offset + off, bytes: chunk })
-        } else {
-            queue_frame_tx(mut txq, Frame.Data { bytes: chunk })
-        }
+        let chunk = std.slice.to_vec(raw[off..end])
+        queue_frame_tx(mut txq, if with_offset { Frame.DataChunk { offset: start_offset + off, bytes: chunk } } else { Frame.Data { bytes: chunk } })
         off = end
     }
 }
 
 priv fn find_session_idx(sessions: Vec<PtySession>, token_hex: str) -> Option<u64> {
-    for i in 0u64..sessions.len() {
-        if sessions[i].token_hex == token_hex { return .Some(i) }
-    }
+    for i in 0u64..sessions.len() { if sessions[i].token_hex == token_hex { return .Some(i) } }
     .None
 }
 
-priv fn find_channel_idx_by_key(channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, sid: u16) -> Option<u64> {
-    for i in 0u64..channels.len() {
-        if !channels[i].dead && channels[i].ep_kind == ep_kind && channels[i].conn_id == conn_id && channels[i].stream_id == sid {
-            return .Some(i)
-        }
-    }
+priv fn find_live_viewer(channels: Vec<Channel>, vid: u64) -> Option<u64> {
+    for i in 0u64..channels.len() { if !channels[i].dead && channels[i].viewer_id == vid { return .Some(i) } }
     .None
 }
 
 priv fn ensure_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, sid: u16, mut gate: Gate) {
-    if find_channel_idx_by_key(channels, ep_kind, conn_id, sid) is .Some(_) { return }
-    let vid = gate.next_viewer_id
-    gate.next_viewer_id += 1u64
-    channels.push(new_channel(ep_kind, conn_id, sid, 0u8, false, vid, zero_sc()))
-}
-
-priv fn find_desk_idx(desks: Vec<DeskSlot>, ep_kind: u8, conn_id: p2p_core.ConnId, sid: u16) -> Option<u64> {
-    for i in 0u64..desks.len() {
-        if desks[i].ep_kind == ep_kind && desks[i].conn_id == conn_id && desks[i].stream_id == sid {
-            return .Some(i)
-        }
+    for i in 0u64..channels.len() {
+        if !channels[i].dead && channels[i].ep_kind == ep_kind && channels[i].conn_id == conn_id && channels[i].stream_id == sid { return }
     }
-    .None
-}
-
-priv fn close_desk_slot(move d: DeskSlot)needs { std.sys.Process, std.os.Libc, pty.PtySys } {
-    let DeskSlot { ds, .. } = d
-    close_desktop_session(move ds)
-}
-
-priv fn close_tcp_client(move c: TcpClient) needs { std.sys.Net } {
-    let TcpClient { fd, .. } = c
-    std.sys.Net.close_quiet(move fd)
+    push_channel(mut channels, ep_kind, conn_id, sid, 0u8, mut gate, SessionCrypto { key: [0u8; 32], tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0u8 })
 }
 
 priv fn bump_fail(mut gate: Gate, now_ms: u64) needs { std.sys.Stdio } {
     gate.fails += 1u64
     if gate.fails >= 8u64 {
-        gate.lockout_until_ms = now_ms + 30_000u64
-        gate.fails = 0u64
+        gate.lockout_until_ms = now_ms + 30_000u64; gate.fails = 0u64
         std.sys.Stdio.eprintln("[zuko] too many failed auth attempts; locking out new pairing for 30s")
     }
 }
 
 // --- Pairing tokens & pre-auth handshakes on `ep_raw` ---
 
-priv fn sanitize_url_for_print(u: str) -> str {
-    let b = std.text.Builder.new()
-    for i in 0u64..u.len() {
-        let c = u.byte(i)
-        if c > 32u8 && c != 34u8 { b.push_byte(c) }
-    }
-    b.finish()
-}
-
-priv fn handle_pair_frame(
-    mut table: p2p_pair.TokenTable,
-    host_seed: [u8; 32],
-    host_pub: [u8; 32],
-    raw_pub: [u8; 32],
-    relay: str,
-    host_label: str,
-    frame_bytes: [u8],
-) -> Option<Vec<u8>>needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn handle_pair_frame(mut table: p2p_pair.TokenTable, cfg: HostCfg, frame_bytes: [u8]) -> Option<Vec<u8>>
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let (pid, req) = match try p2p_pair.mp_token_table_claim_and_verify(mut table, frame_bytes, now) {
-        .Ok(pair) => pair,
-        .Err(_) => return .None,
-    }
+    let .Ok((pid, req)) = try p2p_pair.mp_token_table_claim_and_verify(mut table, frame_bytes, now) else { return .None }
     let dev_hex = std.enc.hex_str(req.ed25519_pub)
-    if (try authorize_device(devices_path(), req.name, dev_hex)) is .Err(_) { return .None }
+    if (try authorize_device(cfg.devs_path, req.name, dev_hex)) is .Err(_) { return .None }
     let resp = p2p_pair.EnrollResp {
-        server_pub: host_pub,
-        device_id: dev_hex,
-        assigned_name: sanitize_name(req.name, "client"),
-        relay_urls: if relay.is_empty() { [] } else { [relay.clone()] },
-        server_name: host_label.clone(),
-        ext: arr32_vec(raw_pub),
+        server_pub: cfg.host_pub, device_id: dev_hex, assigned_name: sanitize_name(req.name, "client"),
+        relay_urls: if cfg.relay.is_empty() { [] } else { [cfg.relay.clone()] }, server_name: cfg.label.clone(), ext: std.slice.to_vec(cfg.raw_pub),
     }
-    let r64 = match try pu_rand64() {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
-    match try p2p_pair.mp_token_table_finish_resp(mut table, pid, host_seed, resp, r64, now) {
-        .Ok(out) => .Some(out),
-        .Err(_) => .None,
-    }
+    let .Ok(r64) = try pu_rand64() else { return .None }
+    (try p2p_pair.mp_token_table_finish_resp(mut table, pid, cfg.host_seed, resp, r64, now)).ok()
 }
 
-priv fn arr32_vec(a: [u8; 32]) -> Vec<u8> {
-    let v: Vec<u8> = Vec.new()
-    for i in 0u64..32u64 { v.push(a[i]) }
-    v
+priv fn fail_raw_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pa: PreAuth, reason: str, mut gate: Gate, now_ms: u64)
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let _ = p2p_endpoint.me_send(mut ep_raw, pa.conn_id, 0u16, encode_auth_fail(reason).view_of(), 1_000u64)
+    pa.mode = 2u8; pa.deadline_ms = now_ms + 200u64
+    bump_fail(mut gate, now_ms)
 }
 
-priv fn drain_pre_auth(
-    mut ep_raw: p2p_endpoint.Endpoint,
-    mut pre_auth: Vec<PreAuth>,
-    mut drain_conns: Vec<DrainConn>,
-    mut channels: Vec<Channel>,
-    mut table: p2p_pair.TokenTable,
-    host_seed: [u8; 32],
-    host_pub: [u8; 32],
-    raw_pub: [u8; 32],
-    host_label: str,
-    relay: str,
-    no_desktop: bool,
-    mut gate: Gate,
-    now_ms: u64,
-)needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+priv fn drain_pre_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pre_auth: Vec<PreAuth>, mut channels: Vec<Channel>, mut table: p2p_pair.TokenTable, cfg: HostCfg, mut gate: Gate, now_ms: u64)
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns } {
     let i: u64 = 0u64
-    let removed_flag = false
     while i < pre_auth.len() {
-        let cid = pre_auth[i].conn_id
-        let mode = pre_auth[i].mode
-        let born = pre_auth[i].born_ms
-        removed_flag = false
-
-        if now_ms > born + 15_000u64 {
-            p2p_endpoint.me_close_conn(mut ep_raw, cid)
-            match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-            continue
-        }
-
-        let nread: u64 = 0u64
-        while nread < 4u64 && !removed_flag {
-            nread += 1u64
-            let rr = p2p_endpoint.me_try_recv(mut ep_raw, cid, 0u16)
-            match rr {
-                .Empty => break,
-                .Eof => {
-                    p2p_endpoint.me_close_conn(mut ep_raw, cid)
-                    match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                    removed_flag = true
-                    break
-                },
-                .Reset { .. } => {
-                    p2p_endpoint.me_close_conn(mut ep_raw, cid)
-                    match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                    removed_flag = true
-                    break
-                },
-                .Closed { .. } => {
-                    match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                    removed_flag = true
-                    break
-                },
-                .Data { bytes } => {
-                    if mode == 0u8 {
-                        let maybe = handle_pair_frame(mut table, host_seed, host_pub, raw_pub, relay, host_label, bytes.view_of())
-                        match maybe {
-                            .Some(reply) => {
-                                if p2p_endpoint.me_send(mut ep_raw, cid, 0u16, reply.view_of(), 5_000u64) is .Ok(_) {
-                                    drain_conns.push(DrainConn { conn_id: cid, close_at_ms: now_ms + 800u64 })
-                                } else {
-                                    p2p_endpoint.me_close_conn(mut ep_raw, cid)
-                                }
-                                match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                                removed_flag = true
-                                gate.fails = 0u64
-                                break
-                            },
-                            .None => {
-                                bump_fail(mut gate, now_ms)
-                                p2p_endpoint.me_abort_conn(mut ep_raw, cid, .PolicyDenied, 50u64)
-                                match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                                removed_flag = true
-                                break
-                            },
-                        }
-                    } else {
-                        let parsed_res = try parse_client_auth(bytes.view_of(), host_pub)
-                        match parsed_res {
-                            .Err(_) => {
-                                let af = encode_auth_fail("invalid handshake")
-                                let _ = p2p_endpoint.me_send(mut ep_raw, cid, 0u16, af.view_of(), 1_000u64)
-                                drain_conns.push(DrainConn { conn_id: cid, close_at_ms: now_ms + 200u64 })
-                                bump_fail(mut gate, now_ms)
-                                match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                                removed_flag = true
-                                break
-                            },
-                            .Ok(parsed) => {
-                                let dev_hex = std.enc.hex_str(parsed.device_pub)
-                                let pk = parsed.channel_kind
-                                let allowed_kind = if pk == AUTH_KIND_DESKTOP { !no_desktop } else { pk == AUTH_KIND_TERM }
-                                if !is_device_authorized(devices_path(), dev_hex) || !allowed_kind {
-                                    let af = encode_auth_fail("device not authorized")
-                                    let _ = p2p_endpoint.me_send(mut ep_raw, cid, 0u16, af.view_of(), 1_000u64)
-                                    drain_conns.push(DrainConn { conn_id: cid, close_at_ms: now_ms + 200u64 })
-                                    bump_fail(mut gate, now_ms)
-                                    match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                                    removed_flag = true
-                                    break
-                                }
-                                let hn = match try pu_rand32() { .Ok(v) => v, .Err(_) => break }
-                                let hsk = match try pu_rand32() { .Ok(v) => v, .Err(_) => break }
-                                let built = match try build_server_auth(host_seed, host_pub, parsed, hn, hsk) {
-                                    .Ok(pair) => pair,
-                                    .Err(_) => break,
-                                }
-                                let sbytes = built.0
-                                let sc = built.1
-                                if p2p_endpoint.me_send(mut ep_raw, cid, 0u16, sbytes.view_of(), 5_000u64) is .Ok(_) {
-                                    let vid = gate.next_viewer_id
-                                    gate.next_viewer_id += 1u64
-                                    channels.push(new_channel(1u8, cid, 0u16, pk, true, vid, move sc))
-                                    gate.fails = 0u64
-                                }
-                                match try pre_auth.remove(i) { .Ok(_) => (), .Err(_) => () }
-                                removed_flag = true
-                                break
-                            },
-                        }
+        let cid = pre_auth[i].conn_id; let mode = pre_auth[i].mode
+        if now_ms >= pre_auth[i].deadline_ms { p2p_endpoint.me_close_conn(mut ep_raw, cid); let _ = pre_auth.try_remove(i); continue }
+        if mode == 2u8 { i += 1u64; continue }
+        match p2p_endpoint.me_try_recv(mut ep_raw, cid, 0u16) {
+            .Empty => { i += 1u64 },
+            .Eof | .Reset { .. } => { p2p_endpoint.me_close_conn(mut ep_raw, cid); let _ = pre_auth.try_remove(i) },
+            .Closed { .. } => { let _ = pre_auth.try_remove(i) },
+            .Data { bytes } => {
+                if mode == 0u8 {
+                    match handle_pair_frame(mut table, cfg, bytes.view_of()) {
+                        .Some(reply) => {
+                            gate.fails = 0u64
+                            if p2p_endpoint.me_send(mut ep_raw, cid, 0u16, reply.view_of(), 5_000u64) is .Ok(_) {
+                                pre_auth[i].mode = 2u8; pre_auth[i].deadline_ms = now_ms + 800u64; i += 1u64
+                            } else { p2p_endpoint.me_close_conn(mut ep_raw, cid); let _ = pre_auth.try_remove(i) }
+                        },
+                        .None => { bump_fail(mut gate, now_ms); p2p_endpoint.me_abort_conn(mut ep_raw, cid, .PolicyDenied, 50u64); let _ = pre_auth.try_remove(i) },
                     }
-                },
-            }
-        }
-        if !removed_flag {
-            i += 1u64
+                } else {
+                    let .Ok(parsed) = try parse_client_auth(bytes.view_of(), cfg.host_pub) else {
+                        fail_raw_auth(mut ep_raw, mut pre_auth[i], "invalid handshake", mut gate, now_ms); i += 1u64; continue
+                    }
+                    let pk = parsed.channel_kind
+                    let allowed = if pk == AUTH_KIND_DESKTOP { !cfg.opts.no_desktop } else { pk == AUTH_KIND_TERM }
+                    if !allowed || !is_device_authorized(cfg.devs_path, std.enc.hex_str(parsed.device_pub)) {
+                        fail_raw_auth(mut ep_raw, mut pre_auth[i], "device not authorized", mut gate, now_ms); i += 1u64; continue
+                    }
+                    let built = try {
+                        let hn = pu_rand32()?; let hsk = pu_rand32()?
+                        build_server_auth(cfg.host_seed, cfg.host_pub, parsed, hn, hsk) catch { _ => fail ZukoError.Auth { msg: "auth" } }
+                    }
+                    match built {
+                        .Ok((sbytes, sc)) => {
+                            if p2p_endpoint.me_send(mut ep_raw, cid, 0u16, sbytes.view_of(), 5_000u64) is .Ok(_) {
+                                push_channel(mut channels, 1u8, cid, 0u16, pk, mut gate, sc); gate.fails = 0u64
+                            }
+                            let _ = pre_auth.try_remove(i)
+                        },
+                        .Err(_) => { i += 1u64 },
+                    }
+                }
+            },
         }
     }
 }
 
 // --- Channel message handling ---
 
-priv fn queue_cross_frame(mut cross: Vec<CrossMsg>, viewer_id: u64, f: Frame) {
-    match try encode_frame_bytes(f) {
-        .Ok(b) => cross.push(CrossMsg { viewer_id, bytes: move b }),
-        .Err(_) => (),
-    }
-}
-
 priv fn handle_term_resume(
-    mut ch: Channel,
-    token: [u8; 16],
-    last_offset: u64,
-    cols: u16,
-    rows: u16,
-    pixel_width: u16,
-    pixel_height: u16,
-    passive: bool,
-    env: HostEnv,
-    now_s: u64,
-    mut sessions: Vec<PtySession>,
-    mut cross: Vec<CrossMsg>,
-)needs { std.os.Libc, pty.PtySys } {
+    mut ch: Channel, token: [u8; 16], last_offset: u64, cols: u16, rows: u16, pw: u16, ph: u16,
+    passive: bool, cfg: HostCfg, mut sessions: Vec<PtySession>, mut demote: Vec<u64>,
+) needs { std.os.Libc, pty.PtySys } {
     let thex = token_to_hex(token)
     ch.token_hex = thex.clone()
-    ch.attached = true
-    let demote_cid: u64 = 0u64
-
     match find_session_idx(sessions, thex) {
         .Some(si) => {
             add_viewer(mut sessions[si], ch.viewer_id)
             let cur_owner = sessions[si].owner_client_id
-            let became_owner: bool = if cur_owner == 0u64 || cur_owner == ch.viewer_id {
+            let became_owner = cur_owner == 0u64 || cur_owner == ch.viewer_id || !passive
+            if became_owner {
+                if cur_owner != 0u64 && cur_owner != ch.viewer_id { demote.push(cur_owner) }
                 sessions[si].owner_client_id = ch.viewer_id
-                true
-            } else if !passive {
-                demote_cid = cur_owner
-                sessions[si].owner_client_id = ch.viewer_id
-                true
-            } else {
-                false
             }
-            let cur_off = sessions[si].mirror.stream_offset
             match sessions[si].mirror.resume_delta(last_offset) {
                 .Some(delta) => {
                     queue_frame_tx(mut ch.tx_queue, Frame.Resumed { token, base_offset: last_offset, mode: RESUME_MODE_DELTA, is_owner: became_owner })
-                    if !delta.is_empty() {
-                        queue_chunks_tx(mut ch.tx_queue, delta.view_of(), last_offset, true)
-                    }
+                    if !delta.is_empty() { queue_chunks_tx(mut ch.tx_queue, delta.view_of(), last_offset, true) }
                 },
                 .None => {
                     let snap = sessions[si].mirror.rehydrate_vt()
-                    queue_frame_tx(mut ch.tx_queue, Frame.Resumed { token, base_offset: cur_off, mode: RESUME_MODE_REHYDRATE, is_owner: became_owner })
+                    queue_frame_tx(mut ch.tx_queue, Frame.Resumed { token, base_offset: sessions[si].mirror.stream_offset, mode: RESUME_MODE_REHYDRATE, is_owner: became_owner })
                     queue_chunks_tx(mut ch.tx_queue, snap.view_of(), 0u64, false)
                 },
             }
-            if became_owner && (cols != sessions[si].cols || rows != sessions[si].rows) {
-                resize_session(mut sessions[si], cols, rows, pixel_width, pixel_height)
-            }
-            if became_owner { redraw_nudge(mut sessions[si], cols, rows, pixel_width, pixel_height) }
-        },
-        .None => {
-            let sp = try spawn_pty_session(thex, env.shell, env.shell_args, env.cwd, cols, rows, pixel_width, pixel_height, ch.viewer_id)
-            match sp {
-                .Ok(new_s) => {
-                    sessions.push(move new_s)
-                    queue_frame_tx(mut ch.tx_queue, Frame.Resumed { token, base_offset: 0u64, mode: RESUME_MODE_DELTA, is_owner: true })
-                },
-                .Err(_) => {
-                    queue_frame_tx(mut ch.tx_queue, Frame.Error { code: ERR_PROTOCOL, message: "failed to spawn PTY shell" })
-                    ch.close_after_tx = true
-                },
+            if became_owner {
+                if cols != sessions[si].cols || rows != sessions[si].rows { resize_session(mut sessions[si], cols, rows, pw, ph) }
+                redraw_nudge(mut sessions[si], cols, rows, pw, ph)
             }
         },
-    }
-    if demote_cid != 0u64 {
-        queue_cross_frame(mut cross, demote_cid, Frame.Ownership { is_owner: false })
-    }
-    let _ = now_s
-}
-
-priv fn ensure_session_for_token(thex: str, env: HostEnv, mut sessions: Vec<PtySession>) -> Option<u64> needs { pty.PtySys } {
-    if find_session_idx(sessions, thex) is .Some(si) { return .Some(si) }
-    match try spawn_pty_session(thex, env.shell, env.shell_args, env.cwd, 120u16, 30u16, 0u16, 0u16, 0u64) {
-        .Ok(new_s) => {
-            let idx = sessions.len()
-            sessions.push(move new_s)
-            .Some(idx)
+        .None => match try spawn_pty_session(thex, cfg.shell, cfg.opts.shell_args, cfg.opts.cwd, cols, rows, pw, ph, ch.viewer_id) {
+            .Ok(new_s) => { sessions.push(move new_s); queue_frame_tx(mut ch.tx_queue, Frame.Resumed { token, base_offset: 0u64, mode: RESUME_MODE_DELTA, is_owner: true }) },
+            .Err(_) => { queue_frame_tx(mut ch.tx_queue, Frame.Error { code: ERR_PROTOCOL, message: "failed to spawn PTY shell" }); ch.close_after_tx = true },
         },
-        .Err(_) => .None,
     }
 }
 
-priv fn settle_session_mirror(mut sess: PtySession, dur_ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
-    if !sess.viewer_ids.is_empty() { return }
-    let deadline = std.sys.Clock.now() + dur_ms * 1_000_000u64
-    let scratch = std.bytes.Bytes.new()
-    while std.sys.Clock.now() < deadline {
-        scratch.clear()
-        match try pty.Pty.read_within(mut sess.pty_handle, mut scratch, std.time.millis(10i64)) {
-            .Ok(c) => { if c > 0u64 { let v = scratch.view_of(); record_pty_output(mut sess, v) } },
-            .Err(_) => (),
+priv fn ensure_and_settle(thex: str, cfg: HostCfg, mut sessions: Vec<PtySession>, dur_ms: u64) -> Option<u64> needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let si = match find_session_idx(sessions, thex) {
+        .Some(i) => i,
+        .None => match try spawn_pty_session(thex, cfg.shell, cfg.opts.shell_args, cfg.opts.cwd, 120u16, 30u16, 0u16, 0u16, 0u64) {
+            .Ok(new_s) => { let idx = sessions.len(); sessions.push(move new_s); idx },
+            .Err(_) => return .None,
+        },
+    }
+    if dur_ms > 0u64 && sessions[si].viewer_ids.is_empty() {
+        let deadline = std.sys.Clock.now() + dur_ms * 1_000_000u64
+        let scratch = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline {
+            scratch.clear()
+            if (try pty.Pty.read_within(mut sessions[si].pty_handle, mut scratch, std.time.millis(10i64))) is .Ok(c) && c > 0u64 {
+                record_pty_output(mut sessions[si], scratch.view_of())
+            }
         }
     }
+    .Some(si)
 }
 
-priv fn handle_channel_msg(
-    mut ch: Channel,
-    msg: [u8],
-    env: HostEnv,
-    now_s: u64,
-    mut sessions: Vec<PtySession>,
-    mut desks: Vec<DeskSlot>,
-    mut cross: Vec<CrossMsg>,
-) needs { std.sys.Process, std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if ch.kind == 0u8 && !ch.hello_done {
-        if ch.ep_kind == 1u8 {
-            // Raw channels already carry their role from ClientAuth
-            ch.hello_done = true
-        } else {
-            if msg.len < 2u64 || msg[0u64] != STREAM_HELLO_TAG {
-                ch.close_after_tx = true
-                return
-            }
-            let k = msg[1u64]
-            if k != STREAM_KIND_TERM && k != STREAM_KIND_RPC && k != STREAM_KIND_DESKTOP {
-                ch.close_after_tx = true
-                return
-            }
-            if k == STREAM_KIND_DESKTOP && env.no_desktop {
-                ch.close_after_tx = true
-                return
-            }
-            ch.kind = k
-            ch.hello_done = true
-            return
-        }
+priv fn handle_channel_msg(mut ch: Channel, msg: [u8], cfg: HostCfg, mut sessions: Vec<PtySession>, mut demote: Vec<u64>)
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if ch.kind == 0u8 {
+        let ok = msg.len >= 2u64 && msg[0u64] == STREAM_HELLO_TAG && (msg[1u64] == STREAM_KIND_TERM || msg[1u64] == STREAM_KIND_RPC || (msg[1u64] == STREAM_KIND_DESKTOP && !cfg.opts.no_desktop))
+        if ok { ch.kind = msg[1u64] } else { ch.close_after_tx = true }
+        return
     }
-
     if ch.kind == STREAM_KIND_TERM {
-        let pair = match try decode_frame(msg) {
-            .Ok(p) => p,
-            .Err(_) => {
-                queue_frame_tx(mut ch.tx_queue, Frame.Error { code: ERR_PROTOCOL, message: "malformed frame" })
-                ch.close_after_tx = true
-                return
-            },
+        let .Ok((frame, used)) = try decode_frame(msg) else {
+            queue_frame_tx(mut ch.tx_queue, Frame.Error { code: ERR_PROTOCOL, message: "malformed frame" }); ch.close_after_tx = true; return
         }
-        if pair.1 != msg.len { return }
-        match move pair.0 {
-            Frame.Resume { token, last_offset, cols, rows, pixel_width, pixel_height, passive } => {
-                handle_term_resume(mut ch, token, last_offset, cols, rows, pixel_width, pixel_height, passive, env, now_s, mut sessions, mut cross)
-            },
+        if used != msg.len { return }
+        match move frame {
+            Frame.Resume { token, last_offset, cols, rows, pixel_width, pixel_height, passive } =>
+                handle_term_resume(mut ch, token, last_offset, cols, rows, pixel_width, pixel_height, passive, cfg, mut sessions, mut demote),
+            Frame.Ping { nonce } => queue_frame_tx(mut ch.tx_queue, Frame.Pong { nonce }),
             Frame.Takeover { cols, rows, pixel_width, pixel_height } => {
-                if ch.attached {
-                    match find_session_idx(sessions, ch.token_hex) {
-                        .Some(si) => {
-                            let prev = sessions[si].owner_client_id
-                            if prev != 0u64 && prev != ch.viewer_id {
-                                queue_cross_frame(mut cross, prev, Frame.Ownership { is_owner: false })
-                            }
-                            sessions[si].owner_client_id = ch.viewer_id
-                            redraw_nudge(mut sessions[si], cols, rows, pixel_width, pixel_height)
-                            queue_frame_tx(mut ch.tx_queue, Frame.Ownership { is_owner: true })
-                        },
-                        .None => (),
-                    }
+                if !ch.token_hex.is_empty() && find_session_idx(sessions, ch.token_hex) is .Some(si) {
+                    let prev = sessions[si].owner_client_id
+                    if prev != 0u64 && prev != ch.viewer_id { demote.push(prev) }
+                    sessions[si].owner_client_id = ch.viewer_id
+                    redraw_nudge(mut sessions[si], cols, rows, pixel_width, pixel_height)
+                    queue_frame_tx(mut ch.tx_queue, Frame.Ownership { is_owner: true })
                 }
             },
             Frame.Data { bytes } => {
-                if ch.attached && !env.view_only {
-                    match find_session_idx(sessions, ch.token_hex) {
-                        .Some(si) => {
-                            if sessions[si].owner_client_id == ch.viewer_id {
-                                if (try pty.Pty.write_all(mut sessions[si].pty_handle, bytes.view_of())) is .Err(_) {
-                                    sessions[si].exited = true
-                                }
-                            } else {
-                                queue_frame_tx(mut ch.tx_queue, Frame.Ownership { is_owner: false })
-                            }
-                        },
-                        .None => (),
-                    }
+                if !ch.token_hex.is_empty() && !cfg.opts.view_only && find_session_idx(sessions, ch.token_hex) is .Some(si) {
+                    if sessions[si].owner_client_id == ch.viewer_id {
+                        if (try pty.Pty.write_all(mut sessions[si].pty_handle, bytes.view_of())) is .Err(_) { sessions[si].exited = true }
+                    } else { queue_frame_tx(mut ch.tx_queue, Frame.Ownership { is_owner: false }) }
                 }
             },
             Frame.Resize { cols, rows, pixel_width, pixel_height } => {
-                if ch.attached {
-                    match find_session_idx(sessions, ch.token_hex) {
-                        .Some(si) => {
-                            if sessions[si].owner_client_id == ch.viewer_id {
-                                resize_session(mut sessions[si], cols, rows, pixel_width, pixel_height)
-                            }
-                        },
-                        .None => (),
-                    }
+                if !ch.token_hex.is_empty() && find_session_idx(sessions, ch.token_hex) is .Some(si) && sessions[si].owner_client_id == ch.viewer_id {
+                    resize_session(mut sessions[si], cols, rows, pixel_width, pixel_height)
                 }
-            },
-            Frame.Ping { nonce } => {
-                queue_frame_tx(mut ch.tx_queue, Frame.Pong { nonce })
             },
             _ => (),
         }
         return
     }
-
     if ch.kind == STREAM_KIND_RPC {
-        let reply_bytes = match decode_rpc_request(msg) {
-            .Capture { token, lines } => {
-                let thex = token_to_hex(token)
-                let sidx = ensure_session_for_token(thex, env, mut sessions)
-                let txt = match sidx {
-                    .Some(si) => {
-                        settle_session_mirror(mut sessions[si], 80u64)
-                        sessions[si].mirror.capture_plain(lines)
-                    },
-                    .None => "",
-                }
-                encode_rpc_capture_reply(txt)
-            },
+        let reply = match decode_rpc_request(msg) {
+            .Capture { token, lines } => encode_rpc_capture_reply(match ensure_and_settle(token_to_hex(token), cfg, mut sessions, 80u64) { .Some(si) => sessions[si].mirror.capture_plain(lines), .None => "" }),
             .Send { token, text, enter, raw } => {
-                if env.view_only {
-                    encode_rpc_send_reply(false, "host is view-only")
-                } else {
-                    let thex = token_to_hex(token)
-                    match ensure_session_for_token(thex, env, mut sessions) {
+                if cfg.opts.view_only { encode_rpc_send_reply(false, "host is view-only") }
+                else {
+                    match ensure_and_settle(token_to_hex(token), cfg, mut sessions, 0u64) {
                         .Some(si) => {
                             let clean = if raw { text } else { sanitize_paste_text(text) }
-                            let payload = if enter { "${clean}\r" } else { clean }
-                            let pb = std.bytes.of_str(payload)
+                            let pb = std.bytes.of_str(if enter { "${clean}\r" } else { clean })
                             if (try pty.Pty.write_all(mut sessions[si].pty_handle, pb.view_of())) is .Ok(_) {
-                                settle_session_mirror(mut sessions[si], if enter { 250u64 } else { 60u64 })
+                                let _ = ensure_and_settle(token_to_hex(token), cfg, mut sessions, if enter { 250u64 } else { 60u64 })
                                 encode_rpc_send_reply(true, "")
-                            } else {
-                                sessions[si].exited = true
-                                encode_rpc_send_reply(false, "failed to write to PTY")
-                            }
+                            } else { sessions[si].exited = true; encode_rpc_send_reply(false, "failed to write to PTY") }
                         },
-                        .None => encode_rpc_send_reply(false, "failed to start session shell")
+                        .None => encode_rpc_send_reply(false, "failed to start session shell"),
                     }
                 }
             },
-            .Info => encode_rpc_info_reply(env.host_id, env.label, ZUKO_VERSION),
+            .Info => encode_rpc_info_reply(cfg.host_id, cfg.label, ZUKO_VERSION),
             .Bad { why } => encode_rpc_send_reply(false, why),
         }
-        queue_raw_tx(mut ch.tx_queue, reply_bytes)
+        if ch.tx_queue.len() < MAX_Q_FRAMES { ch.tx_queue.push(move reply) }
         ch.close_after_tx = true
         return
     }
-
     if ch.kind == STREAM_KIND_DESKTOP {
-        if env.no_desktop { ch.close_after_tx = true; return }
-        let dmsg = match try decode_desktop_client_msg(msg) {
-            .Ok(m) => m,
-            .Err(_) => return,
-        }
+        if cfg.opts.no_desktop { ch.close_after_tx = true; return }
+        let .Ok(dmsg) = try decode_desktop_client_msg(msg) else { return }
         match dmsg {
-            DesktopClientMsg.Attach { max_width, max_height, fps, want_h264, .. } => {
-                if !ch.desk_started {
-                    let eff_fps = if fps > 0u8 && fps <= 30u8 { fps } else { env.desktop_fps }
-                    let ds = start_desktop_session(env.desktop_backend, max_width, max_height, eff_fps, want_h264)
+            DesktopClientMsg.Attach { max_width, max_height, fps, .. } => {
+                if ch.desk is .None {
+                    let ds = start_desktop_session(cfg.opts.desktop_backend, max_width, max_height, if fps > 0u8 && fps <= 30u8 { fps } else { cfg.desktop_fps })
                     std.sys.Stdio.eprintln("[zuko] desktop session attached: ${desktop_backend_name(ds)}")
-                    desks.push(DeskSlot { ep_kind: ch.ep_kind, conn_id: ch.conn_id, stream_id: ch.stream_id, ds })
-                    ch.desk_started = true
+                    if move std.mem.replace(mut ch.desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
                 }
             },
-            _ => {
-                if ch.desk_started {
-                    if find_desk_idx(desks, ch.ep_kind, ch.conn_id, ch.stream_id) is .Some(di) {
-                        desktop_handle_input(mut desks[di].ds, dmsg)
-                    }
-                }
+            _ => if move std.mem.take(mut ch.desk) is .Some(ds) {
+                desktop_handle_input(mut ds, dmsg)
+                if move std.mem.replace(mut ch.desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
             },
         }
     }
 }
 
-// --- Channel RX drain & TX flush ---
-
-priv fn drain_channel_rx(
-    mut ch: Channel,
-    mut ep: p2p_endpoint.Endpoint,
-    env: HostEnv,
-    now_s: u64,
-    mut sessions: Vec<PtySession>,
-    mut desks: Vec<DeskSlot>,
-    mut cross: Vec<CrossMsg>,
-)needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let got: Vec<Vec<u8>> = Vec.new()
-    let n: u64 = 0u64
-    while n < 64u64 {
-        n += 1u64
-        let rr = p2p_endpoint.me_try_recv(mut ep, ch.conn_id, ch.stream_id)
-        match rr {
+priv fn drain_channel_rx(mut ch: Channel, mut ep: p2p_endpoint.Endpoint, cfg: HostCfg, mut sessions: Vec<PtySession>, mut demote: Vec<u64>)
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let got: Vec<Vec<u8>> = []
+    for _n in 0u64..64u64 {
+        match p2p_endpoint.me_try_recv(mut ep, ch.conn_id, ch.stream_id) {
             .Empty => break,
             .Eof => { ch.close_after_tx = true; break },
-            .Reset { .. } => { ch.dead = true; break },
-            .Closed { .. } => { ch.dead = true; break },
+            .Reset { .. } | .Closed { .. } => { ch.dead = true; break },
             .Data { bytes } => {
                 if ch.ep_kind == 1u8 {
-                    match try session_open(mut ch.crypto, bytes.view_of()) {
-                        .Ok(plain) => got.push(plain),
-                        .Err(_) => { ch.dead = true; break },
-                    }
-                } else {
-                    got.push(bytes)
-                }
+                    match try session_open(mut ch.crypto, bytes.view_of()) { .Ok(plain) => got.push(plain), .Err(_) => { ch.dead = true; break } }
+                } else { got.push(bytes) }
             },
         }
     }
-    for m in move got {
-        if ch.dead { break }
-        handle_channel_msg(mut ch, m.view_of(), env, now_s, mut sessions, mut desks, mut cross)
-    }
+    for m in move got { if !ch.dead { handle_channel_msg(mut ch, m.view_of(), cfg, mut sessions, mut demote) } }
 }
 
-priv fn flush_channel_tx(mut ch: Channel, mut ep: p2p_endpoint.Endpoint)needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn flush_channel_tx(mut ch: Channel, mut ep: p2p_endpoint.Endpoint) needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let sent_idx: u64 = 0u64
-    let count: u64 = 0u64
-    while count < 32u64 {
-        count += 1u64
-        if !ch.has_pending {
+    for _n in 0u64..32u64 {
+        if ch.pending_wire.is_empty() {
             if sent_idx >= ch.tx_queue.len() { break }
-            let front = ch.tx_queue[sent_idx].clone()
-            sent_idx += 1u64
+            let front = std.mem.replace(mut ch.tx_queue[sent_idx], []); sent_idx += 1u64
             if ch.ep_kind == 1u8 {
-                match try session_seal(mut ch.crypto, front.view_of()) {
-                    .Ok(sealed) => ch.pending_wire = sealed,
-                    .Err(_) => { ch.dead = true; break },
-                }
-            } else {
-                ch.pending_wire = move front
-            }
-            ch.has_pending = true
+                match try session_seal(mut ch.crypto, front.view_of()) { .Ok(sealed) => { ch.pending_wire = move sealed }, .Err(_) => { ch.dead = true; break } }
+            } else { ch.pending_wire = move front }
         }
-        let res = p2p_endpoint.me_try_send(mut ep, ch.conn_id, ch.stream_id, ch.pending_wire.view_of())
-        match res {
-            .Sent => { ch.has_pending = false; ch.pending_wire.clear() },
-            .WouldBlock => break,
-            .Full => break,
-            .InvalidFormat => { ch.has_pending = false; ch.pending_wire.clear() },
+        match p2p_endpoint.me_try_send(mut ep, ch.conn_id, ch.stream_id, ch.pending_wire.view_of()) {
+            .Sent | .InvalidFormat => ch.pending_wire.clear(),
+            .WouldBlock | .Full => break,
             .Closed => { ch.dead = true; break },
         }
     }
-    if sent_idx > 0u64 {
-        let rem: Vec<Vec<u8>> = Vec.new()
-        let total = ch.tx_queue.len()
-        for k in sent_idx..total { rem.push(ch.tx_queue[k].clone()) }
-        ch.tx_queue = move rem
-    }
-    if ch.close_after_tx && !ch.has_pending && ch.tx_queue.is_empty() && !ch.dead {
-        if ch.ep_kind == 1u8 { p2p_endpoint.me_close_stream(mut ep, ch.conn_id, 0u16) }
-        else { p2p_endpoint.me_close_stream(mut ep, ch.conn_id, ch.stream_id) }
+    if sent_idx > 0u64 { ch.tx_queue.drop_front(sent_idx) }
+    if ch.close_after_tx && ch.pending_wire.is_empty() && ch.tx_queue.is_empty() && !ch.dead {
+        p2p_endpoint.me_close_stream(mut ep, ch.conn_id, if ch.ep_kind == 1u8 { 0u16 } else { ch.stream_id })
         ch.dead = true
     }
 }
-priv fn pump_pty_sessions(
-    mut sessions: Vec<PtySession>,
-    mut channels: Vec<Channel>,
-    now_s: u64,
-    mut scratch: std.bytes.Bytes,
-)needs { std.os.Libc, pty.PtySys } {
+
+priv fn pump_pty_sessions(mut sessions: Vec<PtySession>, mut channels: Vec<Channel>, now_s: u64, mut scratch: std.bytes.Bytes) needs { std.os.Libc, pty.PtySys } {
     let si: u64 = 0u64
     while si < sessions.len() {
         scratch.clear()
@@ -749,702 +355,311 @@ priv fn pump_pty_sessions(
             .Ok(0u64) => { sessions[si].exited = true },
             .Ok(_) => {
                 let start_off = sessions[si].mirror.stream_offset
-                let raw_out: Vec<u8> = Vec.with_capacity<u8>(scratch.len())
                 let sv = scratch.view_of()
-                for i in 0u64..sv.len { raw_out.push(sv[i]) }
-                record_pty_output(mut sessions[si], raw_out.view_of())
-                for vi in 0u64..sessions[si].viewer_ids.len() {
-                    let vid = sessions[si].viewer_ids[vi]
-                    for ci in 0u64..channels.len() {
-                        if !channels[ci].dead && channels[ci].viewer_id == vid {
-                            if channels[ci].tx_queue.len() >= MAX_Q_FRAMES {
-                                channels[ci].close_after_tx = true
-                            } else {
-                                queue_chunks_tx(mut channels[ci].tx_queue, raw_out.view_of(), start_off, true)
-                            }
-                            break
-                        }
+                record_pty_output(mut sessions[si], sv)
+                for vid in sessions[si].viewer_ids {
+                    if find_live_viewer(channels, vid) is .Some(ci) {
+                        if channels[ci].tx_queue.len() >= MAX_Q_FRAMES { channels[ci].close_after_tx = true }
+                        else { queue_chunks_tx(mut channels[ci].tx_queue, sv, start_off, true) }
                     }
                 }
             },
-            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
-            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) | .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
             .Err(_) => { sessions[si].exited = true },
         }
-        if !sessions[si].exited && pty.Pty.try_wait(mut sessions[si].pty_handle) is .Some(_) && pty.Pty.is_eof(sessions[si].pty_handle) {
-            sessions[si].exited = true
-        }
-        let lease_expired = sessions[si].viewer_ids.is_empty()
-            && sessions[si].detached_at_secs > 0u64
-            && now_s >= sessions[si].detached_at_secs + DETACHED_LEASE_SECS
-
-        if sessions[si].exited || lease_expired {
-            for vi in 0u64..sessions[si].viewer_ids.len() {
-                let vid = sessions[si].viewer_ids[vi]
-                for ci in 0u64..channels.len() {
-                    if channels[ci].viewer_id == vid && !channels[ci].dead {
-                        queue_frame_tx(mut channels[ci].tx_queue, Frame.Error { code: 0u8, message: "session exited" })
-                        channels[ci].close_after_tx = true
-                    }
+        if !sessions[si].exited && pty.Pty.try_wait(mut sessions[si].pty_handle) is .Some(_) && pty.Pty.is_eof(sessions[si].pty_handle) { sessions[si].exited = true }
+        let expired = sessions[si].viewer_ids.is_empty() && sessions[si].detached_at_secs > 0u64 && now_s >= sessions[si].detached_at_secs + DETACHED_LEASE_SECS
+        if sessions[si].exited || expired {
+            for vid in sessions[si].viewer_ids {
+                if find_live_viewer(channels, vid) is .Some(ci) {
+                    queue_frame_tx(mut channels[ci].tx_queue, Frame.Error { code: 0u8, message: "session exited" })
+                    channels[ci].close_after_tx = true
                 }
             }
-            let last = sessions.len() - 1u64
-            let popped = sessions.pop() catch { NotFound { .. } => break }
-            if si < last {
-                let removed = std.mem.replace(mut sessions[si], move popped)
-                close_pty_session(move removed)
-            } else {
-                close_pty_session(move popped)
-            }
-        } else {
-            si += 1u64
-        }
-    }
-}
-
-priv fn cleanup_dead_channels(mut channels: Vec<Channel>, mut sessions: Vec<PtySession>, now_s: u64)needs { std.os.Libc, pty.PtySys } {
-    let i: u64 = 0u64
-    while i < channels.len() {
-        if !channels[i].dead {
-            i += 1u64
-            continue
-        }
-        if channels[i].attached {
-            let th = channels[i].token_hex
-            if find_session_idx(sessions, th) is .Some(si) {
-                if remove_viewer(mut sessions[si], channels[i].viewer_id, now_s) is .Some(next_owner) {
-                    for j in 0u64..channels.len() {
-                        if channels[j].viewer_id == next_owner && !channels[j].dead {
-                            queue_frame_tx(mut channels[j].tx_queue, Frame.Ownership { is_owner: true })
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        match try channels.remove(i) { .Ok(_) => (), .Err(_) => () }
-    }
-}
-
-priv fn cleanup_orphan_desks(mut desks: Vec<DeskSlot>, channels: Vec<Channel>)needs { std.sys.Process, std.os.Libc, pty.PtySys } {
-    let i: u64 = 0u64
-    while i < desks.len() {
-        let alive = find_channel_idx_by_key(channels, desks[i].ep_kind, desks[i].conn_id, desks[i].stream_id) is .Some(_)
-        if alive {
-            i += 1u64
-        } else {
-            let last = desks.len() - 1u64
-            let popped = desks.pop() catch { NotFound { .. } => break }
-            if i < last {
-                let removed = std.mem.replace(mut desks[i], move popped)
-                close_desk_slot(move removed)
-            } else {
-                close_desk_slot(move popped)
-            }
-        }
-    }
-}
-
-priv fn poll_and_queue_desks(mut desks: Vec<DeskSlot>, mut channels: Vec<Channel>, now_ms: u64)needs { std.sys.Process, std.os.Libc, pty.PtySys } {
-    for i in 0u64..desks.len() {
-        let ep_kind = desks[i].ep_kind
-        let cid = desks[i].conn_id
-        let sid = desks[i].stream_id
-        let msgs = desktop_poll_messages(mut desks[i].ds, now_ms)
-        for m in move msgs {
-            if find_channel_idx_by_key(channels, ep_kind, cid, sid) is .Some(ci) {
-                queue_raw_tx(mut channels[ci].tx_queue, m)
-            }
-        }
+            if (try sessions.swap_remove(si)) is .Ok(rem) { close_pty_session(move rem) }
+        } else { si += 1u64 }
     }
 }
 
 // --- Loopback control & LAN static HTTP ---
 
-priv fn accept_into(lfd: std.os.Fd, mut list: Vec<TcpClient>, is_ctrl: bool) needs { std.sys.Net } {
-    let n: u64 = 0u64
-    while n < 8u64 {
-        n += 1u64
-        let acc = try std.sys.Net.accept_nonblocking(lfd)
-        match acc {
-            .Ok(fd) => {
-                match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => (), .Err(_) => () }
-                list.push(TcpClient { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), is_ctrl, close_after_tx: false })
-            },
-            .Err(_) => break,
-        }
+priv fn set_nb(fd: std.os.Fd) needs { std.sys.Net } { match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => (), .Err(_) => () } }
+priv fn mark_conn_dead(mut channels: Vec<Channel>, ep_kind: u8, conn: p2p_core.ConnId) {
+    for ci in 0u64..channels.len() { if channels[ci].ep_kind == ep_kind && channels[ci].conn_id == conn { channels[ci].dead = true } }
+}
+
+priv fn accept_into(lfd: std.os.Fd, mut list: Vec<TcpClient>) needs { std.sys.Net } {
+    for _n in 0u64..8u64 {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(lfd) else { break }
+        set_nb(fd); list.push(TcpClient { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), close_after_tx: false })
     }
 }
 
-priv fn poll_tcp_list(mut list: Vec<TcpClient>) needs { std.sys.Net } {
+priv fn poll_tcp_list(mut list: Vec<TcpClient>, is_ctrl: bool) needs { std.sys.Net } {
     let i: u64 = 0u64
     while i < list.len() {
-        let drop_it = false
-        // read
         if !list[i].close_after_tx {
             let chunk = std.bytes.Bytes.new()
-            match try std.sys.Net.recv_upto(list[i].fd, mut chunk, 16_384u64) {
-                .Ok(n) => {
-                    if n > 0u64 { list[i].rx.push_bytes(chunk.view_of()) }
-                    else if list[i].is_ctrl { list[i].close_after_tx = true }
-                },
-                .Err(_) => (),
+            if (try std.sys.Net.recv_upto(list[i].fd, mut chunk, 16_384u64)) is .Ok(n) {
+                if n > 0u64 { list[i].rx.push_bytes(chunk.view_of()) } else if is_ctrl { list[i].close_after_tx = true }
             }
         }
-        // flush tx
         if !list[i].tx.is_empty() {
             match try std.sys.Net.send_from(list[i].fd, list[i].tx, 0u64) {
-                .Ok(n) => { if n > 0u64 { consume_bytes(mut list[i].tx, n) } },
+                .Ok(n) => if n > 0u64 { list[i].tx.consume(n) },
                 .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
                 .Err(_) => { list[i].close_after_tx = true },
             }
         }
         if list[i].close_after_tx && list[i].tx.is_empty() {
-            list[i].close_after_tx = true
-            let last = list.len() - 1u64
-            let popped = list.pop() catch { NotFound { .. } => break }
-            if i < last {
-                let removed = std.mem.replace(mut list[i], move popped)
-                close_tcp_client(move removed)
-            } else {
-                close_tcp_client(move popped)
-            }
-            drop_it = true
-        }
-        if !drop_it { i += 1u64 }
+            if (try list.swap_remove(i)) is .Ok(TcpClient { fd, .. }) { std.sys.Net.close_quiet(move fd) }
+        } else { i += 1u64 }
     }
 }
 
-priv fn ct_for(fname: str) -> str {
-    if fname.ends_with(".html") { return "text/html; charset=utf-8" }
-    if fname.ends_with(".js") { return "text/javascript; charset=utf-8" }
-    if fname.ends_with(".css") { return "text/css; charset=utf-8" }
-    if fname == "manifest.json" { return "application/manifest+json" }
-    if fname.ends_with(".json") { return "application/json" }
-    if fname.ends_with(".svg") { return "image/svg+xml" }
-    if fname.ends_with(".png") { return "image/png" }
-    if fname.ends_with(".wasm") { return "application/wasm" }
-    "application/octet-stream"
-}
-
-priv fn is_allowed_asset(fname: str) -> bool {
-    fname == "index.html" || fname == "app.js" || fname == "app.css" || fname == "sw.js"
-        || fname == "manifest.json" || fname == "icon.svg" || fname == "icon-192.png" || fname == "icon-512.png"
-        || fname == "vendor/p2p.js" || fname == "p2p_client.js" || fname == "session_crypto.js" || fname == "tiles.js"
-        || fname == "vt_wasm.js" || fname == "zuko_vt.wasm"
-}
-
-priv fn http_resp_bytes(status: str, ctype: str, body: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str("HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
-    b.push_bytes(body)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-priv fn serve_static_http(mut tc: TcpClient, web_dir: str, host_id: str)needs { std.os.Libc, pty.PtySys, std.sys.Fs } {
-    let txt = std.text.from_utf8_lossy(tc.rx.view_of())
-    let hlines = txt.split("\r\n")
-    let first = hlines[0u64].clone()
-    let parts = first.split(" ")
-    if parts.len() < 2u64 {
-        tc.tx.push_bytes(http_resp_bytes("400 Bad Request", "text/plain", std.bytes.of_str("bad request").view_of()).view_of())
-        tc.close_after_tx = true
-        return
-    }
-    let raw_path = parts[1u64].clone()
-    let qparts = raw_path.split("?")
-    let p_noq = qparts[0u64].clone()
-    if p_noq == "/api/ping" {
-        tc.tx.push_bytes(http_resp_bytes("200 OK", "text/plain", std.bytes.of_str("ok").view_of()).view_of())
-        tc.close_after_tx = true
-        return
-    }
-    if p_noq == "/api/info" {
-        let j = "{\"host_id\":\"${host_id}\",\"version\":\"${ZUKO_VERSION}\",\"transport\":\"blood-p2p\"}"
-        tc.tx.push_bytes(http_resp_bytes("200 OK", "application/json", std.bytes.of_str(j).view_of()).view_of())
-        tc.close_after_tx = true
-        return
-    }
-    let rel = if p_noq == "/" || p_noq.is_empty() { "index.html" } else if p_noq.starts_with("/") { p_noq[1u64..p_noq.len()].clone() } else { p_noq.clone() }
-    if !is_allowed_asset(rel) {
-        tc.tx.push_bytes(http_resp_bytes("404 Not Found", "text/plain", std.bytes.of_str("not found").view_of()).view_of())
-        tc.close_after_tx = true
-        return
-    }
-    let fpath = std.path.join(web_dir, rel)
-    let data = std.sys.Fs.read(fpath) catch { std.sys.IoError { .. } => {
-        tc.tx.push_bytes(http_resp_bytes("404 Not Found", "text/plain", std.bytes.of_str("not found").view_of()).view_of())
-        tc.close_after_tx = true
-        return
-    } }
-    let resp = http_resp_bytes("200 OK", ct_for(rel), data.view_of())
-    tc.tx.push_bytes(resp.view_of())
-    tc.close_after_tx = true
-}
-
-priv fn resolve_web_dir(wd: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if !wd.is_empty() { return wd.clone() }
-    let local = "web"
-    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } { return local }
-    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) && !x.is_empty() {
-        let p = std.path.join(x, "zuko/web")
-        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } { return p }
-    }
-    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
-        let p = std.path.join(h, ".local/share/zuko/web")
-        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } { return p }
-    }
-    local.clone()
-}
-
-@derive(Copy)
-priv struct PendingPub {
-    seed: [u8; 32],
-    seq: u64,
-}
-
-priv fn mint_queued_pair(
-    mut table: p2p_pair.TokenTable,
-    mut pending_pub: Vec<PendingPub>,
-    web_url: str,
-    mut gate: Gate,
-) -> (str, str)needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Random, std.sys.Clock } fails { ZukoError } {
-    let token_str = p2p_pair.mp_encode_token(pu_rand16()?)
-    let (_pid, keys) = match try p2p_pair.mp_token_table_insert(mut table, token_str, 300_000_000_000, std.sys.Clock.now()) {
-        .Ok(pair) => pair,
-        .Err(e) => fail ZukoError.Auth { msg: "failed to create token: $e" },
-    }
-    gate.pair_seq += 1u64
-    pending_pub.push(PendingPub { seed: keys.lookup_seed, seq: gate.pair_seq })
-    let kw = keys
-    kw.wipe()
-    let clean_base = sanitize_url_for_print(web_url)
-    let url_base = if clean_base.is_empty() { DEFAULT_PWA_BASE_URL.clone() } else { clean_base }
-    let sep = if url_base.ends_with("/") { "#" } else { "/#" }
-    (token_str, "${url_base}${sep}${token_str}")
-}
-
-priv fn retry_pending_pub(mut ep_raw: p2p_endpoint.Endpoint, mut pending_pub: Vec<PendingPub>)needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    let i: u64 = 0u64
-    while i < pending_pub.len() {
-        let res = p2p_endpoint.me_pair_publish_start(mut ep_raw, pending_pub[i].seed, pending_pub[i].seq, .Open, 300u64)
-        if res is .Ok(_) {
-            match try pending_pub.remove(i) { .Ok(_) => (), .Err(_) => () }
-        } else {
-            i += 1u64
-        }
-    }
-}
-// --- Reactor loop & entry ---
-
-priv fn raw_offer_decision(mut ep_raw: p2p_endpoint.Endpoint, otok: u64, allow: bool, transient: bool) -> Option<p2p_core.ConnId>needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Net, std.sys.Clock } {
-    if !allow {
-        let reason = if transient { p2p_conn.CloseReason.Transient } else { p2p_conn.CloseReason.PolicyDenied }
-        let _ = p2p_endpoint.me_authorize_offer(mut ep_raw, otok, .Some(reason))
-        return .None
-    }
-    match p2p_endpoint.me_authorize_offer(mut ep_raw, otok, .None) {
-        .Ok(.Some(c)) => .Some(c.id),
+priv fn asset_ctype(f: str) -> Option<str> {
+    match f {
+        "index.html" => .Some("text/html; charset=utf-8"),
+        "app.js" | "sw.js" | "vendor/p2p.js" | "p2p_client.js" | "session_crypto.js" | "tiles.js" | "vt_wasm.js" => .Some("text/javascript; charset=utf-8"),
+        "app.css" => .Some("text/css; charset=utf-8"),
+        "manifest.json" => .Some("application/manifest+json"),
+        "icon.svg" => .Some("image/svg+xml"),
+        "icon-192.png" | "icon-512.png" => .Some("image/png"),
+        "zuko_vt.wasm" => .Some("application/wasm"),
         _ => .None,
     }
 }
 
-priv fn host_loop_run(
-    mut ep_main: p2p_endpoint.Endpoint,
-    mut ep_raw: p2p_endpoint.Endpoint,
-    opts: HostLaunchOptions,
-    host_seed: [u8; 32],
-    label: str,
-    shell: str,
-)needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Signals } {
-    let host_pub = std.crypto.ed25519_public(host_seed)
-    let host_pub_hex = std.enc.hex_str(host_pub)
-    let host_id = host_pub_hex[0u64..16u64].clone()
-    let raw_seed = pu_raw_ep_seed(host_seed)
-    let raw_pub = std.crypto.ed25519_public(raw_seed)
-    let relay = if opts.local_only { "" } else if !opts.relay_url.is_empty() { opts.relay_url.clone() } else { DEFAULT_RELAY_URL.clone() }
-    let web_dir = resolve_web_dir(opts.web_dir)
-    let devs_p = devices_path()
+priv fn http_reply(mut tc: TcpClient, status: str, ctype: str, body: [u8]) {
+    tc.tx.push_str("HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    tc.tx.push_bytes(body); tc.close_after_tx = true
+}
 
-    let listen_opts = std.sys.ListenOptions {}
-    let ctrl_lfd = match try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), listen_opts) {
-        .Ok(fd) => fd,
-        .Err(_) => {
-            std.sys.Stdio.eprintln("error: failed to bind loopback control socket")
-            return
-        },
-    }
-    match try std.sys.Net.set_nonblocking(ctrl_lfd, true) { .Ok(_) => (), .Err(_) => () }
-    let ctrl_port = std.sys.Net.local_port(ctrl_lfd) catch { std.sys.IoError { .. } => 0u16 }
-    let ctrl_token = std.enc.hex_str(match try pu_rand16() { .Ok(v) => v, .Err(_) => [0u8; 16] })
-    if ctrl_port == 0u16 {
-        std.sys.Net.close_quiet(move ctrl_lfd)
-        std.sys.Stdio.eprintln("error: failed to read control socket port")
+priv fn serve_static_http(mut tc: TcpClient, cfg: HostCfg) needs { std.sys.Fs } {
+    let parts = std.text.from_utf8_lossy(tc.rx.view_of()).split("\r\n")[0u64].split(" ")
+    if parts.len() < 2u64 { http_reply(mut tc, "400 Bad Request", "text/plain", std.bytes.of_str("bad request").view_of()); return }
+    let p_noq = parts[1u64].split("?")[0u64]
+    if p_noq == "/api/ping" { http_reply(mut tc, "200 OK", "text/plain", std.bytes.of_str("ok").view_of()); return }
+    if p_noq == "/api/info" {
+        http_reply(mut tc, "200 OK", "application/json", std.bytes.of_str("{\"host_id\":\"${cfg.host_id}\",\"version\":\"${ZUKO_VERSION}\",\"transport\":\"blood-p2p\"}").view_of())
         return
     }
+    let rel = if p_noq == "/" || p_noq.is_empty() { "index.html" } else if p_noq.starts_with("/") { p_noq[1u64..p_noq.len()].clone() } else { p_noq.clone() }
+    let .Some(ct) = asset_ctype(rel) else { http_reply(mut tc, "404 Not Found", "text/plain", std.bytes.of_str("not found").view_of()); return }
+    let data = std.sys.Fs.read(std.path.join(cfg.web_dir, rel)) catch { std.sys.IoError { .. } => { http_reply(mut tc, "404 Not Found", "text/plain", std.bytes.of_str("not found").view_of()); return } }
+    http_reply(mut tc, "200 OK", ct, data.view_of())
+}
+
+priv fn resolve_web_dir(wd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !wd.is_empty() { return wd.clone() }
+    let cands: Vec<str> = ["web"]
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) && !x.is_empty() { cands.push(std.path.join(x, "zuko/web")) }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() { cands.push(std.path.join(h, ".local/share/zuko/web")) }
+    for p in cands { if fs_exists(p) { return p.clone() } }
+    "web"
+}
+
+priv fn mint_queued_pair(mut table: p2p_pair.TokenTable, mut pending_pub: Vec<PendingPub>, web_url: str, mut gate: Gate) -> (str, str)
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Random, std.sys.Clock } fails { ZukoError } {
+    let token_str = p2p_pair.mp_encode_token(pu_rand16()?)
+    let (_pid, keys) = p2p_pair.mp_token_table_insert(mut table, token_str, 300_000_000_000, std.sys.Clock.now()) catch { e => fail ZukoError.Auth { msg: "failed to create token: $e" } }
+    gate.pair_seq += 1u64
+    pending_pub.push(PendingPub { seed: keys.lookup_seed, seq: gate.pair_seq })
+    keys.wipe()
+    let b = std.text.Builder.new()
+    for i in 0u64..web_url.len() { let c = web_url.byte(i); if c > 32u8 && c != 34u8 { b.push_byte(c) } }
+    let clean = b.finish()
+    let base = if clean.is_empty() { DEFAULT_PWA_BASE_URL.clone() } else { clean }
+    (token_str, "${base}${if base.ends_with("/") { "#" } else { "/#" }}${token_str}")
+}
+
+priv fn retry_pending_pub(mut ep_raw: p2p_endpoint.Endpoint, mut pending_pub: Vec<PendingPub>) needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < pending_pub.len() {
+        if p2p_endpoint.me_pair_publish_start(mut ep_raw, pending_pub[i].seed, pending_pub[i].seq, .Open, 300u64) is .Ok(_) { let _ = pending_pub.try_remove(i) } else { i += 1u64 }
+    }
+}
+
+// --- Reactor loop & entry ---
+
+priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoint.Endpoint, cfg: HostCfg, host_pub_hex: str)
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Signals } {
+    let listen_opts = std.sys.ListenOptions {}
+    let .Ok(ctrl_lfd) = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), listen_opts) else { std.sys.Stdio.eprintln("error: failed to bind loopback control socket"); return }
+    set_nb(ctrl_lfd)
+    let ctrl_port = std.sys.Net.local_port(ctrl_lfd) catch { std.sys.IoError { .. } => 0u16 }
+    let ctrl_token = std.enc.hex_str((try pu_rand16()).ok() ?? [0u8; 16])
+    if ctrl_port == 0u16 { std.sys.Net.close_quiet(move ctrl_lfd); std.sys.Stdio.eprintln("error: failed to read control socket port"); return }
     match try write_control(control_path(), ControlInfo { port: ctrl_port, token_hex: ctrl_token.clone() }) { .Ok(_) => (), .Err(_) => () }
 
-    let sig_w = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Quit]) {
-        .Ok(w) => w,
-        .Err(_) => {
-            std.sys.Net.close_quiet(move ctrl_lfd)
-            remove_control(control_path())
-            std.sys.Stdio.eprintln("error: failed to open signal watcher")
-            return
-        },
+    let .Ok(sig_w) = try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Quit]) else {
+        std.sys.Net.close_quiet(move ctrl_lfd); remove_control(control_path()); std.sys.Stdio.eprintln("error: failed to open signal watcher"); return
     }
-
-    let mut_http_l: Option<std.os.Fd> = if opts.port == 0u16 {
-        .None
-    } else {
-        match try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, opts.port), listen_opts) {
-            .Ok(fd) => {
-                match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => (), .Err(_) => () }
-                .Some(fd)
-            },
+    let http_l_opt: Option<std.os.Fd> = if cfg.opts.port == 0u16 { .None } else {
+        match try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, cfg.opts.port), listen_opts) {
+            .Ok(fd) => { set_nb(fd); .Some(fd) },
             .Err(_) => .None,
         }
     }
-    let http_l_opt = mut_http_l
-    let lan_port: u16 = if http_l_opt is .Some(fd) { std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => opts.port } } else { 0u16 }
+    let lan_port: u16 = if http_l_opt is .Some(fd) { std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => cfg.opts.port } } else { 0u16 }
 
     let table = p2p_pair.mp_token_table_new(8u64)
-    let channels: Vec<Channel> = Vec.new()
-    let pre_auth: Vec<PreAuth> = Vec.new()
-    let drain_conns: Vec<DrainConn> = Vec.new()
-    let sessions: Vec<PtySession> = Vec.new()
-    let desks: Vec<DeskSlot> = Vec.new()
-    let ctrl_conns: Vec<TcpClient> = Vec.new()
-    let http_conns: Vec<TcpClient> = Vec.new()
-    let pending_pub: Vec<PendingPub> = Vec.new()
+    let channels: Vec<Channel> = []; let pre_auth: Vec<PreAuth> = []; let sessions: Vec<PtySession> = []
+    let ctrl_conns: Vec<TcpClient> = []; let http_conns: Vec<TcpClient> = []; let pending_pub: Vec<PendingPub> = []
     let gate = Gate { lockout_until_ms: 0u64, fails: 0u64, next_viewer_id: 1u64, pair_seq: 1000u64 }
 
-    let env = HostEnv {
-        host_id: host_id.clone(),
-        label: label.clone(),
-        shell: shell.clone(),
-        shell_args: opts.shell_args.clone(),
-        cwd: opts.cwd.clone(),
-        desktop_backend: opts.desktop_backend.clone(),
-        desktop_fps: if opts.desktop_fps == 0u8 { 20u8 } else { opts.desktop_fps },
-        view_only: opts.view_only,
-        no_desktop: opts.no_desktop,
-    }
-
-    if !relay.is_empty() {
-        let _ = p2p_endpoint.me_wait_ready(mut ep_raw, 10_000u64)
-    }
+    if !cfg.relay.is_empty() { let _ = p2p_endpoint.me_wait_ready(mut ep_raw, 10_000u64) }
     let first_pair = try mint_queued_pair(mut table, mut pending_pub, "", mut gate)
     retry_pending_pub(mut ep_raw, mut pending_pub)
 
-    std.sys.Stdio.eprintln("zuko host online (protocol: blood-p2p zuko/1):")
-    std.sys.Stdio.eprintln("  host key:     $host_pub_hex")
-    let relay_disp = if relay.is_empty() { "LAN-only (no relay)" } else { relay.clone() }
-    std.sys.Stdio.eprintln("  relay:        $relay_disp")
-    if lan_port != 0u16 {
-        std.sys.Stdio.eprintln("  LAN HTTP:     listening on 0.0.0.0:$lan_port (PWA static files)")
-    } else {
-        std.sys.Stdio.eprintln("  LAN HTTP:     disabled (P2P only)")
-    }
+    std.sys.Stdio.eprintln("zuko host online (protocol: blood-p2p zuko/1):\n  host key:     $host_pub_hex\n  relay:        ${if cfg.relay.is_empty() { "LAN-only (no relay)" } else { cfg.relay.clone() }}\n${if lan_port != 0u16 { "  LAN HTTP:     listening on 0.0.0.0:$lan_port (PWA static files)" } else { "  LAN HTTP:     disabled (P2P only)" }}")
     match first_pair {
-        .Ok(pair) => {
-            let tok = pair.0
-            let url = pair.1
-            std.sys.Stdio.eprintln("  pairing code: $tok")
-            std.sys.Stdio.eprintln("  pair link:    $url")
-            std.sys.Stdio.eprintln("  CLI connect:  zuko $tok")
-            std.sys.Stdio.eprintln("Run `zuko share` for more codes, or scan:")
-            if qr.QrMatrix.encode(url) is .Some(m) {
-                std.sys.Stdio.eprintln(m.to_terminal())
-            }
+        .Ok((tok, url)) => {
+            std.sys.Stdio.eprintln("  pairing code: $tok\n  pair link:    $url\n  CLI connect:  zuko $tok\nRun `zuko share` for more codes, or scan:")
+            if qr.QrMatrix.encode(url) is .Some(m) { std.sys.Stdio.eprintln(m.to_terminal()) }
         },
         .Err(_) => std.sys.Stdio.eprintln("  (initial pairing token pending — run `zuko share`)"),
     }
 
-    let running = true
-    let last_maint_ms: u64 = pu_mono_ms()
-    let scratch = std.bytes.Bytes.new()
-
-    while running {
-        let now_ms = pu_mono_ms()
-        let now_s = store_now_secs()
-
-        // Signals
-        match try std.sys.Signals.try_recv(sig_w) {
-            .Ok(.Some(sig)) => {
-                match sig {
-                    .Int | .Term | .Quit => { running = false },
-                    _ => (),
-                }
-            },
-            _ => (),
-        }
-        if !running { break }
+    let last_maint_ms = pu_mono_ms(); let scratch = std.bytes.Bytes.new()
+    loop {
+        let now_ms = pu_mono_ms(); let now_s = store_now_secs()
+        if (try std.sys.Signals.try_recv(sig_w)) is .Ok(.Some(sig)) && (sig is .Int || sig is .Term || sig is .Quit) { break }
 
         let _ = p2p_endpoint.me_step(mut ep_main, 0u64)
         let _ = p2p_endpoint.me_step(mut ep_raw, 0u64)
+        if now_ms - last_maint_ms >= 2_000u64 || !pending_pub.is_empty() { retry_pending_pub(mut ep_raw, mut pending_pub) }
 
-        // Retry pair publishes
-        if now_ms - last_maint_ms >= 2_000u64 || !pending_pub.is_empty() {
-            retry_pending_pub(mut ep_raw, mut pending_pub)
-        }
-
-        // `ep_main` events (native carrier)
         while p2p_endpoint.me_poll_event(mut ep_main) is .Some(ev) {
             match ev {
                 .IncomingOffer { token: otok, peer_key, protocol } => {
-                    let allowed = protocol == ZUKO_PROTO_TERM
-                        && now_ms >= gate.lockout_until_ms
-                        && is_device_authorized(devs_p, std.enc.hex_str(peer_key))
-                    if allowed {
-                        let _ = p2p_endpoint.me_authorize_offer(mut ep_main, otok, .None)
-                    } else {
-                        let _ = p2p_endpoint.me_authorize_offer(mut ep_main, otok, .Some(p2p_conn.CloseReason.PolicyDenied))
-                    }
+                    let ok = protocol == ZUKO_PROTO_TERM && now_ms >= gate.lockout_until_ms && is_device_authorized(cfg.devs_path, std.enc.hex_str(peer_key))
+                    let _ = p2p_endpoint.me_authorize_offer(mut ep_main, otok, if ok { .None } else { .Some(p2p_conn.CloseReason.PolicyDenied) })
                 },
-                .StreamOpened { stream } => {
-                    ensure_channel(mut channels, 0u8, stream.conn, stream.id, mut gate)
-                },
-                .FrameReady { stream } => {
-                    ensure_channel(mut channels, 0u8, stream.conn, stream.id, mut gate)
-                },
-                .Closed { conn, .. } => {
-                    for ci in 0u64..channels.len() {
-                        if channels[ci].ep_kind == 0u8 && channels[ci].conn_id == conn {
-                            channels[ci].dead = true
-                        }
-                    }
-                },
+                .StreamOpened { stream } | .FrameReady { stream } => ensure_channel(mut channels, 0u8, stream.conn, stream.id, mut gate),
+                .Closed { conn, .. } => mark_conn_dead(mut channels, 0u8, conn),
                 _ => (),
             }
         }
 
-        // `ep_raw` events (pairing + browser WebRTC raw channels)
         while p2p_endpoint.me_poll_event(mut ep_raw) is .Some(ev) {
             match ev {
                 .IncomingOffer { token: otok, protocol, .. } => {
                     if now_ms < gate.lockout_until_ms {
-                        let _ = raw_offer_decision(mut ep_raw, otok, false, true)
-                    } else if protocol == ZUKO_PROTO_PAIR {
-                        let has_tok = p2p_pair.mp_token_table_active_count(table) > 0u64
-                        if has_tok {
-                            if raw_offer_decision(mut ep_raw, otok, true, false) is .Some(cid) {
-                                pre_auth.push(PreAuth { conn_id: cid, mode: 0u8, born_ms: now_ms })
-                            }
-                        } else {
-                            let _ = raw_offer_decision(mut ep_raw, otok, false, false)
-                        }
-                    } else if protocol == ZUKO_PROTO_WEB {
-                        if raw_offer_decision(mut ep_raw, otok, true, false) is .Some(cid) {
-                            pre_auth.push(PreAuth { conn_id: cid, mode: 1u8, born_ms: now_ms })
+                        let _ = p2p_endpoint.me_authorize_offer(mut ep_raw, otok, .Some(p2p_conn.CloseReason.Transient))
+                    } else if (protocol == ZUKO_PROTO_PAIR && p2p_pair.mp_token_table_active_count(table) > 0u64) || protocol == ZUKO_PROTO_WEB {
+                        if p2p_endpoint.me_authorize_offer(mut ep_raw, otok, .None) is .Ok(.Some(c)) {
+                            pre_auth.push(PreAuth { conn_id: c.id, mode: if protocol == ZUKO_PROTO_PAIR { 0u8 } else { 1u8 }, deadline_ms: now_ms + 15_000u64 })
                         }
                     } else {
-                        let _ = raw_offer_decision(mut ep_raw, otok, false, false)
+                        let _ = p2p_endpoint.me_authorize_offer(mut ep_raw, otok, .Some(p2p_conn.CloseReason.PolicyDenied))
                     }
                 },
                 .Closed { conn, .. } => {
-                    for ci in 0u64..channels.len() {
-                        if channels[ci].ep_kind == 1u8 && channels[ci].conn_id == conn {
-                            channels[ci].dead = true
-                        }
-                    }
-                    let pi: u64 = 0u64
-                    while pi < pre_auth.len() {
-                        if pre_auth[pi].conn_id == conn {
-                            match try pre_auth.remove(pi) { .Ok(_) => (), .Err(_) => () }
-                            break
-                        } else {
-                            pi += 1u64
-                        }
-                    }
+                    mark_conn_dead(mut channels, 1u8, conn)
+                    for pi in 0u64..pre_auth.len() { if pre_auth[pi].conn_id == conn { let _ = pre_auth.try_remove(pi); break } }
                 },
                 _ => (),
             }
         }
 
-        // Drain gracefully-closing conns after timer
-        let di: u64 = 0u64
-        while di < drain_conns.len() {
-            if now_ms >= drain_conns[di].close_at_ms {
-                p2p_endpoint.me_close_conn(mut ep_raw, drain_conns[di].conn_id)
-                match try drain_conns.remove(di) { .Ok(_) => (), .Err(_) => () }
-            } else {
-                di += 1u64
-            }
-        }
-
-        drain_pre_auth(
-            mut ep_raw,
-            mut pre_auth,
-            mut drain_conns,
-            mut channels,
-            mut table,
-            host_seed,
-            host_pub,
-            raw_pub,
-            label,
-            relay,
-            opts.no_desktop,
-            mut gate,
-            now_ms,
-        )
-
-        // Pump PTY output and desktop frames into channel queues
+        drain_pre_auth(mut ep_raw, mut pre_auth, mut channels, mut table, cfg, mut gate, now_ms)
         pump_pty_sessions(mut sessions, mut channels, now_s, mut scratch)
-        poll_and_queue_desks(mut desks, mut channels, now_ms)
 
-        // Drain incoming channel messages
-        let ci: u64 = 0u64
-        while ci < channels.len() {
-            if !channels[ci].dead {
-                let cross: Vec<CrossMsg> = Vec.new()
-                if channels[ci].ep_kind == 0u8 {
-                    drain_channel_rx(mut channels[ci], mut ep_main, env, now_s, mut sessions, mut desks, mut cross)
-                } else {
-                    drain_channel_rx(mut channels[ci], mut ep_raw, env, now_s, mut sessions, mut desks, mut cross)
-                }
-                for cm in move cross {
-                    for j in 0u64..channels.len() {
-                        if !channels[j].dead && channels[j].viewer_id == cm.viewer_id {
-                            queue_raw_tx(mut channels[j].tx_queue, cm.bytes)
-                            break
-                        }
-                    }
-                }
+        let demote: Vec<u64> = []
+        for ci in 0u64..channels.len() {
+            if channels[ci].dead { continue }
+            if move std.mem.take(mut channels[ci].desk) is .Some(ds) {
+                for m in move desktop_poll_messages(mut ds, now_ms) { if channels[ci].tx_queue.len() < MAX_Q_FRAMES { channels[ci].tx_queue.push(move m) } }
+                if move std.mem.replace(mut channels[ci].desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
             }
-            ci += 1u64
+            if channels[ci].ep_kind == 0u8 { drain_channel_rx(mut channels[ci], mut ep_main, cfg, mut sessions, mut demote) }
+            else { drain_channel_rx(mut channels[ci], mut ep_raw, cfg, mut sessions, mut demote) }
         }
-
-        // Flush outgoing queues
-        let fi: u64 = 0u64
-        while fi < channels.len() {
+        for vid in demote { if find_live_viewer(channels, vid) is .Some(j) { queue_frame_tx(mut channels[j].tx_queue, Frame.Ownership { is_owner: false }) } }
+        for fi in 0u64..channels.len() {
             if !channels[fi].dead {
-                if channels[fi].ep_kind == 0u8 {
-                    flush_channel_tx(mut channels[fi], mut ep_main)
-                } else {
-                    flush_channel_tx(mut channels[fi], mut ep_raw)
-                }
+                if channels[fi].ep_kind == 0u8 { flush_channel_tx(mut channels[fi], mut ep_main) } else { flush_channel_tx(mut channels[fi], mut ep_raw) }
             }
-            fi += 1u64
         }
 
-        // Loopback TCP control & LAN HTTP
-        accept_into(ctrl_lfd, mut ctrl_conns, true)
-        if http_l_opt is .Some(hfd) {
-            accept_into(hfd, mut http_conns, false)
-        }
-
+        accept_into(ctrl_lfd, mut ctrl_conns)
+        if http_l_opt is .Some(hfd) { accept_into(hfd, mut http_conns) }
         for tci in 0u64..ctrl_conns.len() {
-            if !ctrl_conns[tci].close_after_tx {
-                let n = ctrl_conns[tci].rx.len()
-                let has_nl = for bi in 0u64..n {
-                    if ctrl_conns[tci].rx.byte(bi) == 10u8 { break true }
-                } else { false }
-                if has_nl {
-                    let line_all = std.text.from_utf8_lossy(ctrl_conns[tci].rx.view_of())
-                    let lparts = line_all.split("\n")
-                    let line = lparts[0u64].trim().clone()
-                    let fields = line.split("\t")
-                    let auth_ok = fields.len() >= 2u64 && fields[0u64] == ctrl_token
-                    if !auth_ok {
-                        ctrl_conns[tci].tx.push_bytes(std.bytes.of_str("ERR unauthorized\n").view_of())
-                    } else {
-                        let cmd = fields[1u64].trim()
-                        if cmd == "share" || cmd.starts_with("share ") {
-                            let url_arg = if cmd.starts_with("share ") { cmd[6u64..cmd.len()].trim() } else { "" }
-                            match try mint_queued_pair(mut table, mut pending_pub, url_arg, mut gate) {
-                                .Ok(pair) => {
-                                    let s = "OK\n${pair.0}\n${pair.1}\n"
-                                    ctrl_conns[tci].tx.push_bytes(std.bytes.of_str(s).view_of())
-                                },
-                                .Err(_) => {
-                                    ctrl_conns[tci].tx.push_bytes(std.bytes.of_str("ERR mint failed\n").view_of())
-                                },
-                            }
-                        } else if cmd == "status" {
-                            let s = "zuko ${ZUKO_VERSION} host=${host_id} sessions=${sessions.len()} channels=${channels.len()}\n"
-                            ctrl_conns[tci].tx.push_bytes(std.bytes.of_str(s).view_of())
-                        } else {
-                            ctrl_conns[tci].tx.push_bytes(std.bytes.of_str("ERR unknown command\n").view_of())
+            if !ctrl_conns[tci].close_after_tx && std.bytes.find_byte_opt(ctrl_conns[tci].rx.view_of(), 10u8) is .Some(_) {
+                let fields = std.text.from_utf8_lossy(ctrl_conns[tci].rx.view_of()).split("\n")[0u64].trim().split("\t")
+                let reply = if fields.len() < 2u64 || fields[0u64] != ctrl_token { "ERR unauthorized\n" } else {
+                    let cmd = fields[1u64].trim()
+                    if cmd == "share" || cmd.starts_with("share ") {
+                        match try mint_queued_pair(mut table, mut pending_pub, if cmd.starts_with("share ") { cmd[6u64..cmd.len()].trim() } else { "" }, mut gate) {
+                            .Ok((tok, url)) => "OK\n${tok}\n${url}\n", .Err(_) => "ERR mint failed\n",
                         }
-                    }
-                    ctrl_conns[tci].rx.clear()
-                    ctrl_conns[tci].close_after_tx = true
+                    } else if cmd == "status" { "zuko ${ZUKO_VERSION} host=${cfg.host_id} sessions=${sessions.len()} channels=${channels.len()}\n" }
+                    else { "ERR unknown command\n" }
                 }
+                ctrl_conns[tci].tx.push_str(reply); ctrl_conns[tci].rx.clear(); ctrl_conns[tci].close_after_tx = true
             }
         }
         for hci in 0u64..http_conns.len() {
             if !http_conns[hci].close_after_tx {
                 let htxt = std.text.from_utf8_lossy(http_conns[hci].rx.view_of())
-                if htxt.contains("\r\n\r\n") || htxt.contains("\n\n") {
-                    serve_static_http(mut http_conns[hci], web_dir, host_id)
-                }
+                if htxt.contains("\r\n\r\n") || htxt.contains("\n\n") { serve_static_http(mut http_conns[hci], cfg) }
             }
         }
-        poll_tcp_list(mut ctrl_conns)
-        poll_tcp_list(mut http_conns)
+        poll_tcp_list(mut ctrl_conns, true); poll_tcp_list(mut http_conns, false)
 
-        cleanup_dead_channels(mut channels, mut sessions, now_s)
-        cleanup_orphan_desks(mut desks, channels)
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            if !channels[ci].dead { ci += 1u64; continue }
+            if !channels[ci].token_hex.is_empty() && find_session_idx(sessions, channels[ci].token_hex) is .Some(si) {
+                if remove_viewer(mut sessions[si], channels[ci].viewer_id, now_s) is .Some(next_owner) {
+                    if find_live_viewer(channels, next_owner) is .Some(j) { queue_frame_tx(mut channels[j].tx_queue, Frame.Ownership { is_owner: true }) }
+                }
+            }
+            if (try channels.swap_remove(ci)) is .Ok(rem) { close_channel(move rem) }
+        }
 
         if now_ms - last_maint_ms >= 2_000u64 {
             last_maint_ms = now_ms
             let _ = p2p_pair.mp_token_table_prune(mut table, std.sys.Clock.now())
             for mci in 0u64..channels.len() {
                 if channels[mci].dead { continue }
-                let alive = if channels[mci].ep_kind == 0u8 {
-                    p2p_endpoint.me_conn_info(ep_main, channels[mci].conn_id) is .Some(_)
-                } else {
-                    p2p_endpoint.me_conn_info(ep_raw, channels[mci].conn_id) is .Some(_)
-                }
+                let alive = if channels[mci].ep_kind == 0u8 { p2p_endpoint.me_conn_info(ep_main, channels[mci].conn_id) is .Some(_) }
+                    else { p2p_endpoint.me_conn_info(ep_raw, channels[mci].conn_id) is .Some(_) }
                 if !alive { channels[mci].dead = true }
             }
         }
-
         std.sys.Clock.sleep(std.time.millis(2))
     }
 
-    // Linear teardown of all owned resources
-    for d in move desks { close_desk_slot(move d) }
+    for ch in move channels { close_channel(move ch) }
     for s in move sessions { close_pty_session(move s) }
-    for c in move ctrl_conns { close_tcp_client(move c) }
-    for c in move http_conns { close_tcp_client(move c) }
+    for TcpClient { fd, .. } in move ctrl_conns { std.sys.Net.close_quiet(move fd) }
+    for TcpClient { fd, .. } in move http_conns { std.sys.Net.close_quiet(move fd) }
     match try std.sys.Signals.close(move sig_w) { .Ok(_) => (), .Err(_) => () }
     std.sys.Net.close_quiet(move ctrl_lfd)
-    match http_l_opt {
-        .Some(hfd) => std.sys.Net.close_quiet(move hfd),
-        .None => (),
-    }
+    match http_l_opt { .Some(hfd) => std.sys.Net.close_quiet(move hfd), .None => () }
     remove_control(control_path())
 }
 
-pub fn run_host(opts: HostLaunchOptions) -> () needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let host_seed = load_or_create_key(identity_path())?
-    let label = if !opts.label.trim().is_empty() { sanitize_name(opts.label, "zuko-host") } else {
-        sanitize_name(pu_default_client_name(), "zuko-host")
+pub fn run_host(opts: HostLaunchOptions) -> ()
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    let host_seed = load_or_create_key(identity_path())?; let host_pub = std.crypto.ed25519_public(host_seed); let host_pub_hex = std.enc.hex_str(host_pub)
+    let relay = if opts.local_only { "" } else if !opts.relay_url.is_empty() { opts.relay_url.trim().clone() } else { DEFAULT_RELAY_URL.clone() }
+    let cfg = HostCfg {
+        desktop_fps: if opts.desktop_fps == 0u8 { 20u8 } else { opts.desktop_fps }, relay: relay.clone(),
+        web_dir: resolve_web_dir(opts.web_dir), devs_path: devices_path(), host_seed, host_pub,
+        raw_pub: std.crypto.ed25519_public(pu_raw_ep_seed(host_seed)), host_id: host_pub_hex[0u64..16u64].clone(),
+        label: sanitize_name(if !opts.label.trim().is_empty() { opts.label } else { pu_default_client_name() }, "zuko-host"),
+        shell: if !opts.shell.trim().is_empty() { opts.shell.trim().clone() } else { pu_default_shell() }, opts: opts.clone(),
     }
-    let shell = if !opts.shell.trim().is_empty() { opts.shell.trim().clone() } else { pu_default_shell() }
-    let relay = if opts.local_only { "" } else if !opts.relay_url.is_empty() { opts.relay_url.trim() } else { DEFAULT_RELAY_URL }
-
-    let cfg_main = pu_build_ep_cfg(host_seed, false, relay, opts.local_only, true, opts.turn_url, opts.turn_user, opts.turn_pass)
-    let ep_main = match p2p_endpoint.me_bind(cfg_main) {
-        .Ok(e) => e,
-        .Err(err) => fail ZukoError.Io { msg: "failed to bind carrier p2p endpoint: $err" },
+    let ep_main = p2p_endpoint.me_bind(pu_build_ep_cfg(host_seed, false, relay, opts.local_only, true, opts.turn_url, opts.turn_user, opts.turn_pass)) catch {
+        err => fail ZukoError.Io { msg: "failed to bind carrier p2p endpoint: $err" },
     }
-    let raw_seed = pu_raw_ep_seed(host_seed)
-    let cfg_raw = pu_build_ep_cfg(raw_seed, true, relay, opts.local_only, true, opts.turn_url, opts.turn_user, opts.turn_pass)
-    let ep_raw = match p2p_endpoint.me_bind(cfg_raw) {
-        .Ok(e) => e,
-        .Err(err) => {
-            p2p_endpoint.me_close(move ep_main, .None, 0u64)
-            fail ZukoError.Io { msg: "failed to bind raw p2p endpoint: $err" }
-        },
+    defer p2p_endpoint.me_close(move ep_main, .None, 100u64)
+    let ep_raw = p2p_endpoint.me_bind(pu_build_ep_cfg(pu_raw_ep_seed(host_seed), true, relay, opts.local_only, true, opts.turn_url, opts.turn_user, opts.turn_pass)) catch {
+        err => fail ZukoError.Io { msg: "failed to bind raw p2p endpoint: $err" },
     }
-
-    provide { std.sys.Signals.Live } {
-        host_loop_run(mut ep_main, mut ep_raw, opts, host_seed, label, shell)
-    }
-
-    p2p_endpoint.me_close(move ep_raw, .None, 100u64)
-    p2p_endpoint.me_close(move ep_main, .None, 100u64)
+    defer p2p_endpoint.me_close(move ep_raw, .None, 100u64)
+    provide { std.sys.Signals.Live } { host_loop_run(mut ep_main, mut ep_raw, cfg, host_pub_hex) }
 }

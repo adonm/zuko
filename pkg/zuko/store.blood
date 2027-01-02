@@ -4,32 +4,16 @@ namespace zuko
 pub const DEFAULT_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
 pub const DEFAULT_PWA_BASE_URL: str = "https://zuko.adonm.dev/app/"
 
-pub struct SavedHost {
-    pub name: str,
-    pub host_pub_hex: str,
-    pub relay_url: str,
-    pub last_used_secs: u64,
-}
+pub struct SavedHost { pub name: str, pub host_pub_hex: str, pub relay_url: str, pub last_used_secs: u64 }
+pub struct DeviceRecord { pub pub_hex: str, pub name: str, pub added_secs: u64 }
+pub struct ControlInfo { pub port: u16, pub token_hex: str }
 
-pub struct DeviceRecord {
-    pub pub_hex: str,
-    pub name: str,
-    pub added_secs: u64,
-}
-
-pub struct ControlInfo {
-    pub port: u16,
-    pub token_hex: str,
-}
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
 
 pub fn config_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("ZUKO_CONFIG_DIR") is .Some(d) && !d.is_empty() { return d }
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
-        return std.path.join(xdg, "zuko")
-    }
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.join(std.path.join(home, ".config"), "zuko")
-    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() { return std.path.join(xdg, "zuko") }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() { return std.path.join(std.path.join(home, ".config"), "zuko") }
     ".zuko"
 }
 
@@ -40,256 +24,154 @@ pub fn control_path() -> str needs { std.sys.Env } { std.path.join(config_dir(),
 
 pub fn store_now_secs() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
-    if ns <= 0i64 { return 0u64 }
-    (ns / 1_000_000_000i64).to_u64()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
 }
 
 pub fn sanitize_name(raw: str, fallback: str) -> str {
     let out = std.text.Builder.new()
-    let prev_dash: bool = true
+    let prev_dash = true
     for i in 0u64..raw.len() {
-        let b: u8 = raw.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
-        if ok { out.push_byte(b); prev_dash = false }
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' { out.push_byte(b); prev_dash = false }
         else if !prev_dash { out.push_byte('-'); prev_dash = true }
     }
     let s = out.finish()
-    let end: u64 = s.len()
+    let end = s.len()
     while end > 0u64 && s.byte(end - 1u64) == '-' { end -= 1u64 }
-    let cleaned = s[0u64..end]
-    if cleaned.is_empty() { fallback.clone() } else { cleaned.clone() }
+    if end == 0u64 { fallback.clone() } else { s[0u64..end].clone() }
 }
 
 pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { ZukoError } {
     let dir = std.path.parent(path) catch { std.NotFound => "." }
-    if !dir.is_empty() && dir != "." {
-        std.sys.Fs.make_dir_all(dir) catch { _ => fail ZukoError.Store { msg: "failed to create dir $dir" } }
-    }
+    if !dir.is_empty() && dir != "." { std.sys.Fs.make_dir_all(dir) catch { _ => fail ZukoError.Store { msg: "failed to create dir $dir" } } }
 }
 
 pub fn write_private_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ZukoError } {
     ensure_parent(path)?
-    let tmp = "$path.tmp"
-    let os_tmp = std.path.OsPath.from_str(tmp)
-    let fd = std.sys.Fs.open_mode_os(os_tmp, std.sys.OpenHow.ReadWriteCreateTrunc, 384u32) catch {
-        _ => fail ZukoError.Store { msg: "failed to open $tmp" },
+    let f = std.sys.AtomicFile.create(path, 384u32) catch { _ => fail ZukoError.Store { msg: "failed to open $path" } }
+    if (try std.sys.AtomicFile.write_all(f, bytes)) is .Err(_) {
+        std.sys.AtomicFile.abort(move f)
+        fail ZukoError.Store { msg: "failed to write $path" }
     }
-    let w = try std.sys.Fs.write_all(fd, bytes)
-    let c = try std.sys.Fs.close(move fd)
-    match w {
-        .Ok(_) => (),
-        .Err(_) => { match try std.sys.Fs.remove(tmp) { .Ok(_) => (), .Err(_) => () }; fail ZukoError.Store { msg: "failed to write $tmp" } },
-    }
-    match c {
-        .Ok(_) => (),
-        .Err(_) => fail ZukoError.Store { msg: "failed to close $tmp" },
-    }
-    std.sys.Fs.rename(tmp, path) catch { _ => fail ZukoError.Store { msg: "failed to rename into $path" } }
+    std.sys.AtomicFile.commit(move f) catch { _ => fail ZukoError.Store { msg: "failed to rename into $path" } }
 }
 
-pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { ZukoError } {
-    write_private_bytes(path, std.bytes.of_str(text))?
-}
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { ZukoError } { write_private_bytes(path, std.bytes.of_str(text))? }
 
 pub fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { ZukoError } {
-    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    if !ex { return "" }
+    if !fs_exists(path) { return "" }
     std.sys.Fs.read_text(path) catch { _ => fail ZukoError.Store { msg: "failed to read UTF-8 at $path" } }
 }
 
 pub fn load_or_create_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { ZukoError } {
-    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-    if ex {
+    if fs_exists(path) {
         let txt = std.sys.Fs.read_text(path) catch { _ => fail ZukoError.Store { msg: "key at $path is not UTF-8 hex" } }
         let v = std.enc.hex_decode_vec(txt.trim()) catch { _ => fail ZukoError.Store { msg: "invalid hex key at $path" } }
         if v.len() != 32u64 { fail ZukoError.Store { msg: "expected 32-byte hex key at $path" } }
-        let out: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 { out[i] = v[i] }
-        return out
+        return read_arr32(v.view_of(), 0u64)
     }
     let fresh = std.sys.Random.bytes(32u64) catch { _ => fail ZukoError.Store { msg: "random failed" } }
     if fresh.len() != 32u64 { fail ZukoError.Store { msg: "random short" } }
-    let key: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 { key[i] = fresh[i] }
-    write_private_bytes(path, std.bytes.of_str(std.enc.hex_str(key)))?
+    let key = read_arr32(fresh.view_of(), 0u64)
+    write_text(path, std.enc.hex_str(key))?
     key
 }
 
-pub fn split_ws(line: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let len = line.len()
-    let i: u64 = 0u64
-    while i < len {
-        while i < len && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r' || line.byte(i) == '\n') { i += 1u64 }
-        if i >= len { break }
-        let start = i
-        while i < len && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' && line.byte(i) != '\n' { i += 1u64 }
-        out.push(line[start..i].clone())
-    }
-    out
-}
-
-pub fn parse_u64_or(s: str, def: u64) -> u64 {
-    std.text.parse_u64(s) catch { std.Malformed { .. } => def, std.Overflow { .. } => def }
-}
+pub fn parse_u64_or(s: str, def: u64) -> u64 { std.text.parse_u64(s) catch { std.Malformed { .. } => def, std.Overflow { .. } => def } }
 
 pub fn load_hosts(path: str) -> Vec<SavedHost> needs { std.sys.Fs } fails { ZukoError } {
-    let text = read_text_or_empty(path)?
-    let out: Vec<SavedHost> = Vec.new()
-    let lines = text.lines()
-    for i in 0u64..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() { continue }
-        let f = split_ws(line)
-        if f.len() < 3u64 { continue }
-        if f[1].len() != 64u64 { continue }
-        let ts: u64 = if f.len() >= 4u64 { parse_u64_or(f[3], 0u64) } else { 0u64 }
-        out.push(SavedHost { name: f[0].clone(), host_pub_hex: f[1].clone(), relay_url: f[2].clone(), last_used_secs: ts })
+    let out: Vec<SavedHost> = []
+    for line in read_text_or_empty(path)?.lines() {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 3u64 || f[1].len() != 64u64 { continue }
+        out.push(SavedHost { name: f[0].clone(), host_pub_hex: f[1].clone(), relay_url: f[2].clone(), last_used_secs: if f.len() >= 4u64 { parse_u64_or(f[3], 0u64) } else { 0u64 } })
     }
     out
 }
 
 pub fn save_hosts_all(path: str, hosts: Vec<SavedHost>) needs { std.sys.Fs } fails { ZukoError } {
     let b = std.text.Builder.new()
-    for h in hosts {
-        b.push_str(h.name)
-        b.push_byte('\t')
-        b.push_str(h.host_pub_hex)
-        b.push_byte('\t')
-        b.push_str(h.relay_url)
-        b.push_byte('\t')
-        b.push_str("${h.last_used_secs}")
-        b.push_byte('\n')
-    }
+    for h in hosts { b.push_str("${h.name}\t${h.host_pub_hex}\t${h.relay_url}\t${h.last_used_secs}\n") }
     write_text(path, b.finish())?
 }
 
 pub fn save_host(path: str, host: SavedHost) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
-    let existing = load_hosts(path)?
     let clean = sanitize_name(host.name, "host")
-    let next: Vec<SavedHost> = Vec.new()
     let ts = if host.last_used_secs > 0u64 { host.last_used_secs } else { store_now_secs() }
-    next.push(SavedHost { name: clean.clone(), host_pub_hex: host.host_pub_hex.clone(), relay_url: host.relay_url.clone(), last_used_secs: ts })
-    for h in existing {
-        if h.name != clean && h.host_pub_hex != host.host_pub_hex {
-            next.push(SavedHost { name: h.name.clone(), host_pub_hex: h.host_pub_hex.clone(), relay_url: h.relay_url.clone(), last_used_secs: h.last_used_secs })
-        }
-    }
+    let next: Vec<SavedHost> = [SavedHost { name: clean.clone(), host_pub_hex: host.host_pub_hex.clone(), relay_url: host.relay_url.clone(), last_used_secs: ts }]
+    for h in load_hosts(path)? { if h.name != clean && h.host_pub_hex != host.host_pub_hex { next.push(h.clone()) } }
     save_hosts_all(path, next)?
 }
 
 pub fn touch_host(path: str, name: str) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
-    let hosts = load_hosts(path)?
-    for h in hosts {
-        if h.name == name {
-            save_host(path, SavedHost { name: h.name.clone(), host_pub_hex: h.host_pub_hex.clone(), relay_url: h.relay_url.clone(), last_used_secs: store_now_secs() })?
-            return
-        }
+    for h in load_hosts(path)? {
+        if h.name == name { save_host(path, SavedHost { name: h.name.clone(), host_pub_hex: h.host_pub_hex.clone(), relay_url: h.relay_url.clone(), last_used_secs: store_now_secs() })?; return }
     }
 }
 
 pub fn lookup_host(path: str, name: str) -> SavedHost needs { std.sys.Fs } fails { ZukoError } {
-    let hosts = load_hosts(path)?
-    for h in hosts { if h.name == name { return h.clone() } }
+    for h in load_hosts(path)? { if h.name == name { return h.clone() } }
     fail ZukoError.Store { msg: "unknown saved host '$name' (run `zuko ls`)" }
 }
 
 pub fn remove_host(path: str, name: str) -> bool needs { std.sys.Fs } fails { ZukoError } {
-    let hosts = load_hosts(path)?
-    let keep: Vec<SavedHost> = Vec.new()
-    let removed = false
-    for h in hosts {
-        if h.name == name || h.host_pub_hex == name { removed = true }
-        else { keep.push(SavedHost { name: h.name.clone(), host_pub_hex: h.host_pub_hex.clone(), relay_url: h.relay_url.clone(), last_used_secs: h.last_used_secs }) }
-    }
-    if removed { save_hosts_all(path, keep)? }
-    removed
+    let keep = load_hosts(path)?
+    let before = keep.len()
+    keep.retain { h => h.name != name && h.host_pub_hex != name }
+    if keep.len() < before { save_hosts_all(path, keep)?; return true }
+    false
 }
 
 pub fn load_devices(path: str) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { ZukoError } {
-    let text = read_text_or_empty(path)?
-    let out: Vec<DeviceRecord> = Vec.new()
-    let lines = text.lines()
-    for i in 0u64..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() { continue }
-        let f = split_ws(line)
+    let out: Vec<DeviceRecord> = []
+    for line in read_text_or_empty(path)?.lines() {
+        let f = std.text.split_whitespace(line)
         if f.len() < 2u64 || f[0].len() != 64u64 { continue }
-        let ts: u64 = if f.len() >= 3u64 { parse_u64_or(f[2], 0u64) } else { 0u64 }
-        out.push(DeviceRecord { pub_hex: f[0].clone(), name: f[1].clone(), added_secs: ts })
+        out.push(DeviceRecord { pub_hex: f[0].clone(), name: f[1].clone(), added_secs: if f.len() >= 3u64 { parse_u64_or(f[2], 0u64) } else { 0u64 } })
     }
     out
 }
 
 pub fn save_devices_all(path: str, devs: Vec<DeviceRecord>) needs { std.sys.Fs } fails { ZukoError } {
     let b = std.text.Builder.new()
-    for d in devs {
-        b.push_str(d.pub_hex)
-        b.push_byte('\t')
-        b.push_str(d.name)
-        b.push_byte('\t')
-        b.push_str("${d.added_secs}")
-        b.push_byte('\n')
-    }
+    for d in devs { b.push_str("${d.pub_hex}\t${d.name}\t${d.added_secs}\n") }
     write_text(path, b.finish())?
 }
 
-pub fn hex_lower(s: str) -> str {
-    let b = std.text.Builder.new()
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
-        let lc = if c >= 'A' && c <= 'F' { c - 'A' + 'a' } else { c }
-        b.push_byte(lc)
-    }
-    b.finish()
-}
-
 pub fn authorize_device(path: str, name: str, pub_hex: str) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
-    let key = hex_lower(pub_hex)
+    let key = std.text.ascii_lower_str(pub_hex)
     if key.len() != 64u64 { fail ZukoError.Store { msg: "invalid device pubkey hex" } }
-    let clean = sanitize_name(name, "device")
-    let existing = load_devices(path)?
-    let next: Vec<DeviceRecord> = Vec.new()
-    for d in existing {
-        if hex_lower(d.pub_hex) != key { next.push(DeviceRecord { pub_hex: d.pub_hex.clone(), name: d.name.clone(), added_secs: d.added_secs }) }
-    }
-    next.push(DeviceRecord { pub_hex: key, name: clean, added_secs: store_now_secs() })
+    let next = load_devices(path)?
+    next.retain { d => std.text.ascii_lower_str(d.pub_hex) != key }
+    next.push(DeviceRecord { pub_hex: key, name: sanitize_name(name, "device"), added_secs: store_now_secs() })
     save_devices_all(path, next)?
 }
 
 pub fn is_device_authorized(path: str, pub_hex: str) -> bool needs { std.sys.Fs } {
     let devs = match try load_devices(path) { .Ok(v) => v, .Err(_) => return false }
-    let key = hex_lower(pub_hex)
-    for d in devs { if hex_lower(d.pub_hex) == key { return true } }
+    let key = std.text.ascii_lower_str(pub_hex)
+    for d in devs { if std.text.ascii_lower_str(d.pub_hex) == key { return true } }
     false
 }
 
 pub fn remove_device(path: str, name_or_pub: str) -> bool needs { std.sys.Fs } fails { ZukoError } {
-    let existing = load_devices(path)?
-    let next: Vec<DeviceRecord> = Vec.new()
-    let removed = false
-    let target = hex_lower(name_or_pub)
-    for d in existing {
-        if d.name == name_or_pub || hex_lower(d.pub_hex) == target { removed = true }
-        else { next.push(DeviceRecord { pub_hex: d.pub_hex.clone(), name: d.name.clone(), added_secs: d.added_secs }) }
-    }
-    if removed { save_devices_all(path, next)? }
-    removed
+    let next = load_devices(path)?
+    let before = next.len()
+    let target = std.text.ascii_lower_str(name_or_pub)
+    next.retain { d => d.name != name_or_pub && std.text.ascii_lower_str(d.pub_hex) != target }
+    if next.len() < before { save_devices_all(path, next)?; return true }
+    false
 }
 
-pub fn write_control(path: str, info: ControlInfo) needs { std.sys.Fs } fails { ZukoError } {
-    write_text(path, "${info.port}\t${info.token_hex}\n")?
-}
+pub fn write_control(path: str, info: ControlInfo) needs { std.sys.Fs } fails { ZukoError } { write_text(path, "${info.port}\t${info.token_hex}\n")? }
 
 pub fn read_control(path: str) -> Option<ControlInfo> needs { std.sys.Fs } {
     let text = match try read_text_or_empty(path) { .Ok(v) => v, .Err(_) => return .None }
-    let f = split_ws(text)
+    let f = std.text.split_whitespace(text)
     if f.len() < 2u64 { return .None }
     let p = parse_u64_or(f[0], 0u64)
     if p == 0u64 || p > 65535u64 { return .None }
     .Some(ControlInfo { port: p.to_u16(), token_hex: f[1].clone() })
 }
 
-pub fn remove_control(path: str) needs { std.sys.Fs } {
-    match try std.sys.Fs.remove(path) { .Ok(_) => (), .Err(_) => () }
-}
+pub fn remove_control(path: str) needs { std.sys.Fs } { match try std.sys.Fs.remove(path) { .Ok(_) => (), .Err(_) => () } }

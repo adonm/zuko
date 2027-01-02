@@ -17,20 +17,20 @@
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <div id="app" class="app-shell">
+  <div id="app" class="app-shell" data-view="landing" data-role="none">
     <header class="topbar" role="banner">
       <div class="brand-group">
         <img src="./icon.svg" alt="" class="brand-logo" width="22" height="22" aria-hidden="true">
         <span class="brand-title" id="term-title">zuko</span>
         <span class="status-pill" id="status-pill" role="status" aria-live="polite" data-state="disconnected">offline</span>
-        <span class="path-badge" id="path-badge" hidden></span>
+        <span class="path-badge" id="path-badge"></span>
       </div>
-      <div class="topbar-actions" id="session-actions" hidden>
+      <div class="topbar-actions" id="session-actions">
         <div class="mode-switch" role="tablist" aria-label="Session view">
           <button type="button" id="btn-mode-term" class="mode-btn" role="tab" aria-selected="true">Term</button>
           <button type="button" id="btn-mode-desk" class="mode-btn" role="tab" aria-selected="false">Desktop</button>
         </div>
-        <button type="button" id="btn-takeover" class="btn btn-warn" aria-label="Take over session" hidden>Take Over</button>
+        <button type="button" id="btn-takeover" class="btn btn-warn" aria-label="Take over session">Take Over</button>
         <button type="button" id="btn-reconnect" class="btn btn-ghost" aria-label="Reconnect">Reconnect</button>
         <button type="button" id="btn-disconnect" class="btn btn-ghost" aria-label="Disconnect">Disconnect</button>
       </div>
@@ -71,18 +71,9 @@
 
         <details class="landing-advanced">
           <summary>Advanced: TURN relay</summary>
-          <div class="field">
-            <label for="turn-url">TURN URL</label>
-            <input id="turn-url" type="text" placeholder="turn:turn.example.com:3478" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label for="turn-user">Username</label>
-            <input id="turn-user" type="text" autocomplete="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label for="turn-pass">Password</label>
-            <input id="turn-pass" type="password" autocomplete="off">
-          </div>
+          <div class="field"><label for="turn-url">TURN URL</label><input id="turn-url" type="text" placeholder="turn:turn.example.com:3478" autocomplete="off" spellcheck="false"></div>
+          <div class="field"><label for="turn-user">Username</label><input id="turn-user" type="text" autocomplete="off" spellcheck="false"></div>
+          <div class="field"><label for="turn-pass">Password</label><input id="turn-pass" type="password" autocomplete="off"></div>
           <div class="dialog-actions">
             <button type="button" id="btn-turn-save" class="btn">Save</button>
             <span id="turn-status" class="small-note" role="status"></span>
@@ -91,9 +82,9 @@
       </section>
     </main>
 
-    <main id="terminal-stage" class="terminal-stage" aria-label="Remote session" hidden>
+    <main id="terminal-stage" class="terminal-stage" aria-label="Remote session">
       <canvas id="term-canvas" class="term-canvas" tabindex="0" aria-label="Terminal screen"></canvas>
-      <div id="desktop-view" class="desktop-view" data-dmode="pad" hidden>
+      <div id="desktop-view" class="desktop-view" data-dmode="pad">
         <div id="desktop-video-wrap" class="desktop-video-wrap">
           <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="Remote desktop screen"></canvas>
           <div id="desk-cursor" class="desk-cursor" hidden></div>
@@ -130,17 +121,8 @@
           </div>
         </div>
       </div>
-      <textarea
-        id="mobile-input"
-        class="mobile-input"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
-        enterkeyhint="send"
-        aria-label="Keyboard input"
-      ></textarea>
-      <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite" hidden>
+      <textarea id="mobile-input" class="mobile-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="Keyboard input"></textarea>
+      <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite">
         <span>Read-only viewer — another client owns resize &amp; input.</span>
         <button type="button" id="btn-banner-takeover" class="btn btn-warn">Take Over</button>
       </div>
@@ -150,7 +132,7 @@
       </div>
     </main>
 
-    <nav class="extra-keys" id="extra-keys" aria-label="Terminal shortcut keys" hidden>
+    <nav class="extra-keys" id="extra-keys" aria-label="Terminal shortcut keys">
       <button type="button" class="key-btn" data-seq="&#x1b;">ESC</button>
       <button type="button" class="key-btn" data-seq="&#x09;">TAB</button>
       <button type="button" class="key-btn" data-mod="ctrl" aria-pressed="false">CTRL</button>
@@ -167,7 +149,7 @@
       <button type="button" class="key-btn" data-action="kbd">KBD</button>
     </nav>
 
-    <nav class="extra-keys" id="desktop-keys" aria-label="Desktop shortcut controls" hidden>
+    <nav class="extra-keys" id="desktop-keys" aria-label="Desktop shortcut controls">
       <button type="button" class="key-btn" data-dmode="pad" aria-pressed="true">PAD</button>
       <button type="button" class="key-btn" data-dmode="steam" aria-pressed="false">STEAM</button>
       <button type="button" class="key-btn" data-dmode="touch" aria-pressed="false">TOUCH</button>
@@ -177,7 +159,6 @@
       <button type="button" class="key-btn" data-action="kbd">KBD</button>
     </nav>
   </div>
-
   <script type="module" src="./app.js"></script>
 </body>
 </html>

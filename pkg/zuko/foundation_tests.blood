@@ -26,8 +26,6 @@ test "store keys, hosts, devices and control round-trip" {
         assert std.crypto.ct_eq(k1, k2)
 
         let hp = std.path.join(base, "hosts")
-        let h = SavedHost { name: "home", host_pub_hex: "ab", relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 }
-        // use valid 64-hex string for parser
         let hx = std.enc.hex_str(k1)
         save_host(hp, SavedHost { name: "home", host_pub_hex: hx.clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 })?
         let got = lookup_host(hp, "home")?
@@ -48,6 +46,5 @@ test "store keys, hosts, devices and control round-trip" {
         assert ci is .Some(ControlInfo { port: 12345u16, .. })
         remove_control(cp)
         assert read_control(cp) is .None
-        let _ = h
     }
 }

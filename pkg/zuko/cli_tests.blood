@@ -1,9 +1,13 @@
 /// Unit tests for CLI parsing/normalization (`main.blood`) and doctor/service helpers (`service.blood`).
 namespace zuko
 
-priv fn ct_parse(move args: Vec<str>) -> Cli fails { cli.Usage } {
-    let norm = mc_normalize_args(move args)
-    cli.parse<Cli>(norm)?
+priv fn ct_parse(move args: Vec<str>) -> Cli fails { cli.Usage } { cli.parse<Cli>(mc_normalize_args(move args))? }
+
+priv fn ct_usage(move args: Vec<str>) -> (u8, str, bool) {
+    match try cli.parse<Cli>(args) {
+        .Ok(_) => { assert false; (255u8, "", false) },
+        .Err(cli.Usage { code, message, kind, .. }) => (code, message, kind is cli.UsageKind.Version),
+    }
 }
 
 test "svc_render_unit renders an ExecStart host unit" {
@@ -12,16 +16,11 @@ test "svc_render_unit renders an ExecStart host unit" {
     assert unit.contains("Description=Zuko P2P remote terminal and desktop host")
     assert unit.contains("After=network-online.target")
     assert unit.contains("ExecStart=/usr/local/bin/zuko host")
-    assert unit.contains("Restart=on-failure")
-    assert unit.contains("RestartSec=3")
-    assert unit.contains("WantedBy=default.target")
+    assert unit.contains("Restart=on-failure") && unit.contains("RestartSec=3") && unit.contains("WantedBy=default.target")
 }
 
 test "svc_unit_path ends with systemd/user/zuko.service" {
-    provide { std.sys.Host } {
-        let p = svc_unit_path()
-        assert p.ends_with("systemd/user/zuko.service")
-    }
+    provide { std.sys.Host } { assert svc_unit_path().ends_with("systemd/user/zuko.service") }
 }
 
 test "svc_split_path splits and drops empties" {
@@ -38,19 +37,12 @@ test "svc_find_in_dirs locates a tool in a later PATH dir" {
         defer std.test.TempDir.close_quiet(move d2)
         let tool = std.path.join(d2.path(), "zuko-fake-tool")
         std.sys.Fs.write(tool, std.bytes.of_str("#!/bin/sh\n"))?
-        let dirs: Vec<str> = [d1.path().clone(), d2.path().clone()]
-        match svc_find_in_dirs("zuko-fake-tool", dirs) {
-            .Some(found) => assert found == tool,
-            .None => assert false,
-        }
-        let dirs2: Vec<str> = [d1.path().clone(), d2.path().clone()]
-        assert !svc_present(svc_find_in_dirs("zuko-no-such-tool", dirs2))
+        assert svc_find_in_dirs("zuko-fake-tool", [d1.path().clone(), d2.path().clone()]) == .Some(tool)
+        assert !svc_present(svc_find_in_dirs("zuko-no-such-tool", [d1.path().clone(), d2.path().clone()]))
     }
 }
 
-test "svc helpers format bools and tool lines" {
-    assert svc_bool_str(true) == "true"
-    assert svc_bool_str(false) == "false"
+test "svc helpers format presence and tool lines" {
     assert svc_present(.Some("x")) && !svc_present(.None)
     assert svc_tool_line("ffmpeg", true) == "[ok] tool ffmpeg: found"
     assert svc_tool_line("ffmpeg", false) == "[warn] tool ffmpeg: not found"
@@ -74,243 +66,73 @@ test "mc_normalize_args rewrites bare targets, claim and help" {
 }
 
 test "mc helpers classify inputs" {
-    assert mc_is_pair_input("0123456789012345678901")
-    assert !mc_is_pair_input("home")
-    assert mc_is_pair_input("wss://relay.example/#tok")
-    assert mc_is_subcommand("host") && mc_is_subcommand("doctor") && mc_is_subcommand("claim")
-    assert !mc_is_subcommand("home")
-    assert mc_short_key("0123456789abcdef") == "0123456789ab"
-    assert mc_short_key("abc") == "abc"
+    assert mc_is_pair_input("0123456789012345678901") && !mc_is_pair_input("home") && mc_is_pair_input("wss://relay.example/#tok")
+    assert mc_is_subcommand("host") && mc_is_subcommand("doctor") && mc_is_subcommand("claim") && !mc_is_subcommand("home")
+    assert mc_short_key("0123456789abcdef") == "0123456789ab" && mc_short_key("abc") == "abc"
 }
 
 test "root defaults to Home and --help/--version exit 0" {
     assert ct_parse([])? is Cli.Home
     let root_help = cli.help(cli.describe<Cli>("zuko"), cli.ROOT_CMD, cli.HelpLevel.Long)
-    assert root_help.contains("Usage: zuko")
-    assert root_help.contains("Commands:")
-    assert root_help.contains("doctor")
-    let ver_msg: str = try {
-        let _ = cli.parse<Cli>(["--version"])?
-        ""
-    } catch {
-        cli.Usage { code, message, kind, .. } => {
-            assert code == 0u8
-            assert kind is cli.UsageKind.Version
-            message
-        },
-    }
-    assert ver_msg == "zuko 0.13.0\n"
-    let short_help: str = try {
-        let _ = cli.parse<Cli>(["-h"])?
-        ""
-    } catch {
-        cli.Usage { code, message, .. } => {
-            assert code == 0u8
-            message
-        },
-    }
-    assert short_help.len() > 0u64
+    assert root_help.contains("Usage: zuko") && root_help.contains("Commands:") && root_help.contains("doctor")
+    let (vc, vm, vk) = ct_usage(["--version"])
+    assert vc == 0u8 && vk && vm == "zuko 0.13.0\n"
+    let (hc, hm, _) = ct_usage(["-h"])
+    assert hc == 0u8 && hm.len() > 0u64
 }
 
 test "subcommand --help exits 0 and bogus flags exit 2" {
-    let host_help: str = try {
-        let _ = cli.parse<Cli>(["host", "--help"])?
-        ""
-    } catch {
-        cli.Usage { code, message, .. } => {
-            assert code == 0u8
-            message
-        },
-    }
-    assert host_help.contains("Usage: zuko host")
-    assert host_help.contains("--local")
-    assert host_help.contains("--view-only")
-    let capture_help: str = try {
-        let _ = cli.parse<Cli>(["capture", "--help"])?
-        ""
-    } catch {
-        cli.Usage { code, message, .. } => {
-            assert code == 0u8
-            message
-        },
-    }
-    assert capture_help.contains("Usage: zuko capture")
-    let bad_code: u8 = try {
-        let _ = cli.parse<Cli>(["host", "--bogus-flag"])?
-        0u8
-    } catch {
-        cli.Usage { code, .. } => code,
-    }
-    assert bad_code == 2u8
+    let (hc, hh, _) = ct_usage(["host", "--help"])
+    assert hc == 0u8 && hh.contains("Usage: zuko host") && hh.contains("--local") && hh.contains("--view-only")
+    let (cc, ch, _) = ct_usage(["capture", "--help"])
+    assert cc == 0u8 && ch.contains("Usage: zuko capture")
+    assert ct_usage(["host", "--bogus-flag"]).0 == 2u8
 }
 
 test "parses host flags and defaults" {
-    let c = ct_parse(["host", "--local", "--port", "9000", "--view-only"])?
-    match c {
-        Cli.Host { local, port, view_only, desktop_fps, desktop_backend, no_desktop, shell_args, .. } => {
-            assert local
-            assert port == 9000u16
-            assert view_only
-            assert desktop_fps == 20u8
-            assert desktop_backend == "auto"
-            assert !no_desktop
-            assert shell_args.len() == 0u64
-        },
+    match ct_parse(["host", "--local", "--port", "9000", "--view-only"])? {
+        Cli.Host { local, port, view_only, desktop_fps, desktop_backend, no_desktop, shell_args, .. } =>
+            assert local && port == 9000u16 && view_only && desktop_fps == 20u8 && desktop_backend == "auto" && !no_desktop && shell_args.len() == 0u64,
         _ => assert false,
     }
-    let full = ct_parse([
-        "host",
-        "--relay", "wss://r",
-        "--shell", "/bin/zsh",
-        "--shell-args", "a",
-        "--shell-args", "b",
-        "--cwd", "/tmp",
-        "--label", "box",
-        "--desktop-backend", "x11",
-        "--desktop-fps", "15",
-        "--web-dir", "/w",
-        "--turn", "turn:1",
-        "--turn-user", "u",
-        "--turn-pass", "p",
-        "--no-desktop",
-    ])?
-    match full {
-        Cli.Host { relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, no_desktop, .. } => {
-            assert relay == "wss://r"
-            assert shell == "/bin/zsh"
-            assert shell_args == ["a", "b"]
-            assert cwd == "/tmp"
-            assert label == "box"
-            assert desktop_backend == "x11"
-            assert desktop_fps == 15u8
-            assert web_dir == "/w"
-            assert turn_url == "turn:1"
-            assert turn_user == "u"
-            assert turn_pass == "p"
-            assert no_desktop
-        },
+    match ct_parse(["host", "--relay", "wss://r", "--shell", "/bin/zsh", "--shell-args", "a", "--shell-args", "b", "--cwd", "/tmp", "--label", "box", "--desktop-backend", "x11", "--desktop-fps", "15", "--web-dir", "/w", "--turn", "turn:1", "--turn-user", "u", "--turn-pass", "p", "--no-desktop"])? {
+        Cli.Host { relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, no_desktop, .. } =>
+            assert relay == "wss://r" && shell == "/bin/zsh" && shell_args == ["a", "b"] && cwd == "/tmp" && label == "box" && desktop_backend == "x11" && desktop_fps == 15u8 && web_dir == "/w" && turn_url == "turn:1" && turn_user == "u" && turn_pass == "p" && no_desktop,
         _ => assert false,
     }
 }
 
 test "parses capture, send, share, ls, rm, reset, doctor, service, completions" {
-    match ct_parse(["capture", "home", "-n", "50"])? {
-        Cli.Capture { name, lines } => {
-            assert name == "home" && lines == 50u64
-        },
-        _ => assert false,
-    }
-    match ct_parse(["capture", "home"])? {
-        Cli.Capture { lines, .. } => assert lines == 40u64,
-        _ => assert false,
-    }
-    match ct_parse(["send", "home", "-e", "echo", "hi"])? {
-        Cli.Send { name, enter, raw, texts } => {
-            assert name == "home"
-            assert enter && !raw
-            assert texts == ["echo", "hi"]
-        },
-        _ => assert false,
-    }
-    match ct_parse(["send", "home", "--raw", "--enter", "pwd"])? {
-        Cli.Send { enter, raw, texts, .. } => {
-            assert enter && raw
-            assert texts == ["pwd"]
-        },
-        _ => assert false,
-    }
-    match ct_parse(["share"])? {
-        Cli.Share { url, count } => {
-            assert url == "" && count == 1u64
-        },
-        _ => assert false,
-    }
-    match ct_parse(["share", "--url", "https://x", "--count", "3"])? {
-        Cli.Share { url, count } => {
-            assert url == "https://x" && count == 3u64
-        },
-        _ => assert false,
-    }
-    match ct_parse(["ls"])? {
-        Cli.Ls { saved_only } => assert !saved_only,
-        _ => assert false,
-    }
-    match ct_parse(["ls", "--saved-only"])? {
-        Cli.Ls { saved_only } => assert saved_only,
-        _ => assert false,
-    }
-    match ct_parse(["rm", "home"])? {
-        Cli.Rm { name } => assert name == "home",
-        _ => assert false,
-    }
-    match ct_parse(["reset"])? {
-        Cli.Reset { yes } => assert !yes,
-        _ => assert false,
-    }
-    match ct_parse(["reset", "--yes"])? {
-        Cli.Reset { yes } => assert yes,
-        _ => assert false,
-    }
-    match ct_parse(["doctor"])? {
-        Cli.Doctor { json } => assert !json,
-        _ => assert false,
-    }
-    match ct_parse(["doctor", "--json"])? {
-        Cli.Doctor { json } => assert json,
-        _ => assert false,
-    }
-    match ct_parse(["service", "install"])? {
-        Cli.Service { action } => assert action == "install",
-        _ => assert false,
-    }
-    match ct_parse(["completions", "bash"])? {
-        Cli.Completions { shell } => assert shell == "bash",
-        _ => assert false,
-    }
+    match ct_parse(["capture", "home", "-n", "50"])? { Cli.Capture { name, lines } => assert name == "home" && lines == 50u64, _ => assert false }
+    match ct_parse(["capture", "home"])? { Cli.Capture { lines, .. } => assert lines == 40u64, _ => assert false }
+    match ct_parse(["send", "home", "-e", "echo", "hi"])? { Cli.Send { name, enter, raw, texts } => assert name == "home" && enter && !raw && texts == ["echo", "hi"], _ => assert false }
+    match ct_parse(["send", "home", "--raw", "--enter", "pwd"])? { Cli.Send { enter, raw, texts, .. } => assert enter && raw && texts == ["pwd"], _ => assert false }
+    match ct_parse(["share"])? { Cli.Share { url, count } => assert url == "" && count == 1u64, _ => assert false }
+    match ct_parse(["share", "--url", "https://x", "--count", "3"])? { Cli.Share { url, count } => assert url == "https://x" && count == 3u64, _ => assert false }
+    match ct_parse(["ls"])? { Cli.Ls { saved_only } => assert !saved_only, _ => assert false }
+    match ct_parse(["ls", "--saved-only"])? { Cli.Ls { saved_only } => assert saved_only, _ => assert false }
+    match ct_parse(["rm", "home"])? { Cli.Rm { name } => assert name == "home", _ => assert false }
+    match ct_parse(["reset"])? { Cli.Reset { yes } => assert !yes, _ => assert false }
+    match ct_parse(["reset", "--yes"])? { Cli.Reset { yes } => assert yes, _ => assert false }
+    match ct_parse(["doctor"])? { Cli.Doctor { json } => assert !json, _ => assert false }
+    match ct_parse(["doctor", "--json"])? { Cli.Doctor { json } => assert json, _ => assert false }
+    match ct_parse(["service", "install"])? { Cli.Service { action } => assert action == "install", _ => assert false }
+    match ct_parse(["completions", "bash"])? { Cli.Completions { shell } => assert shell == "bash", _ => assert false }
 }
 
 test "parses pair, claim alias, bare connect and bare pair target" {
     let token = "0123456789012345678901"
-    match ct_parse(["pair", token.clone(), "--as", "home", "--no-connect"])? {
-        Cli.Pair { input, as_name, url, no_connect } => {
-            assert input == token
-            assert as_name == "home"
-            assert url == ""
-            assert no_connect
-        },
-        _ => assert false,
-    }
-    match ct_parse(["claim", token.clone(), "--label", "box"])? {
-        Cli.Pair { input, as_name, no_connect, .. } => {
-            assert input == token
-            assert as_name == "box"
-            assert !no_connect
-        },
-        _ => assert false,
-    }
-    match ct_parse(["pair", token.clone(), "--url", "wss://relay"])? {
-        Cli.Pair { url, .. } => assert url == "wss://relay",
-        _ => assert false,
-    }
-    match ct_parse(["home"])? {
-        Cli.Connect { name } => assert name == "home",
-        _ => assert false,
-    }
-    match ct_parse([token.clone()])? {
-        Cli.Pair { input, .. } => assert input == token,
-        _ => assert false,
-    }
-    match ct_parse(["https://zuko.example/#tok"])? {
-        Cli.Pair { input, .. } => assert input == "https://zuko.example/#tok",
-        _ => assert false,
-    }
+    match ct_parse(["pair", token.clone(), "--as", "home", "--no-connect"])? { Cli.Pair { input, as_name, url, no_connect } => assert input == token && as_name == "home" && url == "" && no_connect, _ => assert false }
+    match ct_parse(["claim", token.clone(), "--label", "box"])? { Cli.Pair { input, as_name, no_connect, .. } => assert input == token && as_name == "box" && !no_connect, _ => assert false }
+    match ct_parse(["pair", token.clone(), "--url", "wss://relay"])? { Cli.Pair { url, .. } => assert url == "wss://relay", _ => assert false }
+    match ct_parse(["home"])? { Cli.Connect { name } => assert name == "home", _ => assert false }
+    match ct_parse([token.clone()])? { Cli.Pair { input, .. } => assert input == token, _ => assert false }
+    match ct_parse(["https://zuko.example/#tok"])? { Cli.Pair { input, .. } => assert input == "https://zuko.example/#tok", _ => assert false }
 }
 
 test "completions generate non-empty scripts for every shell" {
-    let spec = cli.describe<Cli>("zuko")
-    let bash = cli.complete(spec, cli.Shell.Bash)
+    let bash = cli.complete(cli.describe<Cli>("zuko"), cli.Shell.Bash)
     let zsh = cli.complete(cli.describe<Cli>("zuko"), cli.Shell.Zsh)
     let fish = cli.complete(cli.describe<Cli>("zuko"), cli.Shell.Fish)
-    assert bash.len() > 0u64 && bash.contains("zuko")
-    assert zsh.len() > 0u64 && fish.len() > 0u64
+    assert bash.len() > 0u64 && bash.contains("zuko") && zsh.len() > 0u64 && fish.len() > 0u64
 }

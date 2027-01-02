@@ -1,46 +1,31 @@
 namespace zuko.web_vt
 
-priv fn read_u32_le(buf: [u8], at: u64) -> u32 {
-    buf[at].to_u32()
-        | (buf[at + 1u64].to_u32() << 8u32)
-        | (buf[at + 2u64].to_u32() << 16u32)
-        | (buf[at + 3u64].to_u32() << 24u32)
-}
-
 test "web_vt renders ANSI styled text, cursor, title, and DSR replies" {
     let h = zuko_vt_new(4u32, 10u32)
     assert h != 0u64
 
     let seq = std.bytes.of_str("\x1b]0;zuko-box\x07\x1b[1;32mHi\x1b[0m\x1b[6n")
-    let dirty = zuko_vt_feed(h, seq.view_of())
-    assert dirty == 1u32
+    assert zuko_vt_feed(h, seq.view_of()) == 1u32
 
     let hdr: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
     assert zuko_vt_header(h, mut hdr.items.slice_mut(0u64, 32u64)) == 32u32
-    assert read_u32_le(hdr.view_of(), 0u64) == 4u32
-    assert read_u32_le(hdr.view_of(), 4u64) == 10u32
-    assert read_u32_le(hdr.view_of(), 8u64) == 0u32
-    assert read_u32_le(hdr.view_of(), 12u64) == 2u32
+    assert std.bytes.load_u32_le(hdr.view_of(), 0u64) == 4u32 && std.bytes.load_u32_le(hdr.view_of(), 4u64) == 10u32
+    assert std.bytes.load_u32_le(hdr.view_of(), 8u64) == 0u32 && std.bytes.load_u32_le(hdr.view_of(), 12u64) == 2u32
 
     let cells: Vec<u8> = Vec.filled<u8>(4u64 * 10u64 * 16u64, 0u8)
-    let written = zuko_vt_render_cells(h, mut cells.items.slice_mut(0u64, cells.len()))
-    assert written == 640u32
+    assert zuko_vt_render_cells(h, mut cells.items.slice_mut(0u64, cells.len())) == 640u32
     let ch_h: u32 = 'H'
     let ch_i: u32 = 'i'
-    assert read_u32_le(cells.view_of(), 0u64) == ch_h
-    assert read_u32_le(cells.view_of(), 16u64) == ch_i
-    // Green foreground + bold attr
-    assert (read_u32_le(cells.view_of(), 12u64) & vt.ATTR_BOLD.to_u32()) != 0u32
+    assert std.bytes.load_u32_le(cells.view_of(), 0u64) == ch_h && std.bytes.load_u32_le(cells.view_of(), 16u64) == ch_i
+    assert std.bytes.load_u32_le(cells.view_of(), 4u64) == 0xFF66_BB6Au32
+    assert (std.bytes.load_u32_le(cells.view_of(), 12u64) & vt.ATTR_BOLD.to_u32()) != 0u32
 
     let title_buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
     let tlen = zuko_vt_title(h, mut title_buf.items.slice_mut(0u64, 32u64))
-    assert tlen == 8u32
-    let title_str = std.text.from_utf8_slice(title_buf.view_of()[0u64..tlen.to_u64()])?
-    assert title_str == "zuko-box"
+    assert tlen == 8u32 && std.text.from_utf8_slice(title_buf.view_of()[0u64..tlen.to_u64()])? == "zuko-box"
 
     let rep_buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
-    let rlen = zuko_vt_take_replies(h, mut rep_buf.items.slice_mut(0u64, 32u64))
-    assert rlen > 0u32
+    assert zuko_vt_take_replies(h, mut rep_buf.items.slice_mut(0u64, 32u64)) > 0u32
 
     zuko_vt_free(h)
 }

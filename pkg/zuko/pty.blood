@@ -6,6 +6,10 @@ namespace zuko
 pub const OUTPUT_RING_CAP: u64 = 524_288u64 // 512 KiB rolling output history
 pub const REHYDRATE_SCROLLBACK_ROWS: u64 = 500u64
 
+priv fn norm_dims(cols: u16, rows: u16) -> (u16, u16) {
+    (if cols == 0u16 { 80u16 } else { cols }, if rows == 0u16 { 24u16 } else { rows })
+}
+
 /// Pure in-memory output ring buffer + `pkg/vt` mirror.
 pub struct OutputMirror {
     pub vt_term: vt.Terminal,
@@ -15,51 +19,36 @@ pub struct OutputMirror {
 }
 
 pub fn OutputMirror.new(rows: u16, cols: u16) -> OutputMirror {
-    let r = if rows == 0u16 { 24u64 } else { rows.to_u64() }
-    let c = if cols == 0u16 { 80u64 } else { cols.to_u64() }
-    OutputMirror {
-        vt_term: vt.Terminal.new(r, c),
-        ring: Vec.new(),
-        stream_offset: 0u64,
-        pending_replies: std.bytes.Bytes.new(),
-    }
+    let (c, r) = norm_dims(cols, rows)
+    OutputMirror { vt_term: vt.Terminal.new(r.to_u64(), c.to_u64()), ring: [], stream_offset: 0u64, pending_replies: std.bytes.Bytes.new() }
 }
 
-/// Feeds PTY bytes into the 512 KiB ring buffer and `vt.Terminal` mirror, collecting any
-/// VT query replies (DSR/DA1) into `pending_replies` so the host answers once centrally.
+/// Feeds PTY bytes into the 512 KiB ring buffer and `vt.Terminal` mirror, collecting VT query replies.
 pub fn OutputMirror.record(mut m: OutputMirror, data: [u8]) {
     if data.len == 0u64 { return }
     m.stream_offset += data.len
     if data.len >= OUTPUT_RING_CAP {
-        m.ring.clear()
-        let start = data.len - OUTPUT_RING_CAP
-        for i in start..data.len { m.ring.push(data[i]) }
+        m.ring = std.slice.to_vec(data[(data.len - OUTPUT_RING_CAP)..data.len])
     } else {
-        let total = m.ring.len() + data.len
-        if total > OUTPUT_RING_CAP {
-            let kept = m.ring.slice(total - OUTPUT_RING_CAP, m.ring.len())
-            m.ring = move kept
+        if m.ring.len() + data.len > OUTPUT_RING_CAP {
+            m.ring.drop_front(m.ring.len() + data.len - OUTPUT_RING_CAP)
         }
-        for i in 0u64..data.len { m.ring.push(data[i]) }
+        m.ring.push_bytes(data)
     }
     m.vt_term.feed(data)
-    let events: Vec<vt.Event> = Vec.new()
+    let events: Vec<vt.Event> = []
     m.vt_term.drain_events(mut events)
-    for i in 0u64..events.len() {
-        if events[i] is vt.Event.Reply(rep) {
-            m.pending_replies.push_bytes(rep.view_of())
-        }
+    for ev in events {
+        if ev is vt.Event.Reply(rep) { m.pending_replies.push_bytes(rep.view_of()) }
     }
 }
 
 pub fn OutputMirror.resize(mut m: OutputMirror, rows: u16, cols: u16) {
-    let r = if rows == 0u16 { 24u64 } else { rows.to_u64() }
-    let c = if cols == 0u16 { 80u64 } else { cols.to_u64() }
-    m.vt_term.resize(r, c)
+    let (c, r) = norm_dims(cols, rows)
+    m.vt_term.resize(r.to_u64(), c.to_u64())
 }
 
-/// Returns missed bytes when `from_offset > 0` and covered by the ring buffer; `.None` when
-/// full VT rehydration is required.
+/// Returns missed bytes when `from_offset > 0` and covered by the ring buffer; `.None` when full rehydration is required.
 pub fn OutputMirror.resume_delta(m: OutputMirror, from_offset: u64) -> Option<Vec<u8>> {
     if from_offset == 0u64 || from_offset > m.stream_offset { return .None }
     let gap = m.stream_offset - from_offset
@@ -70,11 +59,7 @@ pub fn OutputMirror.resume_delta(m: OutputMirror, from_offset: u64) -> Option<Ve
 
 /// Builds a replayable VT escape-sequence snapshot for instant reconnect rehydration.
 pub fn OutputMirror.rehydrate_vt(m: OutputMirror) -> Vec<u8> {
-    let formatted = m.vt_term.format_vt(REHYDRATE_SCROLLBACK_ROWS)
-    let out = std.bytes.Bytes.with_capacity(formatted.len() + 16u64)
-    out.push_str("\x1b[0m\x1b[2J\x1b[H")
-    out.push_str(formatted)
-    std.bytes.Bytes.into_vec(move out)
+    let out: Vec<u8> = []; out.push_str("\x1b[0m\x1b[2J\x1b[H"); out.push_str(m.vt_term.format_vt(REHYDRATE_SCROLLBACK_ROWS)); out
 }
 
 /// Captures plain-text screen + up to `max_scrollback` scrollback lines for `zuko capture`.
@@ -83,7 +68,6 @@ pub fn OutputMirror.capture_plain(m: OutputMirror, max_scrollback: u64) -> str {
 }
 
 /// One active (attached or detached) PTY shell session keyed by client `SessionToken`.
-/// Supports multiple concurrent viewers with one explicit `owner_client_id` for resize/input.
 pub linear struct PtySession {
     pub token_hex: str,
     pub pty_handle: pty.Pty,
@@ -102,59 +86,26 @@ pub fn close_pty_session(move s: PtySession) needs { pty.PtySys, std.os.Libc } {
 }
 
 pub fn spawn_pty_session(
-    token_hex: str,
-    shell: str,
-    shell_args: Vec<str>,
-    cwd: str,
-    cols: u16,
-    rows: u16,
-    pixel_width: u16,
-    pixel_height: u16,
-    owner_client_id: u64,
-) -> PtySession
-    needs { pty.PtySys }
-    fails { ZukoError } {
-    let env_overlay: Vec<(str, str)> = [
-        ("TERM", "xterm-256color"),
-        ("COLORTERM", "truecolor"),
-        ("ZUKO_SESSION", "1"),
-    ]
-    let c: u16 = if cols == 0u16 { 80u16 } else { cols }
-    let r: u16 = if rows == 0u16 { 24u16 } else { rows }
-    let ws = pty.WinSize { rows: r, cols: c, xpixel: pixel_width, ypixel: pixel_height }
-    let spawn_args: Vec<str> = if shell_args.is_empty() {
-        []
-    } else {
-        ["-c", std.text.join(shell_args, " ")]
-    }
+    token_hex: str, shell: str, shell_args: Vec<str>, cwd: str,
+    cols: u16, rows: u16, pixel_width: u16, pixel_height: u16, owner_client_id: u64,
+) -> PtySession needs { pty.PtySys } fails { ZukoError } {
+    let (c, r) = norm_dims(cols, rows)
+    let spawn_args: Vec<str> = if shell_args.is_empty() { [] } else { ["-c", std.text.join(shell_args, " ")] }
     let opts = pty.SpawnOptions {
         cwd: cwd.clone(),
-        env: pty.EnvPolicy.Overlay { set: env_overlay, unset: [] },
-        size: ws,
+        env: pty.EnvPolicy.Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("ZUKO_SESSION", "1")], unset: [] },
+        size: pty.WinSize { rows: r, cols: c, xpixel: pixel_width, ypixel: pixel_height },
     }
     let handle = pty.Pty.spawn(shell, spawn_args.view_of(), opts) catch {
         e => fail ZukoError.Pty { msg: "pty spawn failed: ${e.kind.message()}" },
     }
-    let viewers: Vec<u64> = Vec.new()
-    if owner_client_id != 0u64 { viewers.push(owner_client_id) }
-    PtySession {
-        token_hex: token_hex.clone(),
-        pty_handle: move handle,
-        mirror: OutputMirror.new(r, c),
-        cols: c,
-        rows: r,
-        owner_client_id,
-        viewer_ids: move viewers,
-        detached_at_secs: 0u64,
-        exited: false,
-    }
+    let viewers: Vec<u64> = if owner_client_id != 0u64 { [owner_client_id] } else { [] }
+    PtySession { token_hex: token_hex.clone(), pty_handle: move handle, mirror: OutputMirror.new(r, c), cols: c, rows: r, owner_client_id, viewer_ids: move viewers, detached_at_secs: 0u64, exited: false }
 }
 
 pub fn add_viewer(mut sess: PtySession, cid: u64) {
     if cid == 0u64 { return }
-    for i in 0u64..sess.viewer_ids.len() {
-        if sess.viewer_ids[i] == cid { return }
-    }
+    for id in sess.viewer_ids { if id == cid { return } }
     sess.viewer_ids.push(cid)
     sess.detached_at_secs = 0u64
 }
@@ -162,17 +113,15 @@ pub fn add_viewer(mut sess: PtySession, cid: u64) {
 /// Removes `cid` from `sess.viewer_ids`; promotes a remaining viewer or starts detached lease.
 pub fn remove_viewer(mut sess: PtySession, cid: u64, now_s: u64) -> Option<u64> {
     sess.viewer_ids.retain { id => id != cid }
-    if sess.owner_client_id == cid {
-        if sess.viewer_ids.is_empty() {
-            sess.owner_client_id = 0u64
-            sess.detached_at_secs = now_s
-            return .None
-        }
-        let next_owner = sess.viewer_ids[0u64]
-        sess.owner_client_id = next_owner
-        return .Some(next_owner)
+    if sess.viewer_ids.is_empty() {
+        if sess.owner_client_id == cid { sess.owner_client_id = 0u64 }
+        sess.detached_at_secs = now_s
+        return .None
     }
-    if sess.viewer_ids.is_empty() { sess.detached_at_secs = now_s }
+    if sess.owner_client_id == cid {
+        sess.owner_client_id = sess.viewer_ids[0u64]
+        return .Some(sess.owner_client_id)
+    }
     .None
 }
 
@@ -180,16 +129,14 @@ pub fn record_pty_output(mut sess: PtySession, data: [u8]) needs { pty.PtySys, s
     sess.mirror.record(data)
     if !sess.mirror.pending_replies.is_empty() {
         match try pty.Pty.write_all(mut sess.pty_handle, sess.mirror.pending_replies.view_of()) {
-            .Ok(()) => sess.mirror.pending_replies.clear(),
             .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
-            .Err(_) => sess.mirror.pending_replies.clear(),
+            _ => sess.mirror.pending_replies.clear(),
         }
     }
 }
 
 pub fn resize_session(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
-    let c = if cols == 0u16 { 80u16 } else { cols }
-    let r = if rows == 0u16 { 24u16 } else { rows }
+    let (c, r) = norm_dims(cols, rows)
     if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
         sess.mirror.resize(r, c)
         sess.cols = c
@@ -198,14 +145,9 @@ pub fn resize_session(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_
 }
 
 pub fn redraw_nudge(mut sess: PtySession, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { pty.PtySys } {
-    let c = if cols == 0u16 { 80u16 } else { cols }
-    let r = if rows == 0u16 { 24u16 } else { rows }
+    let (c, r) = norm_dims(cols, rows)
     let nudge_c = if c > 1u16 { c - 1u16 } else { 2u16 }
     if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: nudge_c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
-        if (try pty.Pty.resize(sess.pty_handle, pty.WinSize { rows: r, cols: c, xpixel: px_w, ypixel: px_h })) is .Ok(()) {
-            sess.mirror.resize(r, c)
-            sess.cols = c
-            sess.rows = r
-        }
+        resize_session(mut sess, c, r, px_w, px_h)
     }
 }

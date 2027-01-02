@@ -7,78 +7,36 @@ pub const ZUKO_PROTO_WEB: str = "zuko-web/1"
 pub const ZUKO_VERSION: str = "0.13.0"
 
 pub fn pu_me<T>(move r: Result<T, p2p_endpoint.EndpointErr>) -> T fails { ZukoError } {
-    match r {
-        .Ok(v) => v,
-        .Err(err) => fail ZukoError.Io { msg: "p2p: $err" },
-    }
+    match r { .Ok(v) => v, .Err(err) => fail ZukoError.Io { msg: "p2p: $err" } }
 }
 
 pub fn pu_hex32(s: str) -> [u8; 32] fails { ZukoError } {
     let v = std.enc.hex_decode_vec(s.trim()) catch { _ => fail ZukoError.InvalidArg { msg: "invalid 32-byte hex key" } }
     if v.len() != 32u64 { fail ZukoError.InvalidArg { msg: "expected 64 hex chars" } }
-    let out: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 { out[i] = v[i] }
-    out
+    read_arr32(v.view_of(), 0u64)
 }
 
-pub fn pu_arr32(v: [u8]) -> [u8; 32] {
-    let out: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 { if i < v.len() { out[i] = v[i] } }
-    out
+priv fn rand_vec(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ZukoError } {
+    let v = std.sys.Random.bytes(n) catch { _ => fail ZukoError.Io { msg: "random failed" } }
+    if v.len() != n { fail ZukoError.Io { msg: "short random read" } }
+    v
 }
-
-pub fn pu_rand16() -> [u8; 16] needs { std.sys.Random } fails { ZukoError } {
-    let v = std.sys.Random.bytes(16u64) catch { _ => fail ZukoError.Io { msg: "random failed" } }
-    let out: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 { if i < v.len() { out[i] = v[i] } }
-    out
-}
-
-pub fn pu_rand32() -> [u8; 32] needs { std.sys.Random } fails { ZukoError } {
-    let v = std.sys.Random.bytes(32u64) catch { _ => fail ZukoError.Io { msg: "random failed" } }
-    pu_arr32(v)
-}
-
+pub fn pu_rand16() -> [u8; 16] needs { std.sys.Random } fails { ZukoError } { read_16(rand_vec(16u64)?.view_of(), 0u64) }
+pub fn pu_rand32() -> [u8; 32] needs { std.sys.Random } fails { ZukoError } { read_arr32(rand_vec(32u64)?.view_of(), 0u64) }
 pub fn pu_rand64() -> [u8; 64] needs { std.sys.Random } fails { ZukoError } {
-    let v = std.sys.Random.bytes(64u64) catch { _ => fail ZukoError.Io { msg: "random failed" } }
-    let out: [u8; 64] = [0u8; 64]
-    for i in 0u64..64u64 { if i < v.len() { out[i] = v[i] } }
-    out
+    let v = rand_vec(64u64)?; let out: [u8; 64] = [0u8; 64]; for i in 0u64..64u64 { out[i] = v[i] }; out
 }
 
-pub fn pu_mono_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000u64
-}
+pub fn pu_mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000u64 }
 
 pub fn pu_raw_ep_seed(host_seed: [u8; 32]) -> [u8; 32] {
-    let b = std.bytes.Bytes.new()
-    b.push_str("zuko-raw-ep-v1")
-    for i in 0u64..32u64 { b.push_byte(host_seed[i]) }
-    std.crypto.sha256(b.view_of())
+    let b: Vec<u8> = []; b.push_str("zuko-raw-ep-v1"); b.push_bytes(host_seed); std.crypto.sha256(b.view_of())
 }
 
-pub fn pu_strip_turn_prefix(s: str) -> str {
-    let t = s.trim()
-    if t.starts_with("turn:") { return t[5u64..t.len()].clone() }
-    t.clone()
-}
-
-pub fn pu_build_ep_cfg(
-    seed: [u8; 32],
-    raw: bool,
-    relay_url: str,
-    local_only: bool,
-    manual_auth: bool,
-    turn_url: str,
-    turn_user: str,
-    turn_pass: str,
-) -> p2p_endpoint.EndpointConfig {
+priv fn pu_build_ep_cfg(seed: [u8; 32], raw: bool, relay_url: str, local_only: bool, manual_auth: bool, turn_url: str, turn_user: str, turn_pass: str) -> p2p_endpoint.EndpointConfig {
     let cfg = p2p_endpoint.me_config(seed)
-    cfg.raw_datachannel = raw
-    cfg.manual_authorize = manual_auth
-    cfg.max_conns = 64u64
-    cfg.conn.idle_timeout_ms = 600_000u64
-    cfg.conn.drain_timeout_ms = 3_000u64
+    cfg.raw_datachannel = raw; cfg.manual_authorize = manual_auth
+    cfg.max_conns = 64u64; cfg.conn.idle_timeout_ms = 600_000u64; cfg.conn.drain_timeout_ms = 3_000u64
     if local_only || relay_url.is_empty() {
         cfg.relay_urls = []
         if turn_url.is_empty() { cfg.stun = .Disabled }
@@ -86,51 +44,27 @@ pub fn pu_build_ep_cfg(
         cfg.relay_urls = [relay_url.clone()]
     }
     if !turn_url.is_empty() {
-        cfg.turn = .Some(p2p_endpoint.TurnConfig {
-            server: pu_strip_turn_prefix(turn_url),
-            username: turn_user.clone(),
-            password: turn_pass.clone(),
-        })
+        let t = turn_url.trim()
+        let srv = if t.starts_with("turn:") { t[5u64..t.len()].clone() } else { t.clone() }
+        cfg.turn = .Some(p2p_endpoint.TurnConfig { server: srv, username: turn_user.clone(), password: turn_pass.clone() })
     }
     cfg
 }
 
-pub fn pu_resolve_bin(cand: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let trimmed = cand.trim()
-    if trimmed.is_empty() { return .None }
-    if trimmed.starts_with("/") {
-        let ok = std.sys.Fs.exists(trimmed) catch { std.sys.IoError { .. } => false }
-        return if ok { .Some(trimmed.clone()) } else { .None }
-    }
-    if std.sys.Env.var("PATH") is .Some(path_env) {
-        let dirs = path_env.split(":")
-        for i in 0u64..dirs.len() {
-            if !dirs[i].is_empty() {
-                let full = std.path.join(dirs[i], trimmed)
-                let ok = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
-                if ok { return .Some(full) }
-            }
-        }
-    }
-    .None
-}
-
 pub fn pu_default_shell() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("SHELL") is .Some(sh) && !sh.is_empty() {
-        if pu_resolve_bin(sh) is .Some(p) { return p }
+    let cands: Vec<str> = []
+    if std.sys.Env.var("SHELL") is .Some(sh) && !sh.trim().is_empty() { cands.push(sh.trim().clone()) }
+    cands.push("bash"); cands.push("sh")
+    for c in cands {
+        if c.starts_with("/") { if fs_exists(c) { return c.clone() } }
+        else if svc_which(c) is .Some(p) { return p }
     }
-    if pu_resolve_bin("bash") is .Some(p) { return p }
-    if pu_resolve_bin("sh") is .Some(p) { return p }
     "/bin/sh"
 }
 
 pub fn pu_default_client_name() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HOSTNAME") is .Some(h) && !h.is_empty() {
-        return sanitize_name(h, "client")
-    }
-    if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() {
-        return sanitize_name(u, "client")
-    }
+    if std.sys.Env.var("HOSTNAME") is .Some(h) && !h.is_empty() { return sanitize_name(h, "client") }
+    if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() { return sanitize_name(u, "client") }
     "client"
 }
 
@@ -138,54 +72,30 @@ pub fn pu_default_client_name() -> str needs { std.sys.Env } {
 pub fn pu_canonical_pair_token(input: str) -> str fails { ZukoError } {
     let t = input.trim()
     if t.is_empty() { fail ZukoError.InvalidArg { msg: "empty pairing code" } }
-    let marker = "#pair="
-    let mi: Option<u64> = (try t.find(marker)).ok()
-    if mi is .Some(idx) {
-        let sub = t[(idx + marker.len())..t.len()]
-        let tok = p2p_pair.mp_parse_token(sub) catch { _ => fail ZukoError.InvalidArg { msg: "invalid pairing code" } }
-        return p2p_pair.mp_encode_token(tok)
+    let (sub, msg) = match (try t.find("#pair=")).ok() {
+        .Some(idx) => (t[(idx + 6u64)..t.len()].clone(), "invalid pairing code"),
+        .None => (t.clone(), "invalid pairing code or URL (expected 22-char code)"),
     }
-    let raw = p2p_pair.mp_parse_token(t) catch { _ => fail ZukoError.InvalidArg { msg: "invalid pairing code or URL (expected 22-char code)" } }
-    p2p_pair.mp_encode_token(raw)
+    p2p_pair.mp_encode_token(p2p_pair.mp_parse_token(sub) catch { _ => fail ZukoError.InvalidArg { msg } })
 }
 
 /// Connects to local host loopback control socket and runs one command, returning reply text.
-pub fn pu_control_request(cmd_line: str) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env }
-    fails { ZukoError } {
-    let ci = match read_control(control_path()) {
-        .Some(c) => c,
-        .None => fail ZukoError.Io { msg: "no running local zuko host (start `zuko host` first)" },
-    }
-    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ci.port }
-    let fd = std.sys.Net.connect(addr, .None) catch {
+pub fn pu_control_request(cmd_line: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { ZukoError } {
+    let .Some(ci) = read_control(control_path()) else { fail ZukoError.Io { msg: "no running local zuko host (start `zuko host` first)" } }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ci.port }, .None) catch {
         _ => fail ZukoError.Io { msg: "local zuko host control socket unreachable" },
     }
-    match try std.sys.Net.set_nonblocking(fd, true) { .Ok(_) => (), .Err(_) => () }
-    let req = std.bytes.of_str("${ci.token_hex}\t${cmd_line}\n")
-    let tx = std.bytes.Bytes.new()
-    tx.push_bytes(req.view_of())
+    set_nb(fd)
+    let tx = std.bytes.Bytes.new(); tx.push_str("${ci.token_hex}\t${cmd_line}\n")
     let rx = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + 15_000_000_000u64
     let sent: u64 = 0u64
     let done = false
     while !done && std.sys.Clock.now() < deadline {
-        if sent < tx.len() {
-            match try std.sys.Net.send_from(fd, tx, sent) {
-                .Ok(n) => { sent += n },
-                .Err(_) => (),
-            }
-        }
+        if sent < tx.len() { if (try std.sys.Net.send_from(fd, tx, sent)) is .Ok(n) { sent += n } }
         let chunk = std.bytes.Bytes.new()
-        match try std.sys.Net.recv_upto(fd, mut chunk, 16_384u64) {
-            .Ok(n) => {
-                if n > 0u64 {
-                    rx.push_bytes(chunk.view_of())
-                } else {
-                    done = true
-                }
-            },
-            .Err(_) => (),
+        if (try std.sys.Net.recv_upto(fd, mut chunk, 16_384u64)) is .Ok(n) {
+            if n > 0u64 { rx.push_bytes(chunk.view_of()) } else { done = true }
         }
         if !done { std.sys.Clock.sleep(std.time.millis(5)) }
     }
