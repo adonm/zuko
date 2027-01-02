@@ -36,7 +36,7 @@ priv struct Gate { lockout_until_ms: u64, fails: u64, next_viewer_id: u64, pair_
 @derive(Copy)
 priv struct PendingPub { seed: [u8; 32], seq: u64 }
 
-priv fn close_channel(move ch: Channel) needs { std.sys.Process } {
+priv fn close_channel(move ch: Channel) needs { std.sys.Process, GamepadSys } {
     let Channel { desk, .. } = move ch
     if move desk is .Some(ds) { close_desktop_session(move ds) }
 }
@@ -221,7 +221,7 @@ priv fn ensure_and_settle(thex: str, cfg: HostCfg, mut sessions: Vec<PtySession>
 }
 
 priv fn handle_channel_msg(mut ch: Channel, msg: [u8], cfg: HostCfg, mut sessions: Vec<PtySession>, mut demote: Vec<u64>)
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if ch.kind == 0u8 {
         let ok = msg.len >= 2u64 && msg[0u64] == STREAM_HELLO_TAG && (msg[1u64] == STREAM_KIND_TERM || msg[1u64] == STREAM_KIND_RPC || (msg[1u64] == STREAM_KIND_DESKTOP && !cfg.opts.no_desktop))
         if ok { ch.kind = msg[1u64] } else { ch.close_after_tx = true }
@@ -307,7 +307,7 @@ priv fn handle_channel_msg(mut ch: Channel, msg: [u8], cfg: HostCfg, mut session
 }
 
 priv fn drain_channel_rx(mut ch: Channel, mut ep: p2p_endpoint.Endpoint, cfg: HostCfg, mut sessions: Vec<PtySession>, mut demote: Vec<u64>)
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let got: Vec<Vec<u8>> = []
     for _n in 0u64..64u64 {
         match p2p_endpoint.me_try_recv(mut ep, ch.conn_id, ch.stream_id) {
@@ -483,7 +483,7 @@ priv fn retry_pending_pub(mut ep_raw: p2p_endpoint.Endpoint, mut pending_pub: Ve
 // --- Reactor loop & entry ---
 
 priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoint.Endpoint, cfg: HostCfg, host_pub_hex: str)
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Signals } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Signals } {
     let listen_opts = std.sys.ListenOptions {}
     let .Ok(ctrl_lfd) = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), listen_opts) else { std.sys.Stdio.eprintln("error: failed to bind loopback control socket"); return }
     set_nb(ctrl_lfd)
@@ -643,7 +643,7 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
 }
 
 pub fn run_host(opts: HostLaunchOptions) -> ()
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, crypto.Crypto, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     let host_seed = load_or_create_key(identity_path())?; let host_pub = std.crypto.ed25519_public(host_seed); let host_pub_hex = std.enc.hex_str(host_pub)
     let relay = if opts.local_only { "" } else if !opts.relay_url.is_empty() { opts.relay_url.trim().clone() } else { DEFAULT_RELAY_URL.clone() }
     let cfg = HostCfg {

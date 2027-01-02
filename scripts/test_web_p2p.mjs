@@ -188,9 +188,12 @@ await test('decodeTilePayloadToOps rejects truncated/unknown payloads', async ()
 });
 
 console.log('== desktop input (viewport, zoom/pan, acceleration, gestures) ==');
+import { encodeDesktopGamepad, DTAG_GAMEPAD } from '../web/p2p_client.js';
 import {
   computeDesktopViewport, screenToNorm, normToScreen, zoomAroundPoint,
   autoPanForCursor, accelerateTrackpadDelta, WheelAccumulator, TouchGestureController,
+  GP_BITS, NEUTRAL_GAMEPAD_STATE, computeStickAxes, computeDpadMask,
+  readPhysicalGamepadState, gamepadStatesEqual, VirtualGamepadController,
 } from '../web/desktop_input.js';
 
 await test('computeDesktopViewport aspect-fits, zooms, and clamps pan cleanly', async () => {
@@ -319,6 +322,73 @@ await test('TouchGestureController handles trackpad tap, double-tap-drag, 2-fing
   ctrl.pointerMove(10, 230, 355, 6020);
   ctrl.pointerUp(10, 230, 355, 6050);
   assert.deepEqual(evs, [['pan', 30, 5]]);
+});
+
+
+await test('virtual gamepad wire encoding, sticks, d-pad, multitouch and physical merge', async () => {
+  const pkt = encodeDesktopGamepad(true, {
+    buttons: GP_BITS.A | GP_BITS.RB | GP_BITS.LEFT,
+    lx: -12345, ly: 23456, rx: 32767, ry: -32768, lt: 64, rt: 255,
+  });
+  assert.equal(pkt.byteLength, 14);
+  assert.equal(pkt[0], DTAG_GAMEPAD);
+  assert.equal(pkt[1], 1);
+  const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  assert.equal(dv.getUint16(2), GP_BITS.A | GP_BITS.RB | GP_BITS.LEFT);
+  assert.equal(dv.getInt16(4), -12345);
+  assert.equal(dv.getInt16(6), 23456);
+  assert.equal(dv.getInt16(8), 32767);
+  assert.equal(dv.getInt16(10), -32768);
+  assert.equal(pkt[12], 64);
+  assert.equal(pkt[13], 255);
+
+  const off = encodeDesktopGamepad(false, NEUTRAL_GAMEPAD_STATE);
+  assert.equal(off[0], DTAG_GAMEPAD);
+  assert.equal(off[1], 0);
+  assert.equal(new DataView(off.buffer).getUint16(2), 0);
+
+  const dead = computeStickAxes(2, 2, 40, 0.1);
+  assert.equal(dead.ix, 0);
+  assert.equal(dead.iy, 0);
+  const fullRight = computeStickAxes(100, 0, 40, 0.1);
+  assert.equal(fullRight.ix, 32767);
+  assert.equal(fullRight.iy, 0);
+  assert.equal(fullRight.knobX, 40);
+
+  assert.equal(computeDpadMask(-30, -30, 40), GP_BITS.LEFT | GP_BITS.UP);
+  assert.equal(computeDpadMask(0, 0, 40), 0);
+
+  const ctrl = new VirtualGamepadController();
+  ctrl.setPointerBits(1, GP_BITS.A);
+  ctrl.setPointerTrigger(2, 'rt');
+  ctrl.setStickPointer(3, 'left', -16000, 8000);
+  const snap1 = ctrl.snapshot();
+  assert.equal(snap1.buttons, GP_BITS.A);
+  assert.equal(snap1.rt, 255);
+  assert.equal(snap1.lx, -16000);
+
+  const phys = readPhysicalGamepadState([{
+    connected: true,
+    buttons: Array.from({ length: 17 }, (_, i) => ({
+      pressed: i === 1 || i === 12,
+      value: i === 6 ? 0.5 : (i === 1 || i === 12 ? 1 : 0),
+    })),
+    axes: [0, 0, 1, -1],
+  }]);
+  assert.equal(phys.count, 1);
+  const merged = ctrl.snapshot(phys.state);
+  assert.equal(merged.buttons, GP_BITS.A | GP_BITS.B | GP_BITS.UP);
+  assert.equal(merged.lt, 128);
+  assert.equal(merged.rt, 255);
+  assert.equal(merged.lx, -16000);
+  assert.equal(merged.rx, 32767);
+  assert.equal(merged.ry, -32767);
+  assert.equal(gamepadStatesEqual(merged, { ...merged }), true);
+
+  const rel = ctrl.releasePointer(3);
+  assert.equal(rel.changed, true);
+  assert.equal(rel.releasedStick, 'left');
+  assert.equal(ctrl.snapshot().lx, 0);
 });
 
 console.log(`\nPASS: ${passed} tests (golden crypto vectors + vendor smoke + tiles + desktop input)`);

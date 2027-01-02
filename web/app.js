@@ -2,7 +2,7 @@ import { loadBloodVt } from './vt_wasm.js';
 import {
   TerminalConnection, DesktopConnection, pairWithInput, listSavedHosts, getHostByName,
   removeHost, touchHost, sanitizePasteText, keyToX11Keysym, encodeTakeover, encodeResize,
-  encodePointerMove, encodePointerBtn, encodePointerScroll, encodeDesktopKey, encodeKeyframeRequest,
+  encodePointerMove, encodePointerBtn, encodePointerScroll, encodeDesktopKey, encodeKeyframeRequest, encodeDesktopGamepad,
   TAG_DATA, TAG_RESUMED, TAG_OWNERSHIP, TAG_DATA_CHUNK, TAG_ERROR, RESUME_MODE_REHYDRATE,
   getTurnConfig, setTurnConfig, textEnc, textDec,
 } from './p2p_client.js';
@@ -11,6 +11,8 @@ import {
   MIN_ZOOM, MAX_ZOOM, ZOOM_STEP, clampNorm, MODIFIER_KEYSYMS, DESKTOP_SHORTCUTS,
   resolveDesktopKeysym, computeDesktopViewport, screenToNorm, normToScreen,
   zoomAroundPoint, autoPanForCursor, WheelAccumulator, TouchGestureController,
+  GP_BITS, NEUTRAL_GAMEPAD_STATE, computeStickAxes, computeDpadMask,
+  readPhysicalGamepadState, gamepadStatesEqual, VirtualGamepadController,
 } from './desktop_input.js';
 
 const $ = (id) => document.getElementById(id);
@@ -39,7 +41,7 @@ const DOM_IDS = {
   appEl: 'app', canvas: 'term-canvas', stage: 'terminal-stage', deskView: 'desktop-view',
   deskVideoWrap: 'desktop-video-wrap', deskCanvas: 'desktop-canvas', deskCursorEl: 'desk-cursor',
   deskRippleEl: 'desk-ripple', deskHintEl: 'desk-hint', deskHud: 'desktop-hud',
-  gamepadPanel: 'gamepad-panel', extraKeysEl: 'extra-keys', deskKeysEl: 'desktop-keys',
+  gamepadPanel: 'gamepad-panel', gpStatusBadge: 'gp-status-badge', gpKnobLeft: 'gp-knob-left', gpKnobRight: 'gp-knob-right', extraKeysEl: 'extra-keys', deskKeysEl: 'desktop-keys',
   deskKbdStrip: 'desk-kbd-strip', deskKeysPop: 'desk-keys-pop', deskMorePop: 'desk-more-pop',
   btnDeskMode: 'btn-desk-mode', iconModeTrackpad: 'icon-mode-trackpad', iconModeTouch: 'icon-mode-touch',
   labelDeskMode: 'label-desk-mode', btnDeskRclick: 'btn-desk-rclick', btnDeskKbd: 'btn-desk-kbd',
@@ -73,7 +75,7 @@ class ZukoWebApp {
       deskGamepadOpen: false, deskDragLock: false, deskNextRight: false, deskZen: false,
       deskMods: { ctrl: false, alt: false, shift: false, super: false },
       heldDeskKeys: new Map(), heldMouseButtons: new Set(),
-      gpRepeatTimers: new Map(), deskRippleTimer: null, deskHintTimer: null, deskHintShown: false,
+      gpCtrl: new VirtualGamepadController(), gpActiveSent: false, gpLastSent: null, gpRaf: 0, gpQamTimers: [], gpHostState: 'idle', gpPhysCount: 0, deskRippleTimer: null, deskHintTimer: null, deskHintShown: false,
       lastBackspaceKeydownAt: 0,
       wheelAcc: new WheelAccumulator(40),
     });
@@ -439,10 +441,120 @@ class ZukoWebApp {
     }
   }
 
+  updateGamepadBadge() {
+    if (!this.gpStatusBadge) return;
+    const phys = this.gpPhysCount > 0 ? ` + ${this.gpPhysCount} HW` : '';
+    if (this.gpHostState === 'uinput') {
+      this.gpStatusBadge.dataset.state = 'uinput';
+      this.gpStatusBadge.textContent = `Virtual Pad${phys}`;
+    } else if (this.gpHostState === 'fallback') {
+      this.gpStatusBadge.dataset.state = 'fallback';
+      this.gpStatusBadge.textContent = `Pad · Keys${phys}`;
+    } else {
+      this.gpStatusBadge.dataset.state = 'idle';
+      this.gpStatusBadge.textContent = `Virtual Pad${phys}`;
+    }
+  }
+
+  setStickKnobVisual(side, x, y) {
+    const el = side === 'left' ? this.gpKnobLeft : this.gpKnobRight;
+    if (el) el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    const wrap = el?.closest('[data-gp-stick]');
+    if (wrap) wrap.dataset.active = String(x !== 0 || y !== 0);
+  }
+
+  clearQamTimers() {
+    for (const id of this.gpQamTimers) clearTimeout(id);
+    this.gpQamTimers.length = 0;
+  }
+
+  flushGamepadState(force = false) {
+    if (!this.desk) return;
+    if (!this.deskGamepadOpen) {
+      if (this.gpActiveSent) {
+        this.gpActiveSent = false;
+        this.gpLastSent = null;
+        this.sendDesk(encodeDesktopGamepad(false, NEUTRAL_GAMEPAD_STATE));
+      }
+      return;
+    }
+    const phys = typeof navigator !== 'undefined' && navigator.getGamepads
+      ? readPhysicalGamepadState(navigator.getGamepads())
+      : { count: 0, state: NEUTRAL_GAMEPAD_STATE };
+    if (phys.count !== this.gpPhysCount) {
+      this.gpPhysCount = phys.count;
+      this.updateGamepadBadge();
+    }
+    const snap = this.gpCtrl.snapshot(phys.count > 0 ? phys.state : null);
+    if (!force && this.gpActiveSent && gamepadStatesEqual(snap, this.gpLastSent)) return;
+    this.gpActiveSent = true;
+    this.gpLastSent = snap;
+    this.sendDesk(encodeDesktopGamepad(true, snap));
+  }
+
+  startGamepadLoop() {
+    if (this.gpRaf) return;
+    const tick = () => {
+      if (!this.deskGamepadOpen || this.mode !== 'desktop') { this.gpRaf = 0; return; }
+      this.flushGamepadState(false);
+      this.gpRaf = requestAnimationFrame(tick);
+    };
+    this.gpRaf = requestAnimationFrame(tick);
+  }
+
+  stopGamepadLoop() {
+    if (this.gpRaf) { cancelAnimationFrame(this.gpRaf); this.gpRaf = 0; }
+  }
+
+  triggerSteamQam() {
+    this.clearQamTimers();
+    this.gpCtrl.setExtraBits(GP_BITS.GUIDE);
+    this.flushGamepadState(true);
+    this.gpQamTimers.push(setTimeout(() => {
+      this.gpCtrl.setExtraBits(GP_BITS.GUIDE | GP_BITS.A);
+      this.flushGamepadState(true);
+      this.gpQamTimers.push(setTimeout(() => {
+        this.gpCtrl.setExtraBits(GP_BITS.GUIDE);
+        this.flushGamepadState(true);
+        this.gpQamTimers.push(setTimeout(() => {
+          this.gpCtrl.setExtraBits(0);
+          this.flushGamepadState(true);
+        }, 40));
+      }, 80));
+    }, 40));
+  }
+
   setDesktopGamepad(open) {
-    this.deskGamepadOpen = Boolean(open);
+    const next = Boolean(open);
+    const changed = this.deskGamepadOpen !== next;
+    this.deskGamepadOpen = next;
     this.deskView.dataset.gamepad = String(this.deskGamepadOpen);
     this.gamepadPanel.hidden = !this.deskGamepadOpen;
+    if (next) {
+      if (changed) {
+        this.gpCtrl.reset();
+        this.setStickKnobVisual('left', 0, 0);
+        this.setStickKnobVisual('right', 0, 0);
+        this.gpHostState = 'idle';
+        this.updateGamepadBadge();
+      }
+      this.flushGamepadState(true);
+      this.startGamepadLoop();
+    } else {
+      this.clearQamTimers();
+      this.stopGamepadLoop();
+      this.gpCtrl.reset();
+      this.setStickKnobVisual('left', 0, 0);
+      this.setStickKnobVisual('right', 0, 0);
+      for (const e of this.gamepadPanel.querySelectorAll('[data-active="true"]')) e.dataset.active = 'false';
+      this.gpHostState = 'idle';
+      this.updateGamepadBadge();
+      if (this.gpActiveSent) {
+        this.gpActiveSent = false;
+        this.gpLastSent = null;
+        this.sendDesk(encodeDesktopGamepad(false, NEUTRAL_GAMEPAD_STATE));
+      }
+    }
     this.syncDesktopControlsUI();
   }
 
@@ -539,8 +651,12 @@ class ZukoWebApp {
 
   releaseAllDesktopInputs() {
     this.touchCtrl.reset();
-    for (const t of this.gpRepeatTimers.values()) { clearTimeout(t.d); clearInterval(t.iv); }
-    this.gpRepeatTimers.clear();
+    this.clearQamTimers();
+    this.gpCtrl.reset();
+    this.setStickKnobVisual('left', 0, 0);
+    this.setStickKnobVisual('right', 0, 0);
+    for (const e of this.gamepadPanel.querySelectorAll('[data-active="true"]')) e.dataset.active = 'false';
+    if (this.deskGamepadOpen && this.desk) this.flushGamepadState(true);
     if (this.deskDragLock) this.setDesktopDragLock(false);
     this.setDesktopNextRight(false);
     this.clearDesktopMods();
@@ -586,12 +702,19 @@ class ZukoWebApp {
         this.appEl.dataset.gamescope = String(isGs);
         this.deskView.dataset.gamescope = String(isGs);
         this.fitDesktopCanvas();
+        if (this.deskGamepadOpen) this.flushGamepadState(true);
         if (this.deskTouchActive && !this.deskHintShown) {
           this.deskHintShown = true;
           this.showDeskHint('Slide to move · Tap to click · 2-finger tap right-click · Pinch to zoom');
         }
       },
       onStatusMsg: (st) => {
+        if (st.code === 0 && st.msg && st.msg.startsWith('gamepad:')) {
+          const mode = st.msg.slice('gamepad:'.length);
+          this.gpHostState = mode === 'uinput' ? 'uinput' : mode === 'fallback' ? 'fallback' : 'idle';
+          this.updateGamepadBadge();
+          return;
+        }
         if (st.code !== 0) { if (this.mode === 'desktop') this.setStatus('error', 'desktop err'); this.deskHud.textContent = st.msg || 'desktop error'; }
         else if (st.msg) this.deskHud.textContent = st.msg;
       },
@@ -855,31 +978,106 @@ class ZukoWebApp {
     });
     this.canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); this.vt?.scroll(ev.deltaY < 0 ? 3 : -3); }, { passive: false });
 
-    // Gamepad overlay (Steam / Gamescope)
-    const stopRepeat = (id) => { const t = this.gpRepeatTimers.get(id); if (t) { clearTimeout(t.d); clearInterval(t.iv); this.gpRepeatTimers.delete(id); } };
+    // Virtual Gamepad overlay (multitouch uinput buttons, D-pad slide, dual analog sticks & triggers)
+    const gpActiveEls = new Map();
+    const gpDpadPointers = new Map();
+    const gpStickEls = new Map();
+    const syncDpadVisual = (grid, mask) => {
+      for (const el of grid.querySelectorAll('[data-gp-bit]')) {
+        const bit = GP_BITS[el.dataset.gpBit] || 0;
+        el.dataset.active = String((mask & bit) !== 0);
+      }
+    };
+    const updateStickFromEvent = (ev, stickEl) => {
+      const side = stickEl.dataset.gpStick;
+      const rect = stickEl.getBoundingClientRect();
+      const radius = Math.max(16, Math.min(rect.width, rect.height) * 0.36);
+      const res = computeStickAxes(ev.clientX - (rect.left + rect.width / 2), ev.clientY - (rect.top + rect.height / 2), radius);
+      this.setStickKnobVisual(side, res.knobX, res.knobY);
+      this.gpCtrl.setStickPointer(ev.pointerId, side, res.ix, res.iy);
+      this.flushGamepadState(false);
+    };
     this.gamepadPanel.addEventListener('pointerdown', (ev) => {
-      const btn = ev.target.closest('[data-gp-key], [data-gp-combo]');
+      const stickEl = ev.target.closest('[data-gp-stick]');
+      if (stickEl) {
+        ev.preventDefault();
+        try { stickEl.setPointerCapture(ev.pointerId); } catch {}
+        gpStickEls.set(ev.pointerId, stickEl);
+        updateStickFromEvent(ev, stickEl);
+        return;
+      }
+      const dpadGrid = ev.target.closest('[data-gp-dpad]');
+      const btn = ev.target.closest('[data-gp-bit], [data-gp-trigger], [data-gp-action]');
       if (!btn) return;
       ev.preventDefault();
       try { btn.setPointerCapture(ev.pointerId); } catch {}
-      btn.dataset.active = 'true';
-      if (btn.dataset.gpCombo) { this.sendDesktopCombo(DESKTOP_SHORTCUTS[btn.dataset.gpCombo] || []); return; }
-      const ks = resolveDesktopKeysym(btn.dataset.gpKey, keyToX11Keysym);
-      if (!ks) return;
-      this.sendDesktopTapKey(ks);
-      if (btn.classList.contains('gp-dpad')) {
-        stopRepeat(ev.pointerId);
-        const d = setTimeout(() => { const cur = this.gpRepeatTimers.get(ev.pointerId); if (cur) cur.iv = setInterval(() => this.sendDesktopTapKey(ks), 115); }, 280);
-        this.gpRepeatTimers.set(ev.pointerId, { d, iv: null });
+      if (btn.dataset.gpAction === 'qam') {
+        btn.dataset.active = 'true';
+        gpActiveEls.set(ev.pointerId, btn);
+        this.triggerSteamQam();
+        return;
+      }
+      if (btn.dataset.gpTrigger) {
+        btn.dataset.active = 'true';
+        gpActiveEls.set(ev.pointerId, btn);
+        this.gpCtrl.setPointerTrigger(ev.pointerId, btn.dataset.gpTrigger);
+        this.flushGamepadState(true);
+        return;
+      }
+      const bit = GP_BITS[btn.dataset.gpBit] || 0;
+      if (!bit) return;
+      if (dpadGrid) {
+        gpDpadPointers.set(ev.pointerId, dpadGrid);
+        this.gpCtrl.setPointerBits(ev.pointerId, bit);
+        syncDpadVisual(dpadGrid, bit);
+        this.flushGamepadState(true);
+      } else {
+        btn.dataset.active = 'true';
+        gpActiveEls.set(ev.pointerId, btn);
+        this.gpCtrl.setPointerBits(ev.pointerId, bit);
+        this.flushGamepadState(true);
+      }
+    });
+    this.gamepadPanel.addEventListener('pointermove', (ev) => {
+      const stickEl = gpStickEls.get(ev.pointerId);
+      if (stickEl) {
+        ev.preventDefault();
+        updateStickFromEvent(ev, stickEl);
+        return;
+      }
+      const dpadGrid = gpDpadPointers.get(ev.pointerId);
+      if (dpadGrid) {
+        ev.preventDefault();
+        const rect = dpadGrid.getBoundingClientRect();
+        const radius = Math.max(24, Math.min(rect.width, rect.height) * 0.5);
+        const mask = computeDpadMask(ev.clientX - (rect.left + rect.width / 2), ev.clientY - (rect.top + rect.height / 2), radius);
+        this.gpCtrl.setPointerBits(ev.pointerId, mask);
+        syncDpadVisual(dpadGrid, mask);
+        this.flushGamepadState(false);
       }
     });
     this.gamepadPanel.addEventListener('click', (ev) => {
       const act = ev.target.closest('[data-dact]')?.dataset.dact;
       if (act) this.handleDesktopAction(act);
     });
-    const endGp = (ev) => { stopRepeat(ev.pointerId); for (const e of this.gamepadPanel.querySelectorAll('[data-active="true"]')) e.dataset.active = 'false'; };
+    const endGp = (ev) => {
+      const el = gpActiveEls.get(ev.pointerId);
+      if (el) { el.dataset.active = 'false'; gpActiveEls.delete(ev.pointerId); }
+      const dpadGrid = gpDpadPointers.get(ev.pointerId);
+      if (dpadGrid) { gpDpadPointers.delete(ev.pointerId); syncDpadVisual(dpadGrid, 0); }
+      gpStickEls.delete(ev.pointerId);
+      const { changed, releasedStick } = this.gpCtrl.releasePointer(ev.pointerId);
+      if (releasedStick) this.setStickKnobVisual(releasedStick, 0, 0);
+      if (changed) this.flushGamepadState(true);
+    };
     this.gamepadPanel.addEventListener('pointerup', endGp);
     this.gamepadPanel.addEventListener('pointercancel', endGp);
+    window.addEventListener('gamepadconnected', () => {
+      if (this.mode === 'desktop' && this.deskGamepadOpen) this.flushGamepadState(true);
+    });
+    window.addEventListener('gamepaddisconnected', () => {
+      if (this.mode === 'desktop' && this.deskGamepadOpen) this.flushGamepadState(true);
+    });
 
     // Desktop canvas: unified touch gesture controller + direct 1:1 mouse/stylus + tracked physical keyboard
     const mouseBtn = (b) => (b === 2 ? 2 : b === 1 ? 1 : 0);

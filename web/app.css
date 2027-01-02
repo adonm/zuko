@@ -126,6 +126,7 @@ p, li { text-wrap: pretty; }
 .desktop-video-wrap {
   position: relative; inline-size: 100%; block-size: 100%; min-block-size: 0;
   overflow: hidden; background: #000; touch-action: none;
+  container: deskstage / inline-size;
 }
 
 /* Crisp virtual cursor for touch trackpad mode only */
@@ -204,18 +205,62 @@ p, li { text-wrap: pretty; }
 }
 .desk-restore-pill:is(:hover, :focus-visible) { opacity: 1; border-color: var(--accent); }
 
-/* Floating translucent Gamepad overlay (Steam / Gamescope) */
+/* Floating translucent Virtual Gamepad overlay (uinput XInput controller) */
 .gamepad-panel {
-  position: absolute; inset: auto 0 0 0; z-index: 7;
-  display: flex; align-items: flex-end; justify-content: space-between; gap: 0.5rem;
-  padding: 0.65rem max(0.65rem, env(safe-area-inset-right, 0px)) 0.65rem max(0.65rem, env(safe-area-inset-left, 0px));
+  position: absolute; inset: 0; z-index: 7;
+  display: flex; flex-direction: column; justify-content: space-between;
+  padding:
+    max(0.45rem, env(safe-area-inset-top, 0px))
+    max(0.55rem, env(safe-area-inset-right, 0px))
+    max(0.55rem, env(safe-area-inset-bottom, 0px))
+    max(0.55rem, env(safe-area-inset-left, 0px));
   pointer-events: none;
   touch-action: none; user-select: none; -webkit-user-select: none;
 }
-.dpad-grid, .abxy-grid, .gp-center { pointer-events: auto; }
+.gp-top {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 0.4rem;
+  pointer-events: none;
+}
+.gp-shoulders { display: flex; gap: 0.35rem; pointer-events: auto; }
+.gp-shoulder {
+  min-inline-size: 48px; min-block-size: 38px; padding: 0.25rem 0.7rem;
+  border-radius: 0.65rem; border: 1px solid var(--border-subtle);
+  background: var(--glass-bg); color: var(--text-primary);
+  font-size: 0.76rem; font-weight: 700; letter-spacing: 0.04em; cursor: pointer;
+  touch-action: none; backdrop-filter: blur(6px); opacity: 0.86;
+}
+.gp-shoulder:is(:active, [data-active="true"]) { scale: 0.94; opacity: 1; border-color: var(--accent); color: var(--accent); }
+.gp-meta {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.3rem;
+  pointer-events: auto;
+}
+.gp-badge {
+  display: inline-flex; align-items: center; gap: 0.3rem;
+  padding: 0.2rem 0.55rem; border-radius: 999px;
+  border: 1px solid var(--border-subtle); background: var(--hud-bg);
+  color: var(--text-muted); font-size: 0.68rem; font-weight: 700;
+  letter-spacing: 0.03em; backdrop-filter: blur(6px);
+}
+.gp-badge::before {
+  content: ""; inline-size: 0.45rem; block-size: 0.45rem; border-radius: 50%;
+  background: var(--text-muted);
+}
+.gp-badge[data-state="uinput"] { border-color: color-mix(in srgb, var(--ok) 55%, var(--border-subtle)); color: var(--ok); }
+.gp-badge[data-state="uinput"]::before { background: var(--ok); }
+.gp-badge[data-state="fallback"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--border-subtle)); color: var(--warn); }
+.gp-badge[data-state="fallback"]::before { background: var(--warn); }
+.gp-bottom {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 0.5rem;
+  pointer-events: none;
+}
+.gp-cluster {
+  display: flex; align-items: flex-end; gap: 0.55rem;
+  pointer-events: none;
+}
+.dpad-grid, .abxy-grid, .gp-stick-wrap { pointer-events: auto; }
 .dpad-grid, .abxy-grid {
-  display: grid; grid-template: repeat(3, minmax(44px, 50px)) / repeat(3, minmax(44px, 50px));
-  gap: 4px; place-items: center;
+  display: grid; grid-template: repeat(3, minmax(44px, 48px)) / repeat(3, minmax(44px, 48px));
+  gap: 3px; place-items: center;
 }
 .gp-up, .gp-y { grid-area: 1 / 2; }
 .gp-left, .gp-x { grid-area: 2 / 1; }
@@ -224,23 +269,69 @@ p, li { text-wrap: pretty; }
 .gp-btn {
   inline-size: 100%; block-size: 100%; min-inline-size: 44px; min-block-size: 44px;
   border-radius: 50%; border: 1px solid var(--border-subtle); background: var(--glass-bg); color: var(--text-primary);
-  font-size: 1rem; font-weight: 700; display: grid; place-items: center; cursor: pointer;
-  touch-action: none; backdrop-filter: blur(6px); opacity: 0.88;
+  font-size: 0.95rem; font-weight: 700; display: grid; place-items: center; cursor: pointer;
+  touch-action: none; backdrop-filter: blur(6px); opacity: 0.86;
 }
 .gp-dpad { border-radius: 0.65rem; }
 .gp-a { border-color: var(--ok); color: var(--ok); }
 .gp-b { border-color: var(--accent); color: var(--accent); }
 .gp-x { border-color: #58a6ff; color: #58a6ff; }
 .gp-y { border-color: var(--warn); color: var(--warn); }
-.gp-btn:is(:active, [data-active="true"]) { scale: 0.93; opacity: 1; }
-.gp-center { display: flex; flex-direction: column; gap: 0.4rem; align-items: center; }
+.gp-btn:is(:active, [data-active="true"]),
+.gp-pill:is(:active, [data-active="true"]),
+.gp-mini:is(:active, [data-active="true"]) { scale: 0.93; opacity: 1; border-color: var(--accent); }
 .gp-pill {
-  min-block-size: 36px; min-inline-size: 60px; padding: 0.2rem 0.6rem; border-radius: 999px;
+  min-block-size: 34px; min-inline-size: 44px; padding: 0.18rem 0.55rem; border-radius: 999px;
   border: 1px solid var(--border-subtle); background: var(--glass-bg); color: var(--text-primary);
-  font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; cursor: pointer;
-  touch-action: none; backdrop-filter: blur(6px); opacity: 0.88;
+  font-size: 0.7rem; font-weight: 700; letter-spacing: 0.04em; cursor: pointer;
+  touch-action: none; backdrop-filter: blur(6px); opacity: 0.86;
 }
+.gp-steam { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle)); }
 .gp-close { color: var(--text-muted); font-weight: 600; }
+.gp-stick-wrap {
+  display: flex; flex-direction: column; align-items: center; gap: 0.3rem;
+}
+.gp-stick {
+  position: relative; inline-size: 98px; block-size: 98px;
+  border-radius: 50%; border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--glass-bg) 72%, transparent);
+  backdrop-filter: blur(6px); display: grid; place-items: center;
+  touch-action: none; opacity: 0.86;
+}
+.gp-stick[data-active="true"] { opacity: 1; border-color: var(--accent); }
+.gp-stick-ring {
+  position: absolute; inset: 14px; border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, var(--border-subtle) 80%, transparent);
+  pointer-events: none;
+}
+.gp-stick-knob {
+  inline-size: 42px; block-size: 42px; border-radius: 50%;
+  border: 1.5px solid var(--accent); background: var(--bg-elevated); color: var(--text-primary);
+  font-size: 0.75rem; font-weight: 700; display: grid; place-items: center;
+  pointer-events: none; will-change: transform;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+.gp-mini {
+  min-inline-size: 44px; min-block-size: 28px; padding: 0.1rem 0.5rem;
+  border-radius: 999px; border: 1px solid var(--border-subtle);
+  background: var(--glass-bg); color: var(--text-muted);
+  font-size: 0.68rem; font-weight: 700; cursor: pointer;
+  touch-action: none; backdrop-filter: blur(6px); opacity: 0.84;
+}
+@media (pointer: coarse) {
+  .gp-shoulder { min-block-size: 44px; min-inline-size: 52px; }
+  .gp-pill { min-block-size: 44px; }
+  .gp-mini { min-block-size: 36px; }
+}
+@container deskstage (inline-size < 540px) {
+  .gp-top { flex-wrap: wrap; justify-content: space-between; }
+  .gp-meta { order: 3; inline-size: 100%; }
+  .gp-cluster-left { flex-direction: column-reverse; align-items: flex-start; gap: 0.45rem; }
+  .gp-cluster-right { flex-direction: column; align-items: flex-end; gap: 0.45rem; }
+  .gp-stick { inline-size: 86px; block-size: 86px; }
+  .gp-stick-knob { inline-size: 36px; block-size: 36px; }
+}
+.desktop-view[data-gamepad="true"] .desktop-hud { display: none; }
 
 /* Quick key strip shown above bar when mobile keyboard is active */
 .desk-kbd-strip {

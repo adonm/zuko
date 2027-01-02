@@ -106,24 +106,56 @@
           <div id="desk-hint" class="desk-hint" hidden aria-live="polite"></div>
           <div id="desktop-hud" class="desktop-hud"></div>
 
-          <div id="gamepad-panel" class="gamepad-panel" hidden>
-            <div class="dpad-grid" aria-label="Directional pad">
-              <button type="button" class="gp-btn gp-dpad gp-up" data-gp-key="ArrowUp" aria-label="Up">&#x25B2;</button>
-              <button type="button" class="gp-btn gp-dpad gp-left" data-gp-key="ArrowLeft" aria-label="Left">&#x25C0;</button>
-              <button type="button" class="gp-btn gp-dpad gp-right" data-gp-key="ArrowRight" aria-label="Right">&#x25B6;</button>
-              <button type="button" class="gp-btn gp-dpad gp-down" data-gp-key="ArrowDown" aria-label="Down">&#x25BC;</button>
+          <div id="gamepad-panel" class="gamepad-panel" role="region" aria-label="Virtual gamepad" hidden>
+            <div class="gp-top">
+              <div class="gp-shoulders">
+                <button type="button" class="gp-shoulder" data-gp-trigger="lt" aria-label="Left trigger L2">L2</button>
+                <button type="button" class="gp-shoulder" data-gp-bit="LB" aria-label="Left bumper L1">L1</button>
+              </div>
+              <div class="gp-meta">
+                <span id="gp-status-badge" class="gp-badge" data-state="idle">Virtual Pad</span>
+                <button type="button" class="gp-pill gp-sym" data-gp-bit="SELECT" title="Select / View" aria-label="Select">&#x29C9;</button>
+                <button type="button" class="gp-pill gp-steam" data-gp-bit="GUIDE" title="Steam / Guide button" aria-label="Steam Guide">STEAM</button>
+                <button type="button" class="gp-pill" data-gp-action="qam" title="Quick Access Menu (Guide + A)" aria-label="Quick Access Menu">&bull;&bull;&bull;</button>
+                <button type="button" class="gp-pill gp-sym" data-gp-bit="START" title="Start / Menu" aria-label="Start">&#x2630;</button>
+                <button type="button" class="gp-pill gp-close" data-dact="gamepad-close" aria-label="Close virtual gamepad">Hide</button>
+              </div>
+              <div class="gp-shoulders">
+                <button type="button" class="gp-shoulder" data-gp-bit="RB" aria-label="Right bumper R1">R1</button>
+                <button type="button" class="gp-shoulder" data-gp-trigger="rt" aria-label="Right trigger R2">R2</button>
+              </div>
             </div>
-            <div class="gp-center">
-              <button type="button" class="gp-pill" data-gp-combo="steam">STEAM</button>
-              <button type="button" class="gp-pill" data-gp-combo="qam">&bull;&bull;&bull;</button>
-              <button type="button" class="gp-pill" data-gp-key="Tab">TAB</button>
-              <button type="button" class="gp-pill gp-close" data-dact="gamepad-close" aria-label="Hide gamepad">Hide</button>
-            </div>
-            <div class="abxy-grid" aria-label="Action buttons">
-              <button type="button" class="gp-btn gp-y" data-gp-key="Tab" aria-label="Y Search">Y</button>
-              <button type="button" class="gp-btn gp-x" data-gp-key=" " aria-label="X Options">X</button>
-              <button type="button" class="gp-btn gp-b" data-gp-key="Escape" aria-label="B Back">B</button>
-              <button type="button" class="gp-btn gp-a" data-gp-key="Enter" aria-label="A Select">A</button>
+            <div class="gp-bottom">
+              <div class="gp-cluster gp-cluster-left">
+                <div class="dpad-grid" data-gp-dpad="true" aria-label="Directional pad">
+                  <button type="button" class="gp-btn gp-dpad gp-up" data-gp-bit="UP" aria-label="D-pad Up">&#x25B2;</button>
+                  <button type="button" class="gp-btn gp-dpad gp-left" data-gp-bit="LEFT" aria-label="D-pad Left">&#x25C0;</button>
+                  <button type="button" class="gp-btn gp-dpad gp-right" data-gp-bit="RIGHT" aria-label="D-pad Right">&#x25B6;</button>
+                  <button type="button" class="gp-btn gp-dpad gp-down" data-gp-bit="DOWN" aria-label="D-pad Down">&#x25BC;</button>
+                </div>
+                <div class="gp-stick-wrap">
+                  <div class="gp-stick" data-gp-stick="left" role="slider" aria-label="Left analog stick" aria-valuetext="Centered">
+                    <div class="gp-stick-ring"></div>
+                    <div class="gp-stick-knob" id="gp-knob-left">L</div>
+                  </div>
+                  <button type="button" class="gp-mini" data-gp-bit="L3" aria-label="Left stick press L3">L3</button>
+                </div>
+              </div>
+              <div class="gp-cluster gp-cluster-right">
+                <div class="gp-stick-wrap">
+                  <div class="gp-stick" data-gp-stick="right" role="slider" aria-label="Right analog stick" aria-valuetext="Centered">
+                    <div class="gp-stick-ring"></div>
+                    <div class="gp-stick-knob" id="gp-knob-right">R</div>
+                  </div>
+                  <button type="button" class="gp-mini" data-gp-bit="R3" aria-label="Right stick press R3">R3</button>
+                </div>
+                <div class="abxy-grid" aria-label="Action buttons">
+                  <button type="button" class="gp-btn gp-y" data-gp-bit="Y" aria-label="Y">Y</button>
+                  <button type="button" class="gp-btn gp-x" data-gp-bit="X" aria-label="X">X</button>
+                  <button type="button" class="gp-btn gp-b" data-gp-bit="B" aria-label="B">B</button>
+                  <button type="button" class="gp-btn gp-a" data-gp-bit="A" aria-label="A">A</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -209,7 +241,7 @@
         <button type="button" class="desk-btn desk-btn-compact" data-dact="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
       </div>
 
-      <button type="button" id="btn-desk-gamepad" class="desk-btn desk-gamescope-only" data-dact="gamepad" aria-pressed="false" title="Toggle Steam gamepad overlay" aria-label="Gamepad">
+      <button type="button" id="btn-desk-gamepad" class="desk-btn" data-dact="gamepad" aria-pressed="false" title="Toggle virtual gamepad" aria-label="Virtual gamepad">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
         <span>Pad</span>
       </button>

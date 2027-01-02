@@ -16,5 +16,11 @@ Package {
         Dep { name: "p2p_pair", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_pair" }, caps: [] }
         Dep { name: "p2p_endpoint", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "d51a0550c44b0141b16b22d80f9f172b19ed51e4", path: "pkg/p2p_endpoint" }, caps: [.Fs, .Random, .Clock, .Net], allow_ffi: true }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["zuko_uinput_*"]
+        common: Link {
+            c_sources: ["gamepad_uinput.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
 }

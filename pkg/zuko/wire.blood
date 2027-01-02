@@ -22,6 +22,7 @@ pub const DTAG_POINTER_BTN: u8 = 0x32u8
 pub const DTAG_POINTER_SCROLL: u8 = 0x33u8
 pub const DTAG_KEY: u8 = 0x34u8
 pub const DTAG_KEYFRAME: u8 = 0x35u8
+pub const DTAG_GAMEPAD: u8 = 0x36u8
 pub const RESUME_MODE_DELTA: u8 = 0x00u8
 pub const RESUME_MODE_REHYDRATE: u8 = 0x01u8
 pub const ERR_PROTOCOL: u8 = 0x02u8
@@ -157,6 +158,7 @@ pub enum DesktopClientMsg {
     PointerScroll { dx: i16, dy: i16 },
     Key { keysym: u32, pressed: bool },
     Keyframe,
+    Gamepad { active: bool, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8 },
     Unknown { tag: u8 },
 }
 
@@ -173,6 +175,19 @@ pub fn decode_desktop_client_msg(buf: [u8]) -> DesktopClientMsg fails { WireErro
         DTAG_POINTER_SCROLL => { check_len(buf.len, 5u64, "POINTER_SCROLL must be 5 bytes")?; .PointerScroll { dx: std.bytes.load_i16_be(buf, 1u64), dy: std.bytes.load_i16_be(buf, 3u64) } },
         DTAG_KEY => { check_len(buf.len, 6u64, "DESKTOP_KEY must be 6 bytes")?; .Key { keysym: std.bytes.load_u32_be(buf, 1u64), pressed: buf[5u64] != 0u8 } },
         DTAG_KEYFRAME => .Keyframe,
+        DTAG_GAMEPAD => {
+            check_len(buf.len, 14u64, "DESKTOP_GAMEPAD must be 14 bytes")?
+            .Gamepad {
+                active: (buf[1u64] & 1u8) != 0u8,
+                buttons: std.bytes.load_u16_be(buf, 2u64),
+                lx: std.bytes.load_i16_be(buf, 4u64),
+                ly: std.bytes.load_i16_be(buf, 6u64),
+                rx: std.bytes.load_i16_be(buf, 8u64),
+                ry: std.bytes.load_i16_be(buf, 10u64),
+                lt: buf[12u64],
+                rt: buf[13u64],
+            }
+        },
         _ => .Unknown { tag },
     }
 }

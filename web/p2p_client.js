@@ -7,7 +7,7 @@ export const TAG_DATA = 0x00, TAG_RESIZE = 0x01, TAG_PING = 0x04, TAG_PONG = 0x0
 export const TAG_RESUME = 0x0e, TAG_RESUMED = 0x0f, TAG_TAKEOVER = 0x10, TAG_OWNERSHIP = 0x11, TAG_DATA_CHUNK = 0x12;
 export const RESUME_MODE_REHYDRATE = 1;
 export const DTAG_INFO = 0x20, DTAG_STATUS = 0x22, DTAG_TILES = 0x24;
-export const DTAG_ATTACH = 0x30, DTAG_POINTER_MOVE = 0x31, DTAG_POINTER_BTN = 0x32, DTAG_POINTER_SCROLL = 0x33, DTAG_KEY = 0x34, DTAG_KEYFRAME = 0x35;
+export const DTAG_ATTACH = 0x30, DTAG_POINTER_MOVE = 0x31, DTAG_POINTER_BTN = 0x32, DTAG_POINTER_SCROLL = 0x33, DTAG_KEY = 0x34, DTAG_KEYFRAME = 0x35, DTAG_GAMEPAD = 0x36;
 export const PROTOCOL_PAIR = 'zuko-pair/1', PROTOCOL_WEB = 'zuko-web/1';
 export { toHex as bytesToHex, fromHex as hexToBytes, textEnc, textDec };
 
@@ -178,6 +178,17 @@ export const encodePointerBtn = (nx, ny, button, pressed) => pack(7, (o, dv) => 
 export const encodePointerScroll = (dx, dy) => pack(5, (o, dv) => { o[0] = DTAG_POINTER_SCROLL; dv.setInt16(1, clamp(dx, -32768, 32767)); dv.setInt16(3, clamp(dy, -32768, 32767)); });
 export const encodeDesktopKey = (keysym, pressed) => pack(6, (o, dv) => { o[0] = DTAG_KEY; dv.setUint32(1, keysym >>> 0); o[5] = pressed ? 1 : 0; });
 export const encodeKeyframeRequest = () => new Uint8Array([DTAG_KEYFRAME]);
+export const encodeDesktopGamepad = (active, s = {}) => pack(14, (o, dv) => {
+  o[0] = DTAG_GAMEPAD;
+  o[1] = active ? 1 : 0;
+  dv.setUint16(2, (s.buttons || 0) & 0xffff);
+  dv.setInt16(4, clamp(Math.round(s.lx || 0), -32768, 32767));
+  dv.setInt16(6, clamp(Math.round(s.ly || 0), -32768, 32767));
+  dv.setInt16(8, clamp(Math.round(s.rx || 0), -32768, 32767));
+  dv.setInt16(10, clamp(Math.round(s.ry || 0), -32768, 32767));
+  o[12] = clamp(Math.round(s.lt || 0), 0, 255);
+  o[13] = clamp(Math.round(s.rt || 0), 0, 255);
+});
 
 const SPECIAL_KEYSYMS = {
   Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Delete: 0xffff,

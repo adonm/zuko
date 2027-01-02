@@ -367,3 +367,165 @@ export class TouchGestureController {
     }
   }
 }
+
+export const GP_BITS = Object.freeze({
+  A: 0x0001, B: 0x0002, X: 0x0004, Y: 0x0008,
+  LB: 0x0010, RB: 0x0020, SELECT: 0x0040, START: 0x0080,
+  GUIDE: 0x0100, L3: 0x0200, R3: 0x0400,
+  UP: 0x0800, DOWN: 0x1000, LEFT: 0x2000, RIGHT: 0x4000,
+});
+
+export const NEUTRAL_GAMEPAD_STATE = Object.freeze({
+  buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0,
+});
+
+const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
+
+export function computeStickAxes(dx, dy, radius, deadzone = 0.1) {
+  const r = Math.max(1, Number(radius) || 1);
+  const dist = Math.hypot(dx, dy);
+  const scale = dist > r ? r / dist : 1;
+  const cx = dx * scale;
+  const cy = dy * scale;
+  const mag = Math.min(1, dist / r);
+  if (mag <= deadzone) return { nx: 0, ny: 0, ix: 0, iy: 0, knobX: cx, knobY: cy };
+  const norm = (mag - deadzone) / (1 - deadzone);
+  const ux = dist > 0 ? dx / dist : 0;
+  const uy = dist > 0 ? dy / dist : 0;
+  const nx = ux * norm;
+  const ny = uy * norm;
+  return {
+    nx, ny,
+    ix: clampInt(nx * 32767, -32768, 32767),
+    iy: clampInt(ny * 32767, -32768, 32767),
+    knobX: cx, knobY: cy,
+  };
+}
+
+export function computeDpadMask(dx, dy, radius, deadzone = 0.22) {
+  const r = Math.max(1, Number(radius) || 1);
+  const nx = dx / r;
+  const ny = dy / r;
+  if (Math.hypot(nx, ny) < deadzone) return 0;
+  let mask = 0;
+  if (nx < -0.35) mask |= GP_BITS.LEFT;
+  else if (nx > 0.35) mask |= GP_BITS.RIGHT;
+  if (ny < -0.35) mask |= GP_BITS.UP;
+  else if (ny > 0.35) mask |= GP_BITS.DOWN;
+  return mask;
+}
+
+const W3C_BUTTON_MAP = [
+  [0, GP_BITS.A], [1, GP_BITS.B], [2, GP_BITS.X], [3, GP_BITS.Y],
+  [4, GP_BITS.LB], [5, GP_BITS.RB], [8, GP_BITS.SELECT], [9, GP_BITS.START],
+  [10, GP_BITS.L3], [11, GP_BITS.R3], [12, GP_BITS.UP], [13, GP_BITS.DOWN],
+  [14, GP_BITS.LEFT], [15, GP_BITS.RIGHT], [16, GP_BITS.GUIDE],
+];
+
+const pickAxis = (a, b) => (Math.abs(b) > Math.abs(a) ? b : a);
+const applyAxisDeadzone = (v, dz = 0.08) => {
+  const n = Number(v) || 0;
+  if (Math.abs(n) <= dz) return 0;
+  const scaled = (Math.abs(n) - dz) / (1 - dz);
+  return clampInt(Math.sign(n) * Math.min(1, scaled) * 32767, -32768, 32767);
+};
+
+export function readPhysicalGamepadState(gamepads) {
+  let count = 0;
+  let buttons = 0, lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+  if (gamepads) {
+    for (const gp of gamepads) {
+      if (!gp || !gp.connected) continue;
+      count++;
+      const btns = gp.buttons || [];
+      for (const [idx, bit] of W3C_BUTTON_MAP) {
+        if (btns[idx]?.pressed) buttons |= bit;
+      }
+      const ltVal = btns[6] ? (typeof btns[6].value === 'number' ? btns[6].value : (btns[6].pressed ? 1 : 0)) : 0;
+      const rtVal = btns[7] ? (typeof btns[7].value === 'number' ? btns[7].value : (btns[7].pressed ? 1 : 0)) : 0;
+      lt = Math.max(lt, clampInt(ltVal * 255, 0, 255));
+      rt = Math.max(rt, clampInt(rtVal * 255, 0, 255));
+      const axes = gp.axes || [];
+      lx = pickAxis(lx, applyAxisDeadzone(axes[0]));
+      ly = pickAxis(ly, applyAxisDeadzone(axes[1]));
+      rx = pickAxis(rx, applyAxisDeadzone(axes[2]));
+      ry = pickAxis(ry, applyAxisDeadzone(axes[3]));
+    }
+  }
+  return { count, state: { buttons, lx, ly, rx, ry, lt, rt } };
+}
+
+export function mergeGamepadStates(a = NEUTRAL_GAMEPAD_STATE, b = NEUTRAL_GAMEPAD_STATE) {
+  return {
+    buttons: ((a.buttons || 0) | (b.buttons || 0)) & 0xffff,
+    lx: pickAxis(a.lx || 0, b.lx || 0),
+    ly: pickAxis(a.ly || 0, b.ly || 0),
+    rx: pickAxis(a.rx || 0, b.rx || 0),
+    ry: pickAxis(a.ry || 0, b.ry || 0),
+    lt: Math.max(a.lt || 0, b.lt || 0),
+    rt: Math.max(a.rt || 0, b.rt || 0),
+  };
+}
+
+export function gamepadStatesEqual(a, b) {
+  if (!a || !b) return false;
+  return a.buttons === b.buttons && a.lx === b.lx && a.ly === b.ly &&
+    a.rx === b.rx && a.ry === b.ry && a.lt === b.lt && a.rt === b.rt;
+}
+
+export class VirtualGamepadController {
+  constructor() {
+    this.pointerBits = new Map();
+    this.pointerTriggers = new Map();
+    this.stickPointers = new Map();
+    this.sticks = { left: { ix: 0, iy: 0 }, right: { ix: 0, iy: 0 } };
+    this.extraBits = 0;
+  }
+
+  setPointerBits(pointerId, bits) { this.pointerBits.set(pointerId, bits & 0xffff); }
+  setPointerTrigger(pointerId, side) { this.pointerTriggers.set(pointerId, side); }
+  setStickPointer(pointerId, side, ix, iy) {
+    this.stickPointers.set(pointerId, side);
+    if (this.sticks[side]) this.sticks[side] = { ix: clampInt(ix, -32768, 32767), iy: clampInt(iy, -32768, 32767) };
+  }
+  setExtraBits(bits) { this.extraBits = bits & 0xffff; }
+
+  releasePointer(pointerId) {
+    let changed = false;
+    if (this.pointerBits.delete(pointerId)) changed = true;
+    if (this.pointerTriggers.delete(pointerId)) changed = true;
+    const side = this.stickPointers.get(pointerId);
+    if (side) {
+      this.stickPointers.delete(pointerId);
+      if (this.sticks[side]) this.sticks[side] = { ix: 0, iy: 0 };
+      changed = true;
+    }
+    return { changed, releasedStick: side || null };
+  }
+
+  reset() {
+    this.pointerBits.clear();
+    this.pointerTriggers.clear();
+    this.stickPointers.clear();
+    this.sticks.left = { ix: 0, iy: 0 };
+    this.sticks.right = { ix: 0, iy: 0 };
+    this.extraBits = 0;
+  }
+
+  snapshot(physicalState = null) {
+    let buttons = this.extraBits;
+    for (const b of this.pointerBits.values()) buttons |= b;
+    let lt = 0, rt = 0;
+    for (const side of this.pointerTriggers.values()) {
+      if (side === 'lt') lt = 255;
+      else if (side === 'rt') rt = 255;
+    }
+    const local = {
+      buttons: buttons & 0xffff,
+      lx: this.sticks.left.ix, ly: this.sticks.left.iy,
+      rx: this.sticks.right.ix, ry: this.sticks.right.iy,
+      lt, rt,
+    };
+    return physicalState ? mergeGamepadStates(local, physicalState) : local;
+  }
+}

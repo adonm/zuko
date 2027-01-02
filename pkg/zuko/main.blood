@@ -137,7 +137,7 @@ priv fn mc_home() -> ()
 }
 
 priv fn mc_dispatch(move c: Cli) -> ()
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
     match c {
         Cli.Home => mc_home()?,
         Cli.Connect { name } => connect_by_name(name)?,
@@ -170,7 +170,7 @@ priv fn mc_dispatch(move c: Cli) -> ()
 }
 
 priv fn mc_run() -> u8
-    needs { std.sys.Process, std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
+    needs { std.sys.Process, std.os.Libc, pty.PtySys, GamepadSys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } {
     let parsed: Cli = cli.parse<Cli>(mc_normalize_args(std.os.args())) catch { u => return cli.report(u) }
     match try mc_dispatch(move parsed) {
         .Ok(()) => 0u8,
@@ -181,5 +181,5 @@ priv fn mc_run() -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, pty.PtySys, crypto.awslc.Sys, crypto.awslc.Live } { mc_run() }
+    provide { std.os.Libc, std.sys.Host, pty.PtySys, GamepadSys, crypto.awslc.Sys, crypto.awslc.Live } { mc_run() }
 }

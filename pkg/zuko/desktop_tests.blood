@@ -156,7 +156,7 @@ test "tile payload splitting stays under 200k and reconstructs frame" {
 }
 
 test "desktop test backend session emits info, tiles, inputs and closes cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, GamepadSys } {
         let ds = start_desktop_session("test", 320u16, 180u16, 10u8)
         defer close_desktop_session(move ds)
         assert desktop_backend_name(ds) == "test-pattern"
@@ -185,6 +185,8 @@ test "desktop test backend session emits info, tiles, inputs and closes cleanly"
             DesktopClientMsg.PointerButton { nx: 1000u16, ny: 2000u16, button: 0u8, pressed: false },
             DesktopClientMsg.PointerScroll { dx: 0i16, dy: 2i16 },
             DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: true }, DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: false },
+            DesktopClientMsg.Gamepad { active: true, buttons: GP_BTN_A | GP_DPAD_UP, lx: -16384i16, ly: 16384i16, rx: 32767i16, ry: -32768i16, lt: 128u8, rt: 255u8 },
+            DesktopClientMsg.Gamepad { active: false, buttons: 0u16, lx: 0i16, ly: 0i16, rx: 0i16, ry: 0i16, lt: 0u8, rt: 0u8 },
             DesktopClientMsg.Attach { token: [0u8; 16], max_width: 320u16, max_height: 180u16, fps: 10u8, want_h264: false },
             DesktopClientMsg.Unknown { tag: 0x77u8 },
         ] { desktop_handle_input(mut ds, m) }
@@ -222,4 +224,39 @@ test "desktop geometry parser, coord scaling, and keysym mapping" {
     assert c_pr == 99u16 && !s_pr && n_pr == "Print"
     let (c_f5, s_f5, n_f5) = dt_key_info(0xffc2u32)
     assert c_f5 == 63u16 && !s_f5 && n_f5 == "F5"
+}
+
+priv fn dt_test_encode_gamepad(active: bool, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8) -> Vec<u8> {
+    let b: Vec<u8> = [DTAG_GAMEPAD, if active { 1u8 } else { 0u8 }]
+    b.push_u16_be(buttons)
+    b.push_u16_be((lx.to_i32() & 0xffffi32).to_u16())
+    b.push_u16_be((ly.to_i32() & 0xffffi32).to_u16())
+    b.push_u16_be((rx.to_i32() & 0xffffi32).to_u16())
+    b.push_u16_be((ry.to_i32() & 0xffffi32).to_u16())
+    b.push_byte(lt)
+    b.push_byte(rt)
+    b
+}
+
+test "desktop gamepad wire round-trip and fallback keysyms" {
+    let enc = dt_test_encode_gamepad(true, GP_BTN_A | GP_BTN_RB | GP_DPAD_LEFT, -12345i16, 23456i16, 32767i16, -32768i16, 64u8, 255u8)
+    assert enc.len() == 14u64 && enc[0u64] == DTAG_GAMEPAD && enc[1u64] == 1u8
+    let dec = decode_desktop_client_msg(enc.view_of())?
+    assert dec == DesktopClientMsg.Gamepad {
+        active: true,
+        buttons: GP_BTN_A | GP_BTN_RB | GP_DPAD_LEFT,
+        lx: -12345i16, ly: 23456i16, rx: 32767i16, ry: -32768i16,
+        lt: 64u8, rt: 255u8,
+    }
+    let off = dt_test_encode_gamepad(false, 0u16, 0i16, 0i16, 0i16, 0i16, 0u8, 0u8)
+    assert decode_desktop_client_msg(off.view_of())? == DesktopClientMsg.Gamepad {
+        active: false, buttons: 0u16, lx: 0i16, ly: 0i16, rx: 0i16, ry: 0i16, lt: 0u8, rt: 0u8,
+    }
+    assert (try decode_desktop_client_msg([DTAG_GAMEPAD, 1u8, 0u8])).is_err()
+    assert gp_fallback_keysym(GP_BTN_A) == 0xff0du32
+    assert gp_fallback_keysym(GP_BTN_B) == 0xff1bu32
+    assert gp_fallback_keysym(GP_BTN_LB) == 0xff55u32
+    assert gp_fallback_keysym(GP_BTN_RB) == 0xff56u32
+    assert gp_fallback_keysym(GP_DPAD_UP) == 0xff52u32
+    assert gp_fallback_keysym(0x0200u16) == 0u32
 }

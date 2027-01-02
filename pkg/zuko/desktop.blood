@@ -77,6 +77,8 @@ pub linear struct DesktopSession {
     child: Option<std.sys.IoChild>, has_frame: bool, last_frame_ms: u64,
     frame_index: u64, force_keyframe: bool, cursor_nx: u16, cursor_ny: u16,
     pending_move: bool, last_move_ms: u64, last_info_backend: str,
+    gamepad: Option<VirtualGamepad>, gamepad_tried: bool, gamepad_prev_buttons: u16,
+    pending_status_code: u8, pending_status_msg: str,
 }
 
 priv fn dt_clamp_dim(v: u16, fallback: u16) -> u16 {
@@ -148,6 +150,8 @@ pub fn start_desktop_session(backend_pref: str, max_w: u16, max_h: u16, fps: u8)
         tile_out: std.bytes.Bytes.with_capacity(frame_bytes + 1024u64), child: move child,
         has_frame: false, last_frame_ms: 0u64, frame_index: 0u64, force_keyframe: true,
         cursor_nx: 0u16, cursor_ny: 0u16, pending_move: false, last_move_ms: 0u64, last_info_backend: "",
+        gamepad: .None, gamepad_tried: false, gamepad_prev_buttons: 0u16,
+        pending_status_code: 0u8, pending_status_msg: "",
     }
 }
 
@@ -159,12 +163,101 @@ pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>
         msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
         ds.last_info_backend = ds.backend_name.clone()
     }
+    if !ds.pending_status_msg.is_empty() {
+        msgs.push(encode_desktop_status(ds.pending_status_code, ds.pending_status_msg))
+        ds.pending_status_msg = ""
+    }
     dt_flush_pending_move(mut ds, now_ms)
     if ds.backend is .Test { dt_poll_test(mut ds, now_ms, mut msgs) } else { dt_poll_capture(mut ds, now_ms, mut msgs) }
     msgs
 }
 
-pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { std.sys.Process, std.sys.Clock } {
+priv fn dt_gamepad_fallback(mut ds: DesktopSession, prev: u16, next: u16) needs { std.sys.Process } {
+    let changed = prev ^ next
+    if changed == 0u16 { return }
+    let bits: [u16; 12] = [
+        GP_BTN_A, GP_BTN_B, GP_BTN_X, GP_BTN_Y, GP_BTN_LB, GP_BTN_RB, GP_BTN_SELECT, GP_BTN_START,
+        GP_DPAD_UP, GP_DPAD_DOWN, GP_DPAD_LEFT, GP_DPAD_RIGHT,
+    ]
+    for b in bits {
+        if (changed & b) != 0u16 {
+            let ks = gp_fallback_keysym(b)
+            if ks != 0u32 { dt_inject_key(mut ds, ks, (next & b) != 0u16) }
+        }
+    }
+    if (changed & GP_BTN_GUIDE) != 0u16 && (next & GP_BTN_GUIDE) != 0u16 {
+        dt_inject_key(mut ds, 0xffe3u32, true)
+        dt_inject_key(mut ds, 0x0031u32, true)
+        dt_inject_key(mut ds, 0x0031u32, false)
+        dt_inject_key(mut ds, 0xffe3u32, false)
+    }
+}
+
+priv fn dt_handle_gamepad(
+    mut ds: DesktopSession,
+    active: bool,
+    buttons: u16,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+    lt: u8,
+    rt: u8,
+) needs { std.sys.Process, std.sys.Stdio, GamepadSys } {
+    if !active {
+        let had_gp = ds.gamepad is .Some(_)
+        if move std.mem.take(mut ds.gamepad) is .Some(gp) {
+            close_virtual_gamepad(move gp)
+            std.sys.Stdio.eprintln("[zuko] virtual gamepad disconnected")
+            ds.pending_status_code = 0u8
+            ds.pending_status_msg = "gamepad:off"
+        } else if ds.gamepad_prev_buttons != 0u16 && !(ds.backend is .Test) {
+            dt_gamepad_fallback(mut ds, ds.gamepad_prev_buttons, 0u16)
+        }
+        if !had_gp && ds.gamepad_tried {
+            ds.pending_status_code = 0u8
+            ds.pending_status_msg = "gamepad:off"
+        }
+        ds.gamepad_tried = false
+        ds.gamepad_prev_buttons = 0u16
+        return
+    }
+    if ds.backend is .Test {
+        ds.gamepad_prev_buttons = buttons
+        return
+    }
+    if ds.gamepad is .None && !ds.gamepad_tried {
+        ds.gamepad_tried = true
+        match open_virtual_gamepad() {
+            .Some(gp) => {
+                if move std.mem.replace(mut ds.gamepad, .Some(move gp)) is .Some(old) { close_virtual_gamepad(move old) }
+                std.sys.Stdio.eprintln("[zuko] virtual gamepad connected (/dev/uinput)")
+                ds.pending_status_code = 0u8
+                ds.pending_status_msg = "gamepad:uinput"
+            },
+            .None => {
+                std.sys.Stdio.eprintln("[zuko] virtual gamepad unavailable (/dev/uinput); using key fallback")
+                ds.pending_status_code = 0u8
+                ds.pending_status_msg = "gamepad:fallback"
+            },
+        }
+    }
+    if move std.mem.take(mut ds.gamepad) is .Some(gp) {
+        let ok = update_virtual_gamepad(gp, buttons, lx, ly, rx, ry, lt, rt)
+        if ok {
+            if move std.mem.replace(mut ds.gamepad, .Some(move gp)) is .Some(old) { close_virtual_gamepad(move old) }
+        } else {
+            close_virtual_gamepad(move gp)
+            ds.pending_status_code = 0u8
+            ds.pending_status_msg = "gamepad:fallback"
+        }
+    } else {
+        dt_gamepad_fallback(mut ds, ds.gamepad_prev_buttons, buttons)
+    }
+    ds.gamepad_prev_buttons = buttons
+}
+
+pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, GamepadSys } {
     let now_ms = std.sys.Clock.now() / 1_000_000u64
     match msg {
         .Attach { .. } | .Unknown { .. } => (),
@@ -173,11 +266,13 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs
         .PointerButton { nx, ny, button, pressed } => { ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = false; dt_inject_move(ds, nx, ny); dt_inject_button(ds, button, pressed) },
         .PointerScroll { dx, dy } => dt_inject_scroll(ds, dx, dy),
         .Key { keysym, pressed } => dt_inject_key(mut ds, keysym, pressed),
+        .Gamepad { active, buttons, lx, ly, rx, ry, lt, rt } => dt_handle_gamepad(mut ds, active, buttons, lx, ly, rx, ry, lt, rt),
     }
 }
 
-pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process } {
-    let DesktopSession { child, .. } = move ds
+pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process, GamepadSys } {
+    let DesktopSession { child, gamepad, .. } = move ds
+    if move gamepad is .Some(gp) { close_virtual_gamepad(move gp) }
     if move child is .Some(ch) { dt_close_child(move ch) }
 }
 
