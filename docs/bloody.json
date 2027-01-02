@@ -3,6 +3,7 @@
   "title": "zuko",
   "description": "Private remote terminals and on-demand live desktop sharing in one pure-Blood binary.",
   "origin": "https://zuko.adonm.dev",
+  "trailingSlash": true,
   "github": "https://github.com/adonm/zuko",
   "logo": "public/zuko-logo.svg",
   "favicon": ["/favicon.svg", "/favicon.png"],
@@ -12,6 +13,7 @@
   "publicDir": "public",
   "out": "out",
   "style": "style.css",
+  "head": "<script>if(/^\\/(getting-started|host|clients|desktop|protocol|security|building)\\.html$/.test(location.pathname))location.replace(location.pathname.slice(0,-5)+'/'+location.search+location.hash);</script>",
   "theme": {
     "layout": "notebook",
     "palette": "amber",
@@ -27,14 +29,7 @@
     { "text": "Open Web App", "url": "https://zuko.adonm.dev/app/", "button": true }
   ],
   "redirects": [
-    { "from": "/README.html", "to": "/" },
-    { "from": "/getting-started.html", "to": "/getting-started" },
-    { "from": "/host.html", "to": "/host" },
-    { "from": "/clients.html", "to": "/clients" },
-    { "from": "/desktop.html", "to": "/desktop" },
-    { "from": "/protocol.html", "to": "/protocol" },
-    { "from": "/security.html", "to": "/security" },
-    { "from": "/building.html", "to": "/building" }
+    { "from": "/README.html", "to": "/" }
   ],
   "footer": "zuko — Apache-2.0 • Built with Blood & Bloody."
 }

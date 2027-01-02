@@ -117,7 +117,8 @@ jobs:
           test -f docs/out/sitemap.xml
           test -f docs/out/llms.txt
           test -f docs/out/getting-started/index.html
-          test -f docs/out/getting-started.html
+          test ! -e docs/out/getting-started.html
+          test -f docs/out/README.html
           test -f docs/out/diagrams/architecture.svg
           test -f docs/out/diagrams/session-flow.svg
           test -f docs/out/diagrams/desktop-streaming.svg
