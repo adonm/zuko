@@ -13,7 +13,7 @@ The installer downloads the matching drop-in tarball from [GitHub Releases](http
 Pin a release with `ZUKO_VERSION`:
 
 ```sh
-ZUKO_VERSION=v0.13.0 ZUKO_BIN_DIR="$HOME/bin" \
+ZUKO_VERSION=v0.13.1 ZUKO_BIN_DIR="$HOME/bin" \
   curl -fsSL https://zuko.adonm.dev/install.sh | sh
 ```
 

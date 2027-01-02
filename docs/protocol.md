@@ -1,6 +1,6 @@
 # Protocol (zuko/1 & WebRTC)
 
-Version `0.13.0` runs entirely over `anomalyco/blood-p2p` WebRTC (DTLS-SRTP + SCTP DataChannels) with ICE/STUN, direct UDP hole-punching when possible, and blind relay fallback. WebRTC DTLS secures the DataChannel transport; on raw browser channels an additional Ed25519/X25519/AES-256-GCM application layer pins the host identity because DTLS keys are not pinned to the host key.
+Version `0.13+` runs entirely over `anomalyco/blood-p2p` WebRTC (DTLS-SRTP + SCTP DataChannels) with ICE/STUN, direct UDP hole-punching when possible, and blind relay fallback. WebRTC DTLS secures the DataChannel transport; on raw browser channels an additional Ed25519/X25519/AES-256-GCM application layer pins the host identity because DTLS keys are not pinned to the host key.
 
 ![Zuko pairing, mutual auth, and lossless resume flow](diagrams/session-flow.svg)
 
@@ -139,4 +139,4 @@ Both the PWA paste handler and `zuko send` (without `--raw`) strip `ESC`, C0 con
 
 ## LAN static HTTP endpoints
 
-The `--port` server exposes only `GET /api/ping` (`text/plain` `ok`), `GET /api/info` (`{"host_id":"…","version":"0.13.0","transport":"blood-p2p"}`), and whitelisted static PWA files from `--web-dir`. Pairing and sessions never run over HTTP.
+The `--port` server exposes only `GET /api/ping` (`text/plain` `ok`), `GET /api/info` (`{"host_id":"…","version":"0.13.1","transport":"blood-p2p"}`), and whitelisted static PWA files from `--web-dir`. Pairing and sessions never run over HTTP.

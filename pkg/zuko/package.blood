@@ -1,7 +1,7 @@
 /// `zuko`: private remote terminals and on-demand desktop sharing over Blood P2P.
 Package {
     name: "zuko"
-    version: "0.13.0"
+    version: "0.13.1"
     entry: "zuko.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]

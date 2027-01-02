@@ -76,7 +76,7 @@ test "root defaults to Home and --help/--version exit 0" {
     let root_help = cli.help(cli.describe<Cli>("zuko"), cli.ROOT_CMD, cli.HelpLevel.Long)
     assert root_help.contains("Usage: zuko") && root_help.contains("Commands:") && root_help.contains("doctor")
     let (vc, vm, vk) = ct_usage(["--version"])
-    assert vc == 0u8 && vk && vm == "zuko 0.13.0\n"
+    assert vc == 0u8 && vk && vm == "zuko 0.13.1\n"
     let (hc, hm, _) = ct_usage(["-h"])
     assert hc == 0u8 && hm.len() > 0u64
 }
