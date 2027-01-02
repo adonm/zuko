@@ -1,0 +1,40 @@
+{
+  "$schema": "https://bloodydocs.com/bloody.schema.json",
+  "title": "zuko",
+  "description": "Private remote terminals and on-demand live desktop sharing in one pure-Blood binary.",
+  "origin": "https://zuko.adonm.dev",
+  "github": "https://github.com/adonm/zuko",
+  "logo": "public/zuko-logo.svg",
+  "favicon": ["/favicon.svg", "/favicon.png"],
+  "editUrl": "https://github.com/adonm/zuko/edit/main/docs/content",
+  "content": "content",
+  "baseUrl": "",
+  "publicDir": "public",
+  "out": "out",
+  "style": "style.css",
+  "theme": {
+    "layout": "notebook",
+    "palette": "amber",
+    "neutral": "cool",
+    "accent": "light-dark(#d95d1e, #ef7d3c)",
+    "width": "wide",
+    "openLevel": 1
+  },
+  "links": [
+    { "text": "Getting started", "url": "/getting-started" },
+    { "text": "Live desktop", "url": "/desktop" },
+    { "text": "Protocol", "url": "/protocol" },
+    { "text": "Open Web App", "url": "https://zuko.adonm.dev/app/", "button": true }
+  ],
+  "redirects": [
+    { "from": "/README.html", "to": "/" },
+    { "from": "/getting-started.html", "to": "/getting-started" },
+    { "from": "/host.html", "to": "/host" },
+    { "from": "/clients.html", "to": "/clients" },
+    { "from": "/desktop.html", "to": "/desktop" },
+    { "from": "/protocol.html", "to": "/protocol" },
+    { "from": "/security.html", "to": "/security" },
+    { "from": "/building.html", "to": "/building" }
+  ],
+  "footer": "zuko — Apache-2.0 • Built with Blood & Bloody."
+}

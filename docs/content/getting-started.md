@@ -1,4 +1,7 @@
-# Getting started
+---
+title: "Getting started"
+description: "Install zuko, start a host, and pair your browser PWA or CLI over WebRTC."
+---
 
 ## Install
 

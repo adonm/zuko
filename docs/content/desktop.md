@@ -1,8 +1,11 @@
-# Live desktop sharing
+---
+title: "Live desktop sharing"
+description: "On-demand remote desktop streaming over WebRTC with Gamescope, KMS/DRM, Wayland portal, X11, audio, and virtual gamepad support."
+---
 
 The Web PWA includes an on-demand **Desktop** tab. Each attached desktop channel gets its own `DesktopSession` and capture pipeline — capture stays completely idle until `DTAG_ATTACH (0x30)` arrives, and every capture/audio child and virtual `/dev/uinput` device is torn down immediately on detach or disconnect.
 
-![Zuko on-demand desktop streaming pipeline](diagrams/desktop-streaming.svg)
+![Zuko on-demand desktop streaming pipeline](/diagrams/desktop-streaming.svg)
 
 ## Backends (`--desktop-backend`)
 

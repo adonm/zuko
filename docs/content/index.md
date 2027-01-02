@@ -1,16 +1,14 @@
-<p align="center">
-  <img src="zuko-logo.svg" width="96" height="96" alt="Zuko logo">
-</p>
+---
+title: zuko
+short: Overview
+description: Private remote terminals and on-demand live desktop sharing in one native Blood binary — peer-to-peer WebRTC with zero inbound ports.
+---
 
-<h1 align="center">zuko</h1>
+:::warning[Pre-alpha notice]
+Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Review before high-risk production use.
+:::
 
-<p align="center">
-  Private remote terminals and on-demand live desktop sharing in one native <a href="https://github.com/anomalyco/blood">Blood</a> binary — peer-to-peer WebRTC with zero inbound ports.
-</p>
-
-> **Pre-alpha notice:** Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Review before high-risk production use.
-
-![Zuko system architecture](diagrams/architecture.svg)
+![Zuko system architecture](/diagrams/architecture.svg)
 
 ## Why zuko
 
@@ -33,4 +31,19 @@ zuko pair 'https://zuko.adonm.dev/app/#<code-here>' --as home
 zuko home
 ```
 
-Next: [Getting started](getting-started.md) · [Host daemon](host.md) · [Web PWA & CLI](clients.md) · [Live desktop](desktop.md) · [Protocol (zuko/1 & WebRTC)](protocol.md)
+## Explore
+
+:::cards
+::card[Getting started](./getting-started.md){icon=rocket}
+Install `zuko`, run your first host, and pair a browser or CLI in under a minute.
+::card[Host daemon](./host.md){icon=terminal}
+CLI flags, pairing codes, `systemd --user` setup, state paths, and `zuko doctor`.
+::card[Web PWA & CLI](./clients.md){icon=globe}
+Mobile-first browser PWA, durable pairing, `zuko pairs`, and headless RPC scripting.
+::card[Live desktop sharing](./desktop.md){icon=monitor}
+On-demand Gamescope, KMS/DRM, Wayland portal, and X11 streaming with hardware H.264, audio, and virtual gamepad.
+::card[Protocol (zuko/1 & WebRTC)](./protocol.md){icon=code}
+Dual `blood-p2p` endpoints, `ClientAuth`/`ServerAuth` handshake, AEAD framing, and lossless resume.
+::card[Security](./security.md){icon=shield}
+Host key pinning, single-use pairing, paste sanitization, view-only mode, and live revocation.
+:::

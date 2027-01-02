@@ -1,4 +1,7 @@
-# Web PWA & CLI
+---
+title: "Web PWA & CLI"
+description: "Connect with the installable Web PWA or native CLI, manage durable pairs, and automate sessions with capture/send."
+---
 
 ## Web PWA
 
@@ -10,7 +13,7 @@ The PWA lives in `web/` and is published at [zuko.adonm.dev/app/](https://zuko.a
 - **Persistent browser identity & hosts:** `localStorage` stores the device seed (`zuko.device_seed.v1`), saved hosts (`zuko.hosts.v1`), last host (`zuko.last_host.v1`), and optional TURN config (`zuko.turn.v1`). Each saved host stores `name`, `hostPubHex`, `rawPeerKeyHex` (the host's raw endpoint key from the pair response), `relayUrl`, a random 16-byte `resumeTokenHex`, and `lastUsed`. The device seed persists across pairs, so re-pairing the same browser reuses the same enrolled device key.
 - **Transport badges:** `Relayed` or `Direct · P2P` (`PathMode` from the WebRTC connection route). Direct is ICE/STUN UDP; relayed falls back to blind relayed DataChannel traffic.
 - **Terminal view:** Touch keyboard bridge, soft keys (`Esc`, `Tab`, sticky `Ctrl`/`Alt`, arrows, `|`, `/`, `~`, `-`, paste, keyboard), pinch/font sizing, visual-viewport adaptation, title updates. Paste is sanitized before sending. A read-only viewer sees a banner with **Take Over**.
-- **Desktop tab:** Switch between **Term** and **Desktop** on the same host entry. See [Live desktop sharing](desktop.md). The desktop channel opens a separate `BrowserEndpoint` with a fresh random signaling key per connect (same persistent device seed for `ClientAuth`) on `zuko-web/1` with channel kind `0x03`.
+- **Desktop tab:** Switch between **Term** and **Desktop** on the same host entry. See [Live desktop sharing](./desktop.md). The desktop channel opens a separate `BrowserEndpoint` with a fresh random signaling key per connect (same persistent device seed for `ClientAuth`) on `zuko-web/1` with channel kind `0x03`.
 - **TURN settings:** The landing page's **Advanced: TURN relay** panel stores a TURN URL/username/password in `localStorage` and adds it to the WebRTC ICE servers. URL query overrides (`?relay=`, `?turn=`, `?turnUser=`, `?turnPass=`) are also supported by `p2p_client.js`.
 
 ## Native CLI
@@ -25,15 +28,15 @@ The same binary is the client: `zuko pair`, `connect`, `capture`, and `send` dia
 | `zuko claim <code\|link> [opts]` | Alias for `pair` (`--label` is rewritten to `--as`) |
 | `zuko pair <input> [-a\|--as NAME] [--device-name NAME] [--url RELAY] [--no-connect]` | Pair using a 22-char code or URL; saves the long-lived pair by default (`--as` names the saved host locally, `--device-name` names this client on the host); connects unless `--no-connect` |
 | `zuko connect <name>` | Attach to a saved host (also accepts a 22-char code to pair, or a 64-hex host pubkey for an ad-hoc connection) |
-| `zuko host [opts]` | Run the host daemon — see [Host daemon](host.md) |
-| `zuko share [--url BASE] [--count N]` | Mint 1..8 single-use codes from the running local host, print link + code + QR (see [host.md](host.md)) |
+| `zuko host [opts]` | Run the host daemon — see [Host daemon](./host.md) |
+| `zuko share [--url BASE] [--count N]` | Mint 1..8 single-use codes from the running local host, print link + code + QR (see [host.md](./host.md)) |
 | `zuko capture <name> [-n\|--lines N]` | Print plain text from the host's VT mirror (default 40 lines); auto-spawns a detached 120×30 session for that device token if none exists |
 | `zuko send <name> <text...> [-e\|--enter] [--raw]` | Send text into the active remote PTY; args are joined with spaces; `--enter` appends CR; sanitized unless `--raw`; auto-spawns if needed |
 | `zuko pairs [ls\|rm\|clear] [target] [--hosts\|--devices] [--json] [--yes]` | List, revoke/remove (by name or key prefix, disconnecting live sessions immediately), or clear long-lived pairs |
 | `zuko ls [--saved-only\|--hosts\|--devices] [--json]` | Alias for `zuko pairs ls` (lists saved hosts, authorized devices with timestamps & `[online]` status, and local host status) |
 | `zuko rm <name-or-key> [--hosts\|--devices]` | Alias for `zuko pairs rm` (supports name, full key, or unambiguous >=6-char hex prefix; disconnects live host sessions) |
 | `zuko reset -y\|--yes` | Rotate `identity.key` and clear `hosts` and `devices` (`-y` required) |
-| `zuko doctor [--json]` | Diagnostics and desktop tool checks (see [host.md](host.md)) |
+| `zuko doctor [--json]` | Diagnostics and desktop tool checks (see [host.md](./host.md)) |
 | `zuko service install\|uninstall\|status` | Manage the `systemd --user` unit |
 | `zuko completions <bash\|zsh\|fish>` | Print shell completions |
 | `zuko help [sub]` | Show help (`help host` -> `host --help`) |

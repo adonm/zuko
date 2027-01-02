@@ -1,0 +1,14 @@
+{
+  "pages": [
+    "index",
+    "---Using zuko---",
+    "getting-started",
+    "host",
+    "clients",
+    "desktop",
+    "---Internals---",
+    "protocol",
+    "security",
+    "building"
+  ]
+}

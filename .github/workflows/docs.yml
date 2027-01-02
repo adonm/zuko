@@ -4,9 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "book.toml"
       - "docs/**"
-      - "theme/**"
       - "web/**"
       - "pkg/**"
       - "workspace.blood"
@@ -24,14 +22,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MDBOOK_VERSION: "0.5.4"
-  MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+  BLOODY_VERSION: "0.3.4"
+  BLOODY_SHA256: "b9c38dde3f21e880711eab9b061482b4c2262936ecf4532931865c0335a8f91f"
   BLOOD_VERSION: "0.0.28"
   BLOOD_CC: clang
 
 jobs:
   build:
-    name: build mdbook and PWA
+    name: build Bloody docs and PWA
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -44,18 +42,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
 
-      - name: Install mdBook ${{ env.MDBOOK_VERSION }}
+      - name: Install Bloody ${{ env.BLOODY_VERSION }}
         shell: bash
         run: |
           set -euo pipefail
-          archive="mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          url="https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/${archive}"
+          archive="bloody-${BLOODY_VERSION}-linux-x64.tar.gz"
+          url="https://github.com/madster456/bloody/releases/download/v${BLOODY_VERSION}/${archive}"
           curl -fsSL "$url" -o "${RUNNER_TEMP}/${archive}"
-          echo "${MDBOOK_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/mdbook"
-          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}/mdbook" mdbook
-          chmod +x "${RUNNER_TEMP}/mdbook/mdbook"
-          echo "${RUNNER_TEMP}/mdbook" >> "$GITHUB_PATH"
+          echo "${BLOODY_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/bloody-extract" "${RUNNER_TEMP}/bloody"
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}/bloody-extract"
+          install -m 0755 "$(find "${RUNNER_TEMP}/bloody-extract" -type f -name bloody | head -n 1)" "${RUNNER_TEMP}/bloody/bloody"
+          echo "${RUNNER_TEMP}/bloody" >> "$GITHUB_PATH"
 
       - name: Cache Blood toolchain
         id: blood-cache
@@ -105,35 +103,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh -n docs/install.sh
-          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")) + ["docs/zuko-logo.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'
+          sh -n docs/public/install.sh
+          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/public/diagrams/*.svg")) + ["docs/public/zuko-logo.svg", "docs/public/favicon.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'
 
-      - name: Build mdBook site and stage PWA under app/
+      - name: Build Bloody site and stage PWA under app/
         shell: bash
         run: |
           set -euo pipefail
-          mdbook --version
-          mdbook build
-          test -f target/book/index.html
-          test -f target/book/install.sh
-          test -f target/book/diagrams/architecture.svg
-          test -f target/book/diagrams/session-flow.svg
-          test -f target/book/diagrams/desktop-streaming.svg
-          mkdir -p target/book/app
-          cp -R web/. target/book/app/
-          cp "${RUNNER_TEMP}/zuko_vt.wasm" target/book/app/zuko_vt.wasm
-          chmod -R a+rX target/book
-          test -s target/book/app/index.html
-          test -s target/book/app/app.js
-          test -s target/book/app/desktop_input.js
-          test -s target/book/app/p2p_client.js
-          test -s target/book/app/session_crypto.js
-          test -s target/book/app/tiles.js
-          test -s target/book/app/vendor/p2p.js
-          test -s target/book/app/vt_wasm.js
-          test -s target/book/app/sw.js
-          test -s target/book/app/manifest.json
-          test -s target/book/app/zuko_vt.wasm
+          bloody --version
+          (cd docs && bloody check --strict && bloody build --strict)
+          test -f docs/out/index.html
+          test -f docs/out/install.sh
+          test -f docs/out/sitemap.xml
+          test -f docs/out/llms.txt
+          test -f docs/out/getting-started/index.html
+          test -f docs/out/getting-started.html
+          test -f docs/out/diagrams/architecture.svg
+          test -f docs/out/diagrams/session-flow.svg
+          test -f docs/out/diagrams/desktop-streaming.svg
+          mkdir -p docs/out/app
+          cp -R web/. docs/out/app/
+          cp "${RUNNER_TEMP}/zuko_vt.wasm" docs/out/app/zuko_vt.wasm
+          chmod -R a+rX docs/out
+          test -s docs/out/app/index.html
+          test -s docs/out/app/app.js
+          test -s docs/out/app/desktop_input.js
+          test -s docs/out/app/media_player.js
+          test -s docs/out/app/p2p_client.js
+          test -s docs/out/app/session_crypto.js
+          test -s docs/out/app/tiles.js
+          test -s docs/out/app/vendor/p2p.js
+          test -s docs/out/app/vt_wasm.js
+          test -s docs/out/app/sw.js
+          test -s docs/out/app/manifest.json
+          test -s docs/out/app/zuko_vt.wasm
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -141,7 +144,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
-          path: target/book
+          path: docs/out
 
   deploy:
     name: deploy to pages

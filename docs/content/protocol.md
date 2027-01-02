@@ -1,8 +1,11 @@
-# Protocol (zuko/1 & WebRTC)
+---
+title: "Protocol (zuko/1 & WebRTC)"
+description: "Wire protocol, blood-p2p WebRTC endpoints, mutual authentication, AES-256-GCM framing, and lossless terminal resume."
+---
 
 Version `0.13+` runs entirely over `anomalyco/blood-p2p` WebRTC (DTLS-SRTP + SCTP DataChannels) with ICE/STUN, direct UDP hole-punching when possible, and blind relay fallback. WebRTC DTLS secures the DataChannel transport; on raw browser channels an additional Ed25519/X25519/AES-256-GCM application layer pins the host identity because DTLS keys are not pinned to the host key.
 
-![Zuko pairing, mutual auth, and lossless resume flow](diagrams/session-flow.svg)
+![Zuko pairing, mutual auth, and lossless resume flow](/diagrams/session-flow.svg)
 
 ## Host endpoints and protocols
 
@@ -21,7 +24,7 @@ Connections on `ep_main` use `secret_key = device_seed`, so the host observes `c
 |---|---|---|
 | `0x01` | Terminal | `wire.blood` frames `[type u8][len u16 BE][payload]` |
 | `0x02` | RPC | One request + one reply, then stream close |
-| `0x03` | Desktop | Plain `DTAG_*` desktop messages (see [desktop.md](desktop.md)) |
+| `0x03` | Desktop | Plain `DTAG_*` desktop messages (see [desktop.md](./desktop.md)) |
 
 On raw `ep_raw` channels there is no StreamHello: the role is determined by the `ClientAuth` kind byte, and all streams use stream 0.
 

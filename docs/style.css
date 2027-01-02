@@ -1,0 +1,3 @@
+main img[src$=".svg"] {
+  border-radius: 12px;
+}

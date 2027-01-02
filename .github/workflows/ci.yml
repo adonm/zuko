@@ -11,6 +11,8 @@ permissions:
 env:
   BLOOD_VERSION: "0.0.28"
   BANDAGE_VERSION: "0.2.1"
+  BLOODY_VERSION: "0.3.4"
+  BLOODY_SHA256: "b9c38dde3f21e880711eab9b061482b4c2262936ecf4532931865c0335a8f91f"
   BLOOD_CC: clang
 
 jobs:
@@ -149,14 +151,23 @@ jobs:
           blood build zuko.main --release -o "${RUNNER_TEMP}/zuko"
           "${RUNNER_TEMP}/zuko" --version
 
-      - name: Verify wasm32 terminal engine build and SVG diagrams
+      - name: Verify wasm32 terminal engine build, scripts, SVGs, and Bloody docs
         if: matrix.check_wasm
         shell: bash
         run: |
           set -euo pipefail
           blood build zuko.web_vt --emit cdylib --target wasm32-unknown-unknown --release -o "${RUNNER_TEMP}/zuko_vt.wasm"
           test -s "${RUNNER_TEMP}/zuko_vt.wasm"
-          sh -n docs/install.sh
+          sh -n docs/public/install.sh
           bash -n scripts/build_p2p_vendor.sh
           bash -n scripts/e2e.sh
-          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/diagrams/*.svg")) + ["docs/zuko-logo.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'
+          python3 -c 'import glob, xml.etree.ElementTree as ET; files = sorted(glob.glob("docs/public/diagrams/*.svg")) + ["docs/public/zuko-logo.svg", "docs/public/favicon.svg"]; assert files; [ET.parse(p) for p in files]; print(f"ok: {len(files)} SVGs")'
+          archive="bloody-${BLOODY_VERSION}-linux-x64.tar.gz"
+          curl -fsSL "https://github.com/madster456/bloody/releases/download/v${BLOODY_VERSION}/${archive}" -o "${RUNNER_TEMP}/${archive}"
+          echo "${BLOODY_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/bloody-extract"
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}/bloody-extract"
+          BLOODY_BIN="$(find "${RUNNER_TEMP}/bloody-extract" -type f -name bloody | head -n 1)"
+          chmod +x "$BLOODY_BIN"
+          "$BLOODY_BIN" --version
+          (cd docs && "$BLOODY_BIN" check --strict && "$BLOODY_BIN" build --strict)

@@ -11,7 +11,7 @@ Private remote terminals and on-demand live desktop sharing in one native [Blood
 
 > **Pre-alpha notice:** Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Review before high-risk production use.
 
-![Zuko system architecture](docs/diagrams/architecture.svg)
+![Zuko system architecture](docs/public/diagrams/architecture.svg)
 
 ## Install
 
@@ -48,9 +48,9 @@ zuko home
 - **On-demand live desktop:** Dirty-tile RGBA streaming (64×64 tiles, raw DEFLATE level 1, browser `DecompressionStream('deflate-raw')`) from Gamescope (XWayland window capture), Wayland `xdg-desktop-portal` ScreenCast, X11 `x11grab`, or the pure-Blood `test` pattern. One capture session per attached desktop channel.
 - **Safe paste & scripting:** Paste strips ESC/C0/C1 controls, DEL, and Unicode BiDi overrides; `zuko capture` and `zuko send` expose plain-text scripting over a single-use RPC stream.
 
-![Zuko pairing, mutual auth, and lossless resume flow](docs/diagrams/session-flow.svg)
+![Zuko pairing, mutual auth, and lossless resume flow](docs/public/diagrams/session-flow.svg)
 
-See [zuko.adonm.dev](https://zuko.adonm.dev/) for full [host](docs/host.md), [PWA/CLI](docs/clients.md), [live desktop](docs/desktop.md), [protocol](docs/protocol.md), [security](docs/security.md), and [build](docs/building.md) docs.
+See [zuko.adonm.dev](https://zuko.adonm.dev/) for full [host](docs/content/host.md), [PWA/CLI](docs/content/clients.md), [live desktop](docs/content/desktop.md), [protocol](docs/content/protocol.md), [security](docs/content/security.md), and [build](docs/content/building.md) docs.
 
 ## License
 

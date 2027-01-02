@@ -1,6 +1,11 @@
-# Security
+---
+title: "Security"
+description: "Transport encryption, host identity pinning, device authorization, input safeguards, and live revocation."
+---
 
-> **Pre-alpha notice:** Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Do not rely on them for high-risk production deployments without independent review.
+:::warning[Pre-alpha notice]
+Blood's standard library and `pkg/crypto` are unaudited, `crypto.awslc` links static AWS-LC/Argon2 archives via FFI (`allow_ffi: true`), `anomalyco/blood-p2p` is a pre-alpha WebRTC/ICE/DTLS/SCTP stack, and `pkg/pty` uses FFI. Do not rely on them for high-risk production deployments without independent review.
+:::
 
 ## Transport and relay model
 

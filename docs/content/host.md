@@ -1,4 +1,7 @@
-# Host daemon
+---
+title: "Host daemon"
+description: "Configure zuko host flags, pairing codes, runtime state, diagnostics, and systemd user services."
+---
 
 `zuko host` is a single native Blood process that owns both `blood-p2p` endpoints, the PTY mirror sessions, the per-channel desktop sessions, the loopback control socket, and the LAN static PWA server. There is no HTTP/WebSocket application server: sessions and pairing run over WebRTC DataChannels.
 

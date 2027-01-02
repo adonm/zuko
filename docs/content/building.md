@@ -1,4 +1,7 @@
-# Building & CI
+---
+title: "Building & CI"
+description: "Workspace layout, Blood toolchain prerequisites, local build/test/docs commands, and GitHub Actions pipelines."
+---
 
 ## Workspace layout
 
@@ -8,7 +11,7 @@
 | `pkg/web_vt` | `zuko.web_vt` | Pure-Blood `pkg/vt` VT500/xterm emulator compiled to `wasm32-unknown-unknown` → `web/zuko_vt.wasm` |
 | `web/` | — | Static PWA: `index.html`, `app.css`, `app.js`, `desktop_input.js`, `p2p_client.js`, `session_crypto.js`, `tiles.js`, `vendor/p2p.js`, `vt_wasm.js`, `zuko_vt.wasm`, `manifest.json`, `sw.js`, icons |
 | `scripts/` | — | `e2e.sh`, `e2e_browser.mjs`, `test_web_p2p.mjs`, `build_p2p_vendor.sh` |
-| `docs/` | — | mdBook source, light/dark SVG diagrams (`docs/diagrams/*.svg`), and `docs/install.sh` |
+| `docs/` | — | [Bloody](https://bloodydocs.com) docs site (`docs/bloody.json`, `docs/content/`), light/dark SVG diagrams (`docs/public/diagrams/*.svg`), and `docs/public/install.sh` |
 
 ## Dependencies
 
@@ -20,7 +23,7 @@
 - **`bandage` `0.2.1`** (optional locally; enforced in CI)
 - **`lld` (`wasm-ld`)** — only when rebuilding `web/zuko_vt.wasm`
 - **Node.js ≥ 22** — for `scripts/test_web_p2p.mjs` (Node 24 in CI) and `scripts/e2e_browser.mjs` (needs global `WebSocket`/`fetch`)
-- **`mdbook` `0.5.4`** — only to preview this docs site locally
+- **`bloody` `0.3.4`** — only to check/preview this docs site locally
 - **`bun`** (or `mise` with `bun@1.4.5`) — only to rebuild `web/vendor/p2p.js`; `curl` is used if fetching pinned upstream TS files
 
 ## Common commands
@@ -49,8 +52,8 @@ bash scripts/e2e.sh
 # Rebuild the vendored browser blood-p2p SDK bundle
 bash scripts/build_p2p_vendor.sh
 
-# Preview the docs site locally
-mdbook serve --open
+# Check and preview the docs site locally
+(cd docs && bloody check --strict && bloody dev)
 ```
 
 Environment overrides: `BLOOD_TOOLCHAIN=0.0.28`, `BLOOD_CC` (e.g. `/usr/bin/clang`). When manifests change, regenerate `package.lock` with `blood pkg lock` (the lock enforces the explicit `grants` in `workspace.blood`). `scripts/build_p2p_vendor.sh` fetches the pinned `blood-p2p` SDK TS sources (`browser.ts`, `signal.ts`, `pair-token.ts`, `types.ts`, `stun.ts`) from `raw.githubusercontent.com` unless `P2P_SRC_DIR` is set, builds `web/vendor/p2p.js` (~40.5 KB ES module) with `bun` from `PATH`/`BUN`/`mise`, and honors `P2P_VENDOR_OUT`.
@@ -63,6 +66,6 @@ Environment overrides: `BLOOD_TOOLCHAIN=0.0.28`, `BLOOD_CC` (e.g. `/usr/bin/clan
 
 ## GitHub Actions
 
-- **[CI](https://github.com/adonm/zuko/actions/workflows/ci.yml):** Matrix `linux-x86_64`, `linux-arm64`, `macos-arm64`. Installs Blood `0.0.28` and `bandage` `0.2.1`, caches `~/.cache/blood/v1/pkgs`, runs `blood pkg fetch`, `bandage`, `blood check --all-errors`, `blood lint`, `blood test pkg/zuko pkg/web_vt`, `node scripts/test_web_p2p.mjs` (Node 24), and the release build + `--version` smoke test. On `linux-x86_64` it also builds `zuko_vt.wasm`, checks `sh -n docs/install.sh`, `bash -n` for the shell scripts, and validates all SVGs (`docs/diagrams/*.svg` + `docs/zuko-logo.svg`) with Python ElementTree.
-- **[Docs](https://github.com/adonm/zuko/actions/workflows/docs.yml):** Builds the wasm VT engine, validates SVGs and `install.sh`, builds mdBook into `target/book`, copies `web/` plus the freshly built `zuko_vt.wasm` into `target/book/app/` (service worker scope `/app/`), and deploys to GitHub Pages: mdBook at [zuko.adonm.dev](https://zuko.adonm.dev/) and the PWA at [zuko.adonm.dev/app/](https://zuko.adonm.dev/app/).
-- **[Release](https://github.com/adonm/zuko/actions/workflows/release.yml):** On `v*` tags (or manual dispatch), builds `zuko-<tag>-<target>.tar.gz` containing `zuko`, `web/` (with freshly built `zuko_vt.wasm` on `linux-x86_64` and the prebuilt `web/vendor/p2p.js`), `LICENSE`, and `README.md` for all three targets, generates `SHA256SUMS.txt`, and publishes to GitHub Releases. `docs/install.sh` verifies the SHA-256 and installs `~/.local/share/zuko/{zuko,web}` plus a symlink in `~/.local/bin/zuko`.
+- **[CI](https://github.com/adonm/zuko/actions/workflows/ci.yml):** Matrix `linux-x86_64`, `linux-arm64`, `macos-arm64`. Installs Blood `0.0.28` and `bandage` `0.2.1`, caches `~/.cache/blood/v1/pkgs`, runs `blood pkg fetch`, `bandage`, `blood check --all-errors`, `blood lint`, `blood test pkg/zuko pkg/web_vt`, `node scripts/test_web_p2p.mjs` (Node 24), and the release build + `--version` smoke test. On `linux-x86_64` it also builds `zuko_vt.wasm`, checks `sh -n docs/public/install.sh`, `bash -n` for the shell scripts, validates all SVGs (`docs/public/diagrams/*.svg`, `docs/public/zuko-logo.svg`, `docs/public/favicon.svg`) with Python ElementTree, and runs `bloody check --strict` + `bloody build --strict` on `docs/`.
+- **[Docs](https://github.com/adonm/zuko/actions/workflows/docs.yml):** Builds the wasm VT engine, validates SVGs and `docs/public/install.sh`, checks and builds the [Bloody](https://bloodydocs.com) site into `docs/out`, copies `web/` plus the freshly built `zuko_vt.wasm` into `docs/out/app/` (service worker scope `/app/`), and deploys to GitHub Pages: Bloody docs at [zuko.adonm.dev](https://zuko.adonm.dev/) and the PWA at [zuko.adonm.dev/app/](https://zuko.adonm.dev/app/).
+- **[Release](https://github.com/adonm/zuko/actions/workflows/release.yml):** On `v*` tags (or manual dispatch), builds `zuko-<tag>-<target>.tar.gz` containing `zuko`, `web/` (with freshly built `zuko_vt.wasm` on `linux-x86_64` and the prebuilt `web/vendor/p2p.js`), `LICENSE`, and `README.md` for all three targets, generates `SHA256SUMS.txt`, and publishes to GitHub Releases. `docs/public/install.sh` (served at `https://zuko.adonm.dev/install.sh`) verifies the SHA-256 and installs `~/.local/share/zuko/{zuko,web}` plus a symlink in `~/.local/bin/zuko`.
