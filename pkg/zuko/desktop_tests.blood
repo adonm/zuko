@@ -157,7 +157,11 @@ test "tile payload splitting stays under 200k and reconstructs frame" {
 
 test "desktop test backend session emits info, tiles, inputs and closes cleanly" {
     provide { std.sys.Host, GamepadSys } {
-        let ds = start_desktop_session("test", 320u16, 180u16, 10u8)
+        let ds = start_desktop_session("test", DesktopAttachOpts {
+            max_w: 320u16, max_h: 180u16, fps: 10u8,
+            want_h264: false, want_audio: false, want_webrtc: false, bitrate_kbps: 0u16,
+            turn: DesktopTurnCfg { url: "", user: "", pass: "" },
+        })
         defer close_desktop_session(move ds)
         assert desktop_backend_name(ds) == "test-pattern"
         let msgs1 = desktop_poll_messages(mut ds, 0u64)
@@ -187,7 +191,7 @@ test "desktop test backend session emits info, tiles, inputs and closes cleanly"
             DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: true }, DesktopClientMsg.Key { keysym: 0xff1bu32, pressed: false },
             DesktopClientMsg.Gamepad { active: true, buttons: GP_BTN_A | GP_DPAD_UP, lx: -16384i16, ly: 16384i16, rx: 32767i16, ry: -32768i16, lt: 128u8, rt: 255u8 },
             DesktopClientMsg.Gamepad { active: false, buttons: 0u16, lx: 0i16, ly: 0i16, rx: 0i16, ry: 0i16, lt: 0u8, rt: 0u8 },
-            DesktopClientMsg.Attach { token: [0u8; 16], max_width: 320u16, max_height: 180u16, fps: 10u8, want_h264: false },
+            DesktopClientMsg.Attach { token: [0u8; 16], max_width: 320u16, max_height: 180u16, fps: 10u8, want_h264: false, want_audio: false, want_webrtc: false, bitrate_kbps: 0u16 },
             DesktopClientMsg.Unknown { tag: 0x77u8 },
         ] { desktop_handle_input(mut ds, m) }
 
@@ -259,4 +263,170 @@ test "desktop gamepad wire round-trip and fallback keysyms" {
     assert gp_fallback_keysym(GP_BTN_RB) == 0xff56u32
     assert gp_fallback_keysym(GP_DPAD_UP) == 0xff52u32
     assert gp_fallback_keysym(0x0200u16) == 0u32
+}
+
+test "desktop extended attach, rel mouse, rtc signal, video and audio wire codecs" {
+    // 25-byte extended ATTACH
+    let att: Vec<u8> = [DTAG_ATTACH]
+    for _i in 0u64..16u64 { att.push_byte(0xAAu8) }
+    att.push_u16_be(1920u16)
+    att.push_u16_be(1080u16)
+    att.push_byte(60u8)
+    att.push_byte(ATTACH_FLAG_H264 | ATTACH_FLAG_AUDIO | ATTACH_FLAG_WEBRTC)
+    att.push_u16_be(14000u16)
+    let dec_att = decode_desktop_client_msg(att.view_of())?
+    assert dec_att == DesktopClientMsg.Attach {
+        token: [0xAAu8; 16], max_width: 1920u16, max_height: 1080u16, fps: 60u8,
+        want_h264: true, want_audio: true, want_webrtc: true, bitrate_kbps: 14000u16,
+    }
+
+    // POINTER_REL
+    let rel: Vec<u8> = [DTAG_POINTER_REL]
+    rel.push_u16_be((-24i16.to_i32() & 0xffffi32).to_u16())
+    rel.push_u16_be(18u16)
+    assert decode_desktop_client_msg(rel.view_of())? == DesktopClientMsg.PointerRel { dx: -24i16, dy: 18i16 }
+
+    // RTC_SIGNAL_IN
+    let rtc: Vec<u8> = [DTAG_RTC_SIGNAL_IN]
+    rtc.push_str("{\"type\":\"answer\"}")
+    assert decode_desktop_client_msg(rtc.view_of())? == DesktopClientMsg.RtcSignal { json: "{\"type\":\"answer\"}" }
+
+    // Video chunking (multi-fragment + keyframe)
+    let au = Vec.filled<u8>(250u64, 0x5Au8)
+    let chunks: Vec<Vec<u8>> = []
+    encode_desktop_video_chunks(au.view_of(), true, 7u16, 12345u32, 100u64, mut chunks)
+    assert chunks.len() == 3u64
+    assert chunks[0u64][0u64] == DTAG_VIDEO && chunks[0u64][1u64] == (VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_MORE) && chunks[0u64].len() == 108u64
+    assert chunks[1u64][1u64] == (VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_MORE) && chunks[1u64].len() == 108u64
+    assert chunks[2u64][1u64] == VIDEO_FLAG_KEYFRAME && chunks[2u64].len() == 58u64
+    assert std.bytes.load_u16_be(chunks[0u64].view_of(), 2u64) == 7u16
+    assert std.bytes.load_u32_be(chunks[0u64].view_of(), 4u64) == 12345u32
+
+    // Audio & RTC outbound encoders
+    let a = encode_desktop_audio(9u16, 40u32, [0x11u8, 0x22u8, 0x33u8])
+    assert a.len() == 10u64 && a[0u64] == DTAG_AUDIO && std.bytes.load_u16_be(a.view_of(), 1u64) == 9u16
+    let r = encode_desktop_rtc_signal("{\"type\":\"offer\"}")
+    assert r[0u64] == DTAG_RTC_SIGNAL && std.text.from_utf8_lossy(r.view_of()[1u64..r.len()]) == "{\"type\":\"offer\"}"
+
+    // Bitrate autoscaling
+    assert dt_choose_bitrate_kbps(1920u16, 1080u16, 60u8, 0u16) == 14000u16
+    assert dt_choose_bitrate_kbps(1280u16, 720u16, 30u8, 0u16) == 5500u16
+    assert dt_choose_bitrate_kbps(1280u16, 720u16, 60u8, 8000u16) == 8000u16
+}
+
+priv fn dt_test_push_flv_tag(mut dst: std.bytes.Bytes, tag_type: u8, ts_ms: u32, body: [u8]) {
+    let sz = body.len
+    dst.push_byte(tag_type)
+    dst.push_byte(((sz >> 16u64) & 0xFFu64).to_u8())
+    dst.push_byte(((sz >> 8u64) & 0xFFu64).to_u8())
+    dst.push_byte((sz & 0xFFu64).to_u8())
+    dst.push_byte(((ts_ms >> 16u32) & 0xFFu32).to_u8())
+    dst.push_byte(((ts_ms >> 8u32) & 0xFFu32).to_u8())
+    dst.push_byte((ts_ms & 0xFFu32).to_u8())
+    dst.push_byte(((ts_ms >> 24u32) & 0xFFu32).to_u8())
+    dst.push_byte(0u8); dst.push_byte(0u8); dst.push_byte(0u8)
+    dst.push_bytes(body)
+    let prev = (11u64 + sz).to_u32()
+    dst.push_byte(((prev >> 24u32) & 0xFFu32).to_u8())
+    dst.push_byte(((prev >> 16u32) & 0xFFu32).to_u8())
+    dst.push_byte(((prev >> 8u32) & 0xFFu32).to_u8())
+    dst.push_byte((prev & 0xFFu32).to_u8())
+}
+
+test "FlvH264Parser converts AVCC sequence header, IDR and delta frames to Annex-B" {
+    let buf = std.bytes.Bytes.new()
+    // FLV header (9 bytes) + prev tag size 0 (4 bytes)
+    buf.push_bytes([0x46u8, 0x4Cu8, 0x56u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x09u8, 0u8, 0u8, 0u8, 0u8])
+    // Video tag 1: AVC sequence header (avcC with 1 SPS [0x67,0x42,0xe0,0x1f] and 1 PPS [0x68,0xce,0x3c,0x80])
+    let seq_body: [u8; 22] = [
+        0x17u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x42u8, 0xe0u8, 0x1fu8, 0xffu8,
+        0xe1u8, 0x00u8, 0x04u8, 0x67u8, 0x42u8, 0xe0u8, 0x1fu8,
+        0x01u8, 0x00u8, 0x04u8, 0x68u8, 0xceu8,
+    ]
+    // Fix exact avcC length for 2-byte PPS
+    let seq_v: Vec<u8> = []
+    seq_v.push_bytes(seq_body)
+    seq_v[19u64] = 2u8
+    dt_test_push_flv_tag(mut buf, 9u8, 0u32, seq_v.view_of())
+
+    // Video tag 2: IDR frame (nal len=3, [0x65, 0x88, 0x84])
+    let idr_body: [u8; 12] = [0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x65u8, 0x88u8, 0x84u8]
+    dt_test_push_flv_tag(mut buf, 9u8, 17u32, idr_body)
+
+    // Video tag 3: P-frame (nal len=2, [0x41, 0x9a])
+    let p_body: [u8; 11] = [0x27u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x41u8, 0x9au8]
+    dt_test_push_flv_tag(mut buf, 9u8, 33u32, p_body)
+
+    let parser = FlvH264Parser.new()
+    let frames: Vec<H264Frame> = []
+    parser.parse_from_buf(mut buf, mut frames)
+    assert frames.len() == 2u64
+    assert frames[0u64].keyframe && frames[0u64].pts_ms == 17u32
+    // Expected: [0,0,0,1, 0x67,0x42,0xe0,0x1f, 0,0,0,1, 0x68,0xce, 0,0,0,1, 0x65,0x88,0x84] = 21 bytes
+    assert frames[0u64].data.len() == 21u64
+    assert frames[0u64].data[4u64] == 0x67u8 && frames[0u64].data[12u64] == 0x68u8 && frames[0u64].data[18u64] == 0x65u8
+    assert !frames[1u64].keyframe && frames[1u64].pts_ms == 33u32
+    assert frames[1u64].data.len() == 6u64 && frames[1u64].data[4u64] == 0x41u8
+}
+
+priv fn dt_test_push_ogg_page(mut dst: std.bytes.Bytes, payload: [u8]) {
+    // OggS header (27 bytes) + segment table + payload
+    dst.push_bytes([0x4Fu8, 0x67u8, 0x67u8, 0x53u8])
+    for _i in 0u64..22u64 { dst.push_byte(0u8) }
+    let full_segs = payload.len / 255u64
+    let rem = payload.len % 255u64
+    dst.push_byte((full_segs + 1u64).to_u8())
+    for _s in 0u64..full_segs { dst.push_byte(255u8) }
+    dst.push_byte(rem.to_u8())
+    dst.push_bytes(payload)
+}
+
+test "OggOpusParser skips OpusHead/OpusTags and extracts multi-segment Opus packets" {
+    let buf = std.bytes.Bytes.new()
+    dt_test_push_ogg_page(mut buf, std.bytes.of_str("OpusHead12345678").view_of())
+    dt_test_push_ogg_page(mut buf, std.bytes.of_str("OpusTags12345678").view_of())
+    let p1 = Vec.filled<u8>(300u64, 0xABu8)
+    dt_test_push_ogg_page(mut buf, p1.view_of())
+    dt_test_push_ogg_page(mut buf, [0x10u8, 0x20u8, 0x30u8])
+
+    let parser = OggOpusParser.new()
+    let pkts: Vec<Vec<u8>> = []
+    parser.parse_from_buf(mut buf, mut pkts)
+    assert pkts.len() == 2u64
+    assert pkts[0u64].len() == 300u64 && pkts[0u64][0u64] == 0xABu8 && pkts[0u64][299u64] == 0xABu8
+    assert pkts[1u64].len() == 3u64 && pkts[1u64][2u64] == 0x30u8
+}
+
+test "parse_helper_packets and desktop_queue_push low-latency bounds" {
+    let buf = std.bytes.Bytes.new()
+    // 'V' video frame: flags=1, pts=42, data=[0,0,0,1,0x65]
+    buf.push_bytes([0x56u8, 0u8, 0u8, 0u8, 10u8, 1u8, 0u8, 0u8, 0u8, 42u8, 0u8, 0u8, 0u8, 1u8, 0x65u8])
+    // 'R' rtc signal: "{}"
+    buf.push_bytes([0x52u8, 0u8, 0u8, 0u8, 2u8, 0x7Bu8, 0x7Du8])
+    // 'S' status: code=0, "input:portal"
+    let st = std.bytes.of_str("input:portal")
+    buf.push_bytes([0x53u8, 0u8, 0u8, 0u8, (1u64 + st.len()).to_u8(), 0u8])
+    buf.push_bytes(st.view_of())
+
+    let pkts: Vec<HelperPacket> = []
+    parse_helper_packets(mut buf, mut pkts)
+    assert pkts.len() == 3u64
+
+    // Low-latency desktop TX queue caps delta video & flushes deltas on fresh keyframe
+    let txq: Vec<Vec<u8>> = []
+    for i in 0u64..8u64 {
+        let ok = desktop_queue_push(mut txq, [DTAG_VIDEO, 0u8, 0u8, i.to_u8(), 0u8, 0u8, 0u8, 0u8, 0x41u8])
+        if i < 6u64 { assert ok } else { assert !ok }
+    }
+    assert txq.len() == 6u64
+    assert desktop_queue_push(mut txq, [DTAG_VIDEO, VIDEO_FLAG_KEYFRAME, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0x65u8])
+    assert txq.len() == 1u64 && (txq[0u64][1u64] & VIDEO_FLAG_KEYFRAME) != 0u8
+
+    // Audio caps at 4 packets, control packets always accepted
+    for _a in 0u64..8u64 { let _ = desktop_queue_push(mut txq, encode_desktop_audio(1u16, 20u32, [1u8, 2u8])) }
+    let acnt: u64 = 0u64
+    for q in txq { if q[0u64] == DTAG_AUDIO { acnt += 1u64 } }
+    assert acnt == 4u64
+    assert desktop_queue_push(mut txq, encode_desktop_status(0u8, "audio:opus"))
 }

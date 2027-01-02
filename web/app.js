@@ -2,11 +2,16 @@ import { loadBloodVt } from './vt_wasm.js';
 import {
   TerminalConnection, DesktopConnection, pairWithInput, listSavedHosts, getHostByName,
   removeHost, touchHost, sanitizePasteText, keyToX11Keysym, encodeTakeover, encodeResize,
-  encodePointerMove, encodePointerBtn, encodePointerScroll, encodeDesktopKey, encodeKeyframeRequest, encodeDesktopGamepad,
+  encodePointerMove, encodePointerRel, encodePointerBtn, encodePointerScroll, encodeDesktopKey,
+  encodeKeyframeRequest, encodeDesktopGamepad, encodeDesktopRtcSignal,
   TAG_DATA, TAG_RESUMED, TAG_OWNERSHIP, TAG_DATA_CHUNK, TAG_ERROR, RESUME_MODE_REHYDRATE,
-  getTurnConfig, setTurnConfig, textEnc, textDec,
+  getTurnConfig, setTurnConfig, getIceServers, textEnc, textDec,
 } from './p2p_client.js';
 import { drawTileOps } from './tiles.js';
+import {
+  H264VideoPlayer, OpusAudioPlayer, WebRtcMediaReceiver,
+  supportsWebCodecsH264, probeWebCodecsH264, supportsWebCodecsOpus,
+} from './media_player.js';
 import {
   MIN_ZOOM, MAX_ZOOM, ZOOM_STEP, clampNorm, MODIFIER_KEYSYMS, DESKTOP_SHORTCUTS,
   resolveDesktopKeysym, computeDesktopViewport, screenToNorm, normToScreen,
@@ -39,17 +44,19 @@ const TERM_KEY_MAP = {
 
 const DOM_IDS = {
   appEl: 'app', canvas: 'term-canvas', stage: 'terminal-stage', deskView: 'desktop-view',
-  deskVideoWrap: 'desktop-video-wrap', deskCanvas: 'desktop-canvas', deskCursorEl: 'desk-cursor',
+  deskVideoWrap: 'desktop-video-wrap', deskVideo: 'desktop-video', deskCanvas: 'desktop-canvas', deskCursorEl: 'desk-cursor',
   deskRippleEl: 'desk-ripple', deskHintEl: 'desk-hint', deskHud: 'desktop-hud',
   gamepadPanel: 'gamepad-panel', gpStatusBadge: 'gp-status-badge', gpKnobLeft: 'gp-knob-left', gpKnobRight: 'gp-knob-right', extraKeysEl: 'extra-keys', deskKeysEl: 'desktop-keys',
   deskKbdStrip: 'desk-kbd-strip', deskKeysPop: 'desk-keys-pop', deskMorePop: 'desk-more-pop',
   btnDeskMode: 'btn-desk-mode', iconModeTrackpad: 'icon-mode-trackpad', iconModeTouch: 'icon-mode-touch',
   labelDeskMode: 'label-desk-mode', btnDeskRclick: 'btn-desk-rclick', btnDeskKbd: 'btn-desk-kbd',
-  btnDeskKeys: 'btn-desk-keys', btnDeskGamepad: 'btn-desk-gamepad', btnDeskFull: 'btn-desk-full',
+  btnDeskKeys: 'btn-desk-keys', btnDeskAudio: 'btn-desk-audio', iconAudioOff: 'icon-audio-off', iconAudioOn: 'icon-audio-on',
+  btnDeskGamepad: 'btn-desk-gamepad', btnDeskFull: 'btn-desk-full',
   btnDeskZoomLabel: 'btn-desk-zoom-label', btnDeskMore: 'btn-desk-more', btnDeskRestore: 'btn-desk-restore',
-  btnZoomReset: 'btn-zoom-reset', btnDragChip: 'btn-drag-chip', btnRclickChip: 'btn-rclick-chip',
-  btnPopMode: 'btn-pop-mode', btnPopDrag: 'btn-pop-drag', btnPopZoom: 'btn-pop-zoom',
-  btnPopGamepad: 'btn-pop-gamepad', btnPopFull: 'btn-pop-full',
+  btnZoomReset: 'btn-zoom-reset', btnDragChip: 'btn-drag-chip', btnRclickChip: 'btn-rclick-chip', btnLockChip: 'btn-lock-chip',
+  btnPopMode: 'btn-pop-mode', btnPopDrag: 'btn-pop-drag', btnPopLock: 'btn-pop-lock', btnPopAudio: 'btn-pop-audio',
+  btnPopZoom: 'btn-pop-zoom', btnPopGamepad: 'btn-pop-gamepad', btnPopFull: 'btn-pop-full',
+  selDeskRes: 'sel-desk-res', selDeskFps: 'sel-desk-fps', selDeskKbps: 'sel-desk-kbps', selDeskCodec: 'sel-desk-codec',
   modeTermBtn: 'btn-mode-term', modeDeskBtn: 'btn-mode-desk', mobileInput: 'mobile-input',
   statusPill: 'status-pill', titleEl: 'term-title', pathBadge: 'path-badge',
   overlay: 'overlay-banner', overlayMsg: 'overlay-message', overlayBtn: 'btn-overlay-pair',
@@ -73,6 +80,11 @@ class ZukoWebApp {
       deskCursor: { nx: 32768, ny: 32768 },
       deskInputMode: 'trackpad', deskTouchActive: coarse, deskUsingMouse: !coarse,
       deskGamepadOpen: false, deskDragLock: false, deskNextRight: false, deskZen: false,
+      deskPointerLocked: false, deskAudioMuted: true, deskAudioHostOn: false,
+      deskRtcActive: false, deskRtcDisabled: false, deskH264Supported: supportsWebCodecsH264(),
+      deskInfo: null, deskStats: null, deskRemoteW: 0, deskRemoteH: 0,
+      h264Player: null, audioPlayer: null, rtcReceiver: null,
+      deskPrefs: { res: 'auto', fps: 'auto', kbps: '0', codec: 'auto' },
       deskMods: { ctrl: false, alt: false, shift: false, super: false },
       heldDeskKeys: new Map(), heldMouseButtons: new Set(),
       gpCtrl: new VirtualGamepadController(), gpActiveSent: false, gpLastSent: null, gpRaf: 0, gpQamTimers: [], gpHostState: 'idle', gpPhysCount: 0, deskRippleTimer: null, deskHintTimer: null, deskHintShown: false,
@@ -330,17 +342,34 @@ class ZukoWebApp {
 
   drawDesktopFrame() {
     const { sw, sh } = this.getStageSize(), dpr = window.devicePixelRatio || 1;
-    const iw = this.deskFrameCanvas?.width || 16, ih = this.deskFrameCanvas?.height || 9;
+    const h264Frame = this.h264Player?.lastFrame || null;
+    const iw = (this.deskRtcActive && this.deskVideo?.videoWidth)
+      || h264Frame?.displayWidth || this.deskRemoteW || this.deskFrameCanvas?.width || 16;
+    const ih = (this.deskRtcActive && this.deskVideo?.videoHeight)
+      || h264Frame?.displayHeight || this.deskRemoteH || this.deskFrameCanvas?.height || 9;
     const vp = computeDesktopViewport(sw, sh, iw, ih, this.deskZoom, this.deskPanX, this.deskPanY);
     this.deskVp = vp; this.deskZoom = vp.zoom; this.deskPanX = vp.panX; this.deskPanY = vp.panY;
 
-    this.deskCtx.setTransform(1, 0, 0, 1, 0, 0);
-    this.deskCtx.fillStyle = '#000';
-    this.deskCtx.fillRect(0, 0, this.deskCanvas.width, this.deskCanvas.height);
-    this.deskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (this.deskFrameCanvas) {
+    if (this.deskRtcActive && this.deskVideo) {
+      this.deskVideo.hidden = false;
+      this.deskVideo.style.left = `${vp.x}px`;
+      this.deskVideo.style.top = `${vp.y}px`;
+      this.deskVideo.style.width = `${vp.w}px`;
+      this.deskVideo.style.height = `${vp.h}px`;
+      this.deskCtx.setTransform(1, 0, 0, 1, 0, 0);
+      this.deskCtx.clearRect(0, 0, this.deskCanvas.width, this.deskCanvas.height);
+    } else {
+      if (this.deskVideo && !this.deskVideo.hidden) this.deskVideo.hidden = true;
+      this.deskCtx.setTransform(1, 0, 0, 1, 0, 0);
+      this.deskCtx.fillStyle = '#000';
+      this.deskCtx.fillRect(0, 0, this.deskCanvas.width, this.deskCanvas.height);
+      this.deskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       this.deskCtx.imageSmoothingEnabled = vp.zoom < 2.2;
-      this.deskCtx.drawImage(this.deskFrameCanvas, vp.x, vp.y, vp.w, vp.h);
+      if (h264Frame) {
+        this.deskCtx.drawImage(h264Frame, vp.x, vp.y, vp.w, vp.h);
+      } else if (this.deskFrameCanvas) {
+        this.deskCtx.drawImage(this.deskFrameCanvas, vp.x, vp.y, vp.w, vp.h);
+      }
     }
     this.updateDeskCursorVisual();
     this.syncZoomUI();
@@ -633,6 +662,21 @@ class ZukoWebApp {
     this.btnDeskGamepad.setAttribute('aria-pressed', String(this.deskGamepadOpen));
     this.btnPopGamepad.setAttribute('aria-pressed', String(this.deskGamepadOpen));
 
+    const audioOn = !this.deskAudioMuted;
+    if (this.btnDeskAudio) this.btnDeskAudio.setAttribute('aria-pressed', String(audioOn));
+    if (this.iconAudioOff) this.iconAudioOff.hidden = audioOn;
+    if (this.iconAudioOn) this.iconAudioOn.hidden = !audioOn;
+    if (this.btnPopAudio) {
+      this.btnPopAudio.setAttribute('aria-pressed', String(audioOn));
+      this.btnPopAudio.textContent = audioOn ? 'Audio: On' : 'Audio: Off';
+    }
+    if (this.btnLockChip) this.btnLockChip.hidden = !this.deskPointerLocked;
+    if (this.btnPopLock) {
+      this.btnPopLock.setAttribute('aria-pressed', String(this.deskPointerLocked));
+      this.btnPopLock.textContent = this.deskPointerLocked ? 'Unlock Mouse' : 'Lock Mouse (FPS)';
+    }
+    if (this.deskView) this.deskView.dataset.rtc = String(this.deskRtcActive);
+
     const isFull = Boolean(document.fullscreenElement) || this.deskZen;
     this.btnDeskFull.setAttribute('aria-pressed', String(isFull));
     this.btnPopFull.setAttribute('aria-pressed', String(isFull));
@@ -669,10 +713,111 @@ class ZukoWebApp {
     this.wheelAcc.reset();
   }
 
+  loadDeskPrefs() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('zuko.stream.v1') || '{}');
+      if (saved && typeof saved === 'object') {
+        this.deskPrefs = {
+          res: saved.res || 'auto',
+          fps: saved.fps || 'auto',
+          kbps: String(saved.kbps ?? '0'),
+          codec: saved.codec || 'auto',
+        };
+      }
+    } catch {}
+    if (this.selDeskRes) this.selDeskRes.value = this.deskPrefs.res;
+    if (this.selDeskFps) this.selDeskFps.value = this.deskPrefs.fps;
+    if (this.selDeskKbps) this.selDeskKbps.value = this.deskPrefs.kbps;
+    if (this.selDeskCodec) this.selDeskCodec.value = this.deskPrefs.codec;
+  }
+
+  saveDeskPrefs() {
+    try { localStorage.setItem('zuko.stream.v1', JSON.stringify(this.deskPrefs)); } catch {}
+  }
+
+  buildDesktopAttachOpts() {
+    const narrow = window.innerWidth < 700;
+    const wantTilesOnly = this.deskPrefs.codec === 'tiles';
+    const canH264 = !wantTilesOnly && !this.deskH264Disabled && this.deskH264Supported;
+    const canRtc = !wantTilesOnly && !this.deskRtcDisabled && typeof RTCPeerConnection === 'function';
+    let maxW = narrow ? 960 : (canH264 ? 1920 : 1280);
+    let maxH = narrow ? 540 : (canH264 ? 1080 : 720);
+    if (this.deskPrefs.res === '1280x720') { maxW = 1280; maxH = 720; }
+    else if (this.deskPrefs.res === '1920x1080') { maxW = 1920; maxH = 1080; }
+    let fps = canH264 ? (narrow ? 30 : 60) : 20;
+    if (this.deskPrefs.fps !== 'auto') fps = Number(this.deskPrefs.fps) || fps;
+    const bitrateKbps = Number(this.deskPrefs.kbps) || 0;
+    const wantAudio = !this.deskAudioMuted && (supportsWebCodecsOpus() || canRtc);
+    return { maxW, maxH, fps, wantH264: canH264, wantAudio, wantWebRtc: canRtc, bitrateKbps };
+  }
+
+  updateDeskHud() {
+    if (!this.deskInfo) return;
+    const { w, h, fps, backend } = this.deskInfo;
+    const parts = [`${w}×${h}`];
+    if (this.deskStats && this.deskStats.fps > 0 && !this.deskRtcActive) {
+      const mbps = (this.deskStats.kbps / 1000).toFixed(1);
+      parts.push(`${this.deskStats.fps}fps`);
+      parts.push(`${mbps}Mbps`);
+    } else {
+      parts.push(`${fps}fps`);
+    }
+    if (backend) parts.push(backend);
+    if (!this.deskAudioMuted && this.deskAudioHostOn) parts.push('audio');
+    this.deskHud.textContent = parts.join(' · ');
+  }
+
+  toggleDesktopAudio() {
+    this.deskAudioMuted = !this.deskAudioMuted;
+    if (this.audioPlayer) this.audioPlayer.setMuted(this.deskAudioMuted);
+    if (this.deskVideo) this.deskVideo.muted = this.deskAudioMuted;
+    if (!this.deskAudioMuted && this.deskVideo && this.deskRtcActive) {
+      this.deskVideo.play().catch(() => {});
+    }
+    this.syncDesktopControlsUI();
+    if (this.desk?.connected && !this.deskAudioMuted && !this.deskAudioHostOn) {
+      this.desk.reconfigure(this.buildDesktopAttachOpts());
+    }
+    this.updateDeskHud();
+  }
+
+  togglePointerLock() {
+    if (!this.deskCanvas?.requestPointerLock) {
+      this.showDeskHint('Pointer Lock is not supported in this browser');
+      return;
+    }
+    if (document.pointerLockElement === this.deskCanvas) {
+      document.exitPointerLock?.();
+    } else {
+      try {
+        const res = this.deskCanvas.requestPointerLock();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {}
+    }
+  }
+
+  teardownDesktopMedia() {
+    this.h264Player?.close(); this.h264Player = null;
+    this.audioPlayer?.close(); this.audioPlayer = null;
+    this.rtcReceiver?.close(); this.rtcReceiver = null;
+    this.deskRtcActive = false;
+    this.deskAudioHostOn = false;
+    this.deskStats = null;
+    if (this.deskVideo) {
+      this.deskVideo.srcObject = null;
+      this.deskVideo.hidden = true;
+    }
+  }
+
   closeDesktop() {
+    if (document.pointerLockElement === this.deskCanvas) document.exitPointerLock?.();
+    this.deskPointerLocked = false;
     this.releaseAllDesktopInputs();
+    this.teardownDesktopMedia();
     const d = this.desk; this.desk = null;
     d?.disconnect();
+    this.deskInfo = null;
+    this.deskRemoteW = 0; this.deskRemoteH = 0;
     this.deskHud.textContent = '';
     this.deskCursorEl.hidden = true;
     this.deskZoom = 1; this.deskPanX = 0; this.deskPanY = 0;
@@ -681,22 +826,68 @@ class ZukoWebApp {
     this.deskView.dataset.gamescope = 'false';
     this.hideDeskHint();
     this.closeDeskPopovers();
+    this.syncDesktopControlsUI();
+  }
+
+  reconfigureDesktopStream() {
+    if (!this.desk?.connected) return;
+    this.h264Player?.reset();
+    if (this.rtcReceiver) {
+      this.rtcReceiver.close();
+      this.rtcReceiver = null;
+      this.deskRtcActive = false;
+      if (this.deskVideo) { this.deskVideo.srcObject = null; this.deskVideo.hidden = true; }
+    }
+    this.deskStats = null;
+    this.desk.reconfigure(this.buildDesktopAttachOpts());
+    this.syncDesktopControlsUI();
   }
 
   connectDesktop() {
     if (!this.currentHost) return;
     this.closeDesktop();
     this.deskFrameCanvas = this.deskFrameCtx = null;
+    this.deskRtcDisabled = false; this.deskH264Disabled = false; this.deskH264Errs = 0;
     this.deskHud.textContent = 'connecting…';
     this.fitDesktopCanvas();
     if (this.mode === 'desktop') this.setStatus('connecting', 'desktop…');
+
+    this.h264Player = new H264VideoPlayer({
+      onFrame: (frame) => {
+        if (this.deskRtcActive) return;
+        if (frame.displayWidth && frame.displayHeight) {
+          this.deskRemoteW = frame.displayWidth;
+          this.deskRemoteH = frame.displayHeight;
+        }
+        if (this.mode === 'desktop') this.drawDesktopFrame();
+      },
+      onNeedKeyframe: () => this.desk?.requestKeyframe(),
+      onStats: (st) => { this.deskStats = st; this.updateDeskHud(); },
+      onError: (err) => {
+        this.deskH264Errs = (this.deskH264Errs || 0) + 1;
+        if (this.deskH264Errs >= 3 && !this.deskH264Disabled) {
+          this.deskH264Disabled = true;
+          this.reconfigureDesktopStream();
+          return;
+        }
+        this.desk?.requestKeyframe();
+      },
+    });
+    this.audioPlayer = new OpusAudioPlayer();
+    this.audioPlayer.setMuted(this.deskAudioMuted);
+
     const conn = new DesktopConnection(this.currentHost, guard(() => this.desk === conn, {
       onStatus: (state, label) => { if (this.mode === 'desktop' && state === 'connecting') this.setStatus('connecting', label || 'desktop…'); },
       onConnected: (path) => { if (this.mode !== 'desktop') return; this.updatePathBadge(path); this.setStatus('connected', 'desktop'); },
       onInfo: (info) => {
         if (!info.w || !info.h) return;
-        this.ensureDeskFrameCanvas(info.w, info.h);
-        this.deskHud.textContent = `${info.w}×${info.h} · ${info.fps}fps · ${info.backend}`;
+        this.deskInfo = info;
+        this.deskRemoteW = info.w; this.deskRemoteH = info.h;
+        if (!info.backend?.includes('h264') && !info.backend?.includes('webrtc')) {
+          this.h264Player?.reset();
+          this.ensureDeskFrameCanvas(info.w, info.h);
+        }
+        this.updateDeskHud();
         if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
         const isGs = Boolean(info.backend && info.backend.includes('gamescope'));
         this.appEl.dataset.gamescope = String(isGs);
@@ -709,14 +900,61 @@ class ZukoWebApp {
         }
       },
       onStatusMsg: (st) => {
-        if (st.code === 0 && st.msg && st.msg.startsWith('gamepad:')) {
-          const mode = st.msg.slice('gamepad:'.length);
-          this.gpHostState = mode === 'uinput' ? 'uinput' : mode === 'fallback' ? 'fallback' : 'idle';
-          this.updateGamepadBadge();
-          return;
+        if (st.code === 0 && st.msg) {
+          if (st.msg.startsWith('gamepad:')) {
+            const mode = st.msg.slice('gamepad:'.length);
+            this.gpHostState = mode === 'uinput' ? 'uinput' : mode === 'fallback' ? 'fallback' : 'idle';
+            this.updateGamepadBadge();
+            return;
+          }
+          if (st.msg === 'audio:opus' || st.msg === 'audio:webrtc') {
+            this.deskAudioHostOn = true;
+            this.updateDeskHud();
+            return;
+          }
+          if (st.msg === 'audio:off') {
+            this.deskAudioHostOn = false;
+            this.updateDeskHud();
+            return;
+          }
+          if (st.msg.startsWith('video:') || st.msg.startsWith('input:')) {
+            this.updateDeskHud();
+            return;
+          }
         }
         if (st.code !== 0) { if (this.mode === 'desktop') this.setStatus('error', 'desktop err'); this.deskHud.textContent = st.msg || 'desktop error'; }
         else if (st.msg) this.deskHud.textContent = st.msg;
+      },
+      onVideo: (pkt) => { this.h264Player?.pushPacket(pkt); },
+      onAudio: (pkt) => {
+        this.deskAudioHostOn = true;
+        this.audioPlayer?.pushPacket(pkt);
+      },
+      onRtcSignal: (sig) => {
+        if (!this.rtcReceiver) {
+          this.rtcReceiver = new WebRtcMediaReceiver({
+            iceServers: getIceServers(),
+            onSignalOut: (out) => this.sendDesk(encodeDesktopRtcSignal(out)),
+            onStream: (stream) => {
+              if (!this.deskVideo) return;
+              this.deskVideo.srcObject = stream;
+              this.deskVideo.muted = this.deskAudioMuted;
+              this.deskRtcActive = true;
+              this.deskVideo.play().catch(() => {});
+              this.syncDesktopControlsUI();
+              this.drawDesktopFrame();
+            },
+            onConnected: () => { this.syncDesktopControlsUI(); this.updateDeskHud(); },
+            onFallback: () => {
+              this.deskRtcDisabled = true;
+              this.deskRtcActive = false;
+              this.rtcReceiver = null;
+              if (this.deskVideo) { this.deskVideo.srcObject = null; this.deskVideo.hidden = true; }
+              this.reconfigureDesktopStream();
+            },
+          });
+        }
+        this.rtcReceiver.handleSignal(sig).catch(() => {});
       },
       onTiles: (decoded) => {
         if (!decoded?.width || !decoded?.height) return;
@@ -725,11 +963,10 @@ class ZukoWebApp {
         if (this.mode === 'desktop') this.drawDesktopFrame();
       },
       onError: (err) => { this.deskHud.textContent = errStr(err, 'desktop error'); if (this.mode === 'desktop') this.setStatus('error', 'desktop err'); },
-      onClosed: () => { this.desk = null; if (this.mode === 'desktop') { this.deskHud.textContent = 'disconnected'; this.setStatus('disconnected', 'desktop closed'); } },
+      onClosed: () => { this.teardownDesktopMedia(); this.desk = null; if (this.mode === 'desktop') { this.deskHud.textContent = 'disconnected'; this.setStatus('disconnected', 'desktop closed'); } },
     }));
     this.desk = conn;
-    const narrow = window.innerWidth < 700;
-    conn.connect({ maxW: narrow ? 960 : 1280, maxH: narrow ? 540 : 720, fps: 20 }).catch(() => {});
+    conn.connect(this.buildDesktopAttachOpts()).catch(() => {});
   }
 
   sendDesk(bytes) { this.desk?.send(bytes); }
@@ -878,6 +1115,11 @@ class ZukoWebApp {
       this.setDesktopZoom(this.deskZoom / ZOOM_STEP);
     } else if (act === 'zoom-reset') {
       this.setDesktopZoom(MIN_ZOOM);
+    } else if (act === 'audio') {
+      this.toggleDesktopAudio();
+    } else if (act === 'pointer-lock') {
+      this.closeDeskPopovers();
+      this.togglePointerLock();
     } else if (act === 'gamepad') {
       this.closeDeskPopovers();
       this.setDesktopGamepad(!this.deskGamepadOpen);
@@ -1113,6 +1355,10 @@ class ZukoWebApp {
         }
         this.deskUsingMouse = true;
         if (!this.deskCursorEl.hidden) this.deskCursorEl.hidden = true;
+        if (this.deskPointerLocked) {
+          if (ev.movementX || ev.movementY) this.sendDesk(encodePointerRel(ev.movementX, ev.movementY));
+          return;
+        }
         const pt = this.mapDesktopPoint(ev.clientX, ev.clientY);
         this.sendDesk(encodePointerMove(pt.nx, pt.ny));
       },
@@ -1142,6 +1388,11 @@ class ZukoWebApp {
       },
       keydown: (ev) => {
         if (!this.desk || ev.isComposing || ev.keyCode === 229) return;
+        if (ev.ctrlKey && ev.altKey && (ev.key === 'l' || ev.key === 'L')) {
+          ev.preventDefault();
+          this.togglePointerLock();
+          return;
+        }
         const ks = resolveDesktopKeysym(ev.key, keyToX11Keysym);
         if (!ks) return;
         ev.preventDefault();
@@ -1273,6 +1524,26 @@ class ZukoWebApp {
       });
     }
 
+    this.btnLockChip?.addEventListener('click', () => document.exitPointerLock?.());
+    this.loadDeskPrefs();
+    probeWebCodecsH264().then((ok) => { this.deskH264Supported = ok; }).catch(() => {});
+    for (const [el, key] of [
+      [this.selDeskRes, 'res'], [this.selDeskFps, 'fps'],
+      [this.selDeskKbps, 'kbps'], [this.selDeskCodec, 'codec'],
+    ]) {
+      el?.addEventListener('change', () => {
+        this.deskPrefs[key] = el.value;
+        this.saveDeskPrefs();
+        this.reconfigureDesktopStream();
+      });
+    }
+    document.addEventListener('pointerlockchange', () => {
+      this.deskPointerLocked = document.pointerLockElement === this.deskCanvas;
+      this.syncDesktopControlsUI();
+      if (this.deskPointerLocked) this.showDeskHint('Mouse locked for 3D/FPS · Press Esc to release', 2200);
+    });
+    this.deskVideo?.addEventListener('resize', () => { if (this.mode === 'desktop') this.drawDesktopFrame(); });
+
     for (const ev of ['beforeunload', 'pagehide']) window.addEventListener(ev, () => this.shutdown());
     setInterval(() => { if (this.vt && this.mode === 'term' && this.inSession) { this.vt.cursorBlinkOn = !this.vt.cursorBlinkOn; this.vt.render(); } }, 550);
   }
@@ -1303,7 +1574,9 @@ class ZukoWebApp {
         status: this.statusPill.textContent, statusState: this.statusPill.dataset.state,
         path: this.pathBadge.textContent, attached: this.attached, isOwner: this.isOwner,
         termConnected: Boolean(this.term?.connected), deskConnected: Boolean(this.desk?.connected),
-        deskFrameW: this.deskFrameCanvas?.width || 0, deskFrameH: this.deskFrameCanvas?.height || 0, desktopHud: this.deskHud.textContent,
+        deskFrameW: this.deskFrameCanvas?.width || this.h264Player?.lastFrame?.displayWidth || this.deskVideo?.videoWidth || this.deskRemoteW || 0,
+        deskFrameH: this.deskFrameCanvas?.height || this.h264Player?.lastFrame?.displayHeight || this.deskVideo?.videoHeight || this.deskRemoteH || 0,
+        desktopHud: this.deskHud.textContent,
         lastOffset: String(this.term?.lastOffset || 0n), termTail: this.termTail || '',
       }),
       waitForAttached: (timeoutMs = 20000) => new Promise((resolve, reject) => {

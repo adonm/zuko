@@ -19,7 +19,7 @@ Package {
     ffi: Ffi {
         symbols: ["zuko_uinput_*"]
         common: Link {
-            c_sources: ["gamepad_uinput.c"]
+            c_sources: ["uinput_linux.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
         }
     }

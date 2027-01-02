@@ -519,3 +519,46 @@ p, li { text-wrap: pretty; }
   #app[data-view="desktop"] :is(.brand-title, .path-badge) { display: none; }
   #app[data-view="desktop"]:has(#status-pill[data-state="connected"]) #btn-reconnect { display: none; }
 }
+
+/* Hardware WebRTC video layer (sits directly behind transparent input canvas) */
+.desktop-video {
+  position: absolute; inset-block-start: 0; inset-inline-start: 0;
+  pointer-events: none; background: #000; object-fit: fill; z-index: 1;
+}
+.desktop-canvas { position: relative; z-index: 2; }
+
+/* Stream quality controls inside More popover (branded-select-styling) */
+.pop-select-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.45rem; }
+.pop-field { display: grid; gap: 0.2rem; font-size: 0.7rem; color: var(--text-muted); }
+.desk-select {
+  inline-size: 100%; min-block-size: 36px; padding: 0.3rem 0.5rem;
+  border-radius: 0.45rem; border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated); color: var(--text-primary);
+  font-size: 0.78rem; font-weight: 600; cursor: pointer;
+}
+.desk-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@supports (appearance: base-select) {
+  .desk-select, .desk-select::picker(select) { appearance: base-select; }
+  .desk-select::picker(select) {
+    background: var(--bg-surface); color: var(--text-primary);
+    border: 1px solid var(--border-subtle); border-radius: 0.55rem; padding: 0.25rem;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+  }
+  .desk-select::picker-icon { color: var(--text-muted); }
+  .desk-select option {
+    padding: 0.35rem 0.5rem; border-radius: 0.35rem; color: var(--text-primary); cursor: pointer;
+  }
+  .desk-select option:hover { background: var(--bg-elevated); }
+  .desk-select option::checkmark { color: var(--accent); }
+}
+
+/* Progressive CSS Anchor Positioning edge-resilience for popovers (viewport-aware-dropdowns) */
+@supports (position-area: block-start) and (position-try-fallbacks: flip-block) {
+  .desk-popover {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+    translate: none;
+    margin-block: 0.5rem;
+  }
+}

@@ -1,0 +1,246 @@
+/// Low-latency media stream parsers for remote desktop video (FLV/H.264 & framed portal packets)
+/// and audio (Ogg/Opus packets).
+namespace zuko
+
+pub struct H264Frame {
+    pub keyframe: bool,
+    pub pts_ms: u32,
+    pub data: Vec<u8>,
+}
+
+/// Zero-lookahead FLV H.264 parser converting AVCC frames to Annex-B access units.
+/// Caches SPS/PPS from the AVC sequence header (`avc_type == 0`) and prepends them to every keyframe.
+pub struct FlvH264Parser {
+    header_done: bool,
+    nal_len_size: u64,
+    sps_pps_annexb: Vec<u8>,
+}
+
+pub fn FlvH264Parser.new() -> FlvH264Parser {
+    FlvH264Parser { header_done: false, nal_len_size: 4u64, sps_pps_annexb: [] }
+}
+
+pub fn FlvH264Parser.clear_state(mut p: FlvH264Parser) {
+    p.header_done = false
+    p.nal_len_size = 4u64
+    p.sps_pps_annexb.clear()
+}
+
+pub fn FlvH264Parser.parse_from_buf(mut p: FlvH264Parser, mut buf: std.bytes.Bytes, mut out: Vec<H264Frame>) {
+        if !p.header_done {
+            let v = buf.view_of()
+            if v.len < 13u64 { return }
+            if v[0u64] != 0x46u8 || v[1u64] != 0x4Cu8 || v[2u64] != 0x56u8 {
+                // Resync to "FLV" if needed
+                let skip: u64 = 1u64
+                while skip + 3u64 <= v.len {
+                    if v[skip] == 0x46u8 && v[skip + 1u64] == 0x4Cu8 && v[skip + 2u64] == 0x56u8 { break }
+                    skip += 1u64
+                }
+                buf.consume(skip)
+                return
+            }
+            let hdr_off = std.bytes.load_u32_be(v, 5u64).to_u64()
+            if hdr_off < 9u64 || hdr_off > 4096u64 { buf.consume(3u64); return }
+            if v.len < hdr_off + 4u64 { return }
+            buf.consume(hdr_off + 4u64)
+            p.header_done = true
+        }
+        loop {
+            let v = buf.view_of()
+            if v.len < 11u64 { break }
+            let tag_type = v[0u64]
+            let data_size = (v[1u64].to_u64() << 16u64) | (v[2u64].to_u64() << 8u64) | v[3u64].to_u64()
+            if data_size > 8_000_000u64 { buf.clear(); p.header_done = false; break }
+            let total = 11u64 + data_size + 4u64
+            if v.len < total { break }
+            let ts_lo = (v[4u64].to_u32() << 16u32) | (v[5u64].to_u32() << 8u32) | v[6u64].to_u32()
+            let pts_ms = ts_lo | (v[7u64].to_u32() << 24u32)
+            if tag_type == 9u8 && data_size >= 5u64 {
+                let body = v[11u64..(11u64 + data_size)]
+                let frame_type = (body[0u64] >> 4u8) & 0x0Fu8
+                let codec_id = body[0u64] & 0x0Fu8
+                let avc_type = body[1u64]
+                if codec_id == 7u8 {
+                    if avc_type == 0u8 {
+                        flv_parse_avcc(body[5u64..body.len], mut p.nal_len_size, mut p.sps_pps_annexb)
+                    } else if avc_type == 1u8 {
+                        let is_key = frame_type == 1u8
+                        let au = flv_avcc_to_annexb(body[5u64..body.len], p.nal_len_size, is_key, p.sps_pps_annexb.view_of())
+                        if !au.is_empty() {
+                            out.push(H264Frame { keyframe: is_key, pts_ms, data: move au })
+                        }
+                    }
+                }
+            }
+            buf.consume(total)
+        }
+}
+
+priv fn push_start_code(mut dst: Vec<u8>) {
+    dst.push_byte(0u8); dst.push_byte(0u8); dst.push_byte(0u8); dst.push_byte(1u8)
+}
+
+priv fn flv_parse_avcc(cfg: [u8], mut nal_len_size: u64, mut sps_pps: Vec<u8>) {
+    if cfg.len < 7u64 { return }
+    let nls = ((cfg[4u64] & 0x03u8) + 1u8).to_u64()
+    if nls != 1u64 && nls != 2u64 && nls != 4u64 { return }
+    nal_len_size = nls
+    sps_pps.clear()
+    let num_sps = (cfg[5u64] & 0x1Fu8).to_u64()
+    let pos: u64 = 6u64
+    for _i in 0u64..num_sps {
+        if pos + 2u64 > cfg.len { return }
+        let slen = std.bytes.load_u16_be(cfg, pos).to_u64()
+        pos += 2u64
+        if pos + slen > cfg.len { return }
+        if slen > 0u64 {
+            push_start_code(mut sps_pps)
+            sps_pps.push_bytes(cfg[pos..(pos + slen)])
+        }
+        pos += slen
+    }
+    if pos >= cfg.len { return }
+    let num_pps = cfg[pos].to_u64()
+    pos += 1u64
+    for _j in 0u64..num_pps {
+        if pos + 2u64 > cfg.len { return }
+        let plen = std.bytes.load_u16_be(cfg, pos).to_u64()
+        pos += 2u64
+        if pos + plen > cfg.len { return }
+        if plen > 0u64 {
+            push_start_code(mut sps_pps)
+            sps_pps.push_bytes(cfg[pos..(pos + plen)])
+        }
+        pos += plen
+    }
+}
+
+priv fn flv_avcc_to_annexb(src: [u8], nal_len_size: u64, is_key: bool, sps_pps: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len + sps_pps.len + 16u64)
+    if is_key && sps_pps.len > 0u64 {
+        out.push_bytes(sps_pps)
+    }
+    let pos: u64 = 0u64
+    while pos + nal_len_size <= src.len {
+        let nlen: u64 = if nal_len_size == 4u64 {
+            std.bytes.load_u32_be(src, pos).to_u64()
+        } else if nal_len_size == 2u64 {
+            std.bytes.load_u16_be(src, pos).to_u64()
+        } else {
+            src[pos].to_u64()
+        }
+        pos += nal_len_size
+        if nlen == 0u64 || pos + nlen > src.len { break }
+        let ntype = src[pos] & 0x1Fu8
+        // Avoid duplicating SPS/PPS if we already prepended them from avcC
+        let skip_dup = is_key && sps_pps.len > 0u64 && (ntype == 7u8 || ntype == 8u8)
+        if !skip_dup {
+            push_start_code(mut out)
+            out.push_bytes(src[pos..(pos + nlen)])
+        }
+        pos += nlen
+    }
+    out
+}
+
+/// Decoded packet emitted by `PORTAL_HELPER_PY` over stdout:
+/// `[kind: u8, len: u32be, payload[len]]`.
+pub enum HelperPacket {
+    Video { frame: H264Frame },
+    Audio { pts_ms: u32, opus: Vec<u8> },
+    RtcSignal { json: str },
+    Status { code: u8, msg: str },
+}
+
+pub fn parse_helper_packets(mut buf: std.bytes.Bytes, mut out: Vec<HelperPacket>) {
+    loop {
+        let v = buf.view_of()
+        if v.len < 5u64 { break }
+        let kind = v[0u64]
+        let plen = std.bytes.load_u32_be(v, 1u64).to_u64()
+        if plen > 8_000_000u64 { buf.clear(); break }
+        let total = 5u64 + plen
+        if v.len < total { break }
+        let body = v[5u64..total]
+        if kind == 0x56u8 && plen >= 6u64 {
+            // 'V': [flags:u8, pts_ms:u32be, annexb...]
+            let keyframe = (body[0u64] & 1u8) != 0u8
+            let pts_ms = std.bytes.load_u32_be(body, 1u64)
+            let data = Vec.with_capacity<u8>(plen - 5u64)
+            data.push_bytes(body[5u64..plen])
+            out.push(.Video { frame: H264Frame { keyframe, pts_ms, data: move data } })
+        } else if kind == 0x41u8 && plen >= 5u64 {
+            // 'A': [pts_ms:u32be, opus...]
+            let pts_ms = std.bytes.load_u32_be(body, 0u64)
+            let opus = Vec.with_capacity<u8>(plen - 4u64)
+            opus.push_bytes(body[4u64..plen])
+            out.push(.Audio { pts_ms, opus: move opus })
+        } else if kind == 0x52u8 && plen > 0u64 {
+            // 'R': UTF-8 WebRTC JSON signal
+            out.push(.RtcSignal { json: std.text.from_utf8_lossy(body) })
+        } else if kind == 0x53u8 && plen >= 2u64 {
+            // 'S': [code:u8, msg_utf8...]
+            out.push(.Status { code: body[0u64], msg: std.text.from_utf8_lossy(body[1u64..plen]) })
+        }
+        buf.consume(total)
+    }
+}
+
+/// Streaming Ogg/Opus demuxer extracting raw Opus frames (skipping OpusHead / OpusTags).
+pub struct OggOpusParser {
+    cur_pkt: Vec<u8>,
+    headers_left: u8,
+}
+
+pub fn OggOpusParser.new() -> OggOpusParser {
+    OggOpusParser { cur_pkt: [], headers_left: 2u8 }
+}
+
+pub fn OggOpusParser.parse_from_buf(mut p: OggOpusParser, mut buf: std.bytes.Bytes, mut out: Vec<Vec<u8>>) {
+        loop {
+            let v = buf.view_of()
+            if v.len < 27u64 { break }
+            if v[0u64] != 0x4Fu8 || v[1u64] != 0x67u8 || v[2u64] != 0x67u8 || v[3u64] != 0x53u8 {
+                let skip: u64 = 1u64
+                while skip + 4u64 <= v.len {
+                    if v[skip] == 0x4Fu8 && v[skip + 1u64] == 0x67u8 && v[skip + 2u64] == 0x67u8 && v[skip + 3u64] == 0x53u8 { break }
+                    skip += 1u64
+                }
+                buf.consume(skip)
+                continue
+            }
+            let nsegs = v[26u64].to_u64()
+            if v.len < 27u64 + nsegs { break }
+            let body_len: u64 = 0u64
+            for i in 0u64..nsegs { body_len += v[27u64 + i].to_u64() }
+            let page_len = 27u64 + nsegs + body_len
+            if v.len < page_len { break }
+            let data_pos = 27u64 + nsegs
+            for i in 0u64..nsegs {
+                let seg_len = v[27u64 + i].to_u64()
+                if seg_len > 0u64 {
+                    p.cur_pkt.push_bytes(v[data_pos..(data_pos + seg_len)])
+                    data_pos += seg_len
+                }
+                if seg_len < 255u64 {
+                    if !p.cur_pkt.is_empty() {
+                        let pkt = std.mem.take(mut p.cur_pkt)
+                        let is_hdr = p.headers_left > 0u8 && pkt.len() >= 8u64 && (
+                            (pkt[0u64] == 0x4Fu8 && pkt[1u64] == 0x70u8 && pkt[2u64] == 0x75u8 && pkt[3u64] == 0x73u8
+                                && pkt[4u64] == 0x48u8 && pkt[5u64] == 0x65u8 && pkt[6u64] == 0x61u8 && pkt[7u64] == 0x64u8)
+                            || (pkt[0u64] == 0x4Fu8 && pkt[1u64] == 0x70u8 && pkt[2u64] == 0x75u8 && pkt[3u64] == 0x73u8
+                                && pkt[4u64] == 0x54u8 && pkt[5u64] == 0x61u8 && pkt[6u64] == 0x67u8 && pkt[7u64] == 0x73u8)
+                        )
+                        if is_hdr {
+                            p.headers_left -= 1u8
+                        } else {
+                            p.headers_left = 0u8
+                            out.push(move pkt)
+                        }
+                    }
+                }
+            }
+            buf.consume(page_len)
+        }
+}

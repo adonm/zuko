@@ -50,7 +50,7 @@ priv fn svc_must_systemctl(args: Vec<str>) needs { std.sys.Process } fails { Zuk
 }
 
 /// Reports local configuration, identity, running host and desktop tool availability.
-pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { ZukoError } {
+pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, GamepadSys } fails { ZukoError } {
     let cdir = config_dir()
     std.sys.Fs.make_dir_all(cdir) catch { std.sys.IoError { .. } => fail ZukoError.Io { msg: "config dir is not writable: $cdir" } }
     let kpath = identity_path(); let key = load_or_create_key(kpath)?
@@ -60,9 +60,14 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
     let container = fs_exists("/run/.containerenv")
     let env_relay = std.sys.Env.var("ZUKO_RELAY") ?? ""
     let (relay_url, relay_source) = if env_relay.is_empty() { (DEFAULT_RELAY_URL.clone(), "default") } else { (env_relay.clone(), "env") }
-    let tool_names: Vec<str> = ["host-spawn", "gst-launch-1.0", "ffmpeg", "gdbus", "ydotool", "xdotool"]
+    let tool_names: Vec<str> = ["host-spawn", "gst-launch-1.0", "ffmpeg", "gdbus", "pactl", "ydotool", "xdotool"]
     let tool_ok: Vec<bool> = []
     for t in tool_names { tool_ok.push(svc_present(svc_which(t))) }
+    let uinput_ok = match open_virtual_input() { .Some(vi) => { close_virtual_input(move vi); true }, .None => false }
+    let vaapi_ok = fs_exists("/dev/dri/renderD128") || fs_exists("/dev/dri/renderD129")
+    let kms_card = dt_probe_kms_card(container)
+    let kms_ok = !kms_card.is_empty()
+    let webrtc_ok = dt_probe_gst_webrtc(container)
 
     if json {
         let w = std.json.Writer.new(); w.begin_object()
@@ -70,7 +75,10 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
         w.field_u64("saved_hosts", hosts.len()); w.field_u64("authorized_devices", devices.len())
         w.field_bool("host_running", host_running); w.field_u64("control_port", control_port.to_u64())
         w.field_bool("container", container); w.field_str("relay_url", relay_url); w.field_str("relay_source", relay_source)
-        w.field_bool("crypto_selftest", crypto_ok); w.key("tools"); w.begin_object()
+        w.field_bool("crypto_selftest", crypto_ok)
+        w.field_bool("uinput_ok", uinput_ok); w.field_bool("vaapi_node_ok", vaapi_ok)
+        w.field_bool("kms_capture_ok", kms_ok); w.field_bool("gst_webrtc_ok", webrtc_ok)
+        w.key("tools"); w.begin_object()
         for i in 0u64..tool_names.len() { w.field_bool(tool_names[i], tool_ok[i]) }
         w.end_object(); w.end_object()
         svc_print("${w.finish()}\n")
@@ -80,6 +88,10 @@ pub fn run_doctor(json: bool) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Ran
         b.push_str("[ok] saved hosts: ${hosts.len()}\n[ok] authorized devices: ${devices.len()}\n")
         b.push_str("${if host_running { "[ok] host running: yes (127.0.0.1:${control_port})" } else { "[warn] host running: no" }}\n")
         b.push_str("${if container { "[ok] container: /run/.containerenv present" } else { "[warn] container: not detected" }}\n[ok] relay: $relay_url ($relay_source)\n")
+        b.push_str("${if uinput_ok { "[ok] /dev/uinput: writable (zero-fork mouse/kbd/gamepad)" } else { "[warn] /dev/uinput: unavailable (using portal/xdotool fallback)" }}\n")
+        b.push_str("${if vaapi_ok { "[ok] VA-API render node: present" } else { "[warn] VA-API render node: not found" }}\n")
+        b.push_str("${if kms_ok { "[ok] DRM/KMS capture: ready ($kms_card)" } else { "[info] DRM/KMS capture: unprivileged (optional; using portal/gamescope/x11)" }}\n")
+        b.push_str("${if webrtc_ok { "[ok] GStreamer webrtcbin+nice: ready (native WebRTC SRTP)" } else { "[info] GStreamer webrtcbin+nice: unavailable (using WebCodecs H.264 + Opus over P2P)" }}\n")
         for i in 0u64..tool_names.len() { b.push_str("${svc_tool_line(tool_names[i], tool_ok[i])}\n") }
         svc_print(b.finish())
     }

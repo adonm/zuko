@@ -1,0 +1,436 @@
+/// Embedded Python/GStreamer helper for Wayland XDG Desktop Portal (`RemoteDesktop` + `ScreenCast`),
+/// GPU-accelerated PipeWire H.264 streaming, and optional native GStreamer `webrtcbin` SRTP video+audio
+/// across Wayland, X11, and Gamescope.
+namespace zuko
+
+priv const MEDIA_HELPER_PY: str = """
+import json, os, struct, sys, threading, time
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+SRC = sys.argv[1]        # "portal" or "x11:<dpy>:<wid>"
+MODE = sys.argv[2]       # "tiles", "h264", or "webrtc"
+W = int(sys.argv[3])
+H = int(sys.argv[4])
+FPS = max(1, min(60, int(sys.argv[5])))
+KBPS = max(500, min(30000, int(sys.argv[6])))
+RESTORE = sys.argv[7]
+AUDIO = sys.argv[8] == "1"
+ICE_CFG = json.loads(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else {}
+
+uw = lambda v: v.deep_unpack() if isinstance(v, GLib.Variant) else v
+V = GLib.Variant
+OUT = sys.stdout.buffer
+OUT_LOCK = threading.Lock()
+
+def emit(kind_byte, payload):
+    with OUT_LOCK:
+        try:
+            OUT.write(struct.pack(">BI", kind_byte, len(payload)) + payload)
+            OUT.flush()
+        except BrokenPipeError:
+            os._exit(0)
+
+def emit_status(code, msg):
+    emit(0x53, bytes([code & 0xff]) + msg.encode("utf-8"))
+
+def emit_rtc(obj):
+    emit(0x52, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+def portal_call(conn, iface, method, params, tok, timeout_ms=8000):
+    sender = conn.get_unique_name().lstrip(":").replace(".", "_")
+    bus, path = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+    box, loop = {"code": 1, "res": {}}, GLib.MainLoop()
+    def on_resp(_c, _s, _p, _i, _n, sig):
+        code, res = sig.unpack()
+        box.update(code=code, res={k: uw(v) for k, v in res.items()})
+        loop.quit()
+    sub = conn.signal_subscribe(
+        bus, "org.freedesktop.portal.Request", "Response",
+        f"/org/freedesktop/portal/desktop/request/{sender}/{tok}",
+        None, Gio.DBusSignalFlags.NONE, on_resp,
+    )
+    tmr = GLib.timeout_add(timeout_ms, lambda: (loop.quit(), False)[1])
+    try:
+        conn.call_sync(
+            bus, path, iface, method, V.new_tuple(params),
+            GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 3000, None,
+        )
+        loop.run()
+    finally:
+        conn.signal_unsubscribe(sub)
+        if tmr:
+            GLib.source_remove(tmr)
+    if box["code"] != 0:
+        raise RuntimeError(f"portal {iface}.{method} declined code={box['code']}")
+    return box["res"]
+
+def open_portal():
+    conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    bus, path = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+    sc_iface = "org.freedesktop.portal.ScreenCast"
+    rd_iface = "org.freedesktop.portal.RemoteDesktop"
+    tb = f"zuko_{os.getpid()}"
+    def read_tok(p):
+        if p and os.path.exists(p):
+            try:
+                return open(p).read().strip()
+            except Exception:
+                return ""
+        return ""
+
+    def save_tok(p, val):
+        if val and p:
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "w").write(str(val))
+            except Exception:
+                pass
+
+    rd_path = (RESTORE + "_rd") if RESTORE else ""
+    tok_rd = read_tok(rd_path)
+    tok_sc = read_tok(RESTORE)
+
+    # Prefer combined RemoteDesktop + ScreenCast for native Wayland input + capture (GNOME / KDE)
+    sess = ""
+    rd_active = False
+    start = None
+    try:
+        r = portal_call(
+            conn, rd_iface, "CreateSession",
+            [V("a{sv}", {"handle_token": V("s", tb + "_rdc"), "session_handle_token": V("s", tb + "_rds")})],
+            tb + "_rdc", 4000,
+        )
+        sess = str(uw(r.get("session_handle", "")))
+        if sess:
+            dev_opts = {
+                "handle_token": V("s", tb + "_rdd"),
+                "types": V("u", 3),
+                "persist_mode": V("u", 2),
+            }
+            if tok_rd:
+                dev_opts["restore_token"] = V("s", tok_rd)
+            portal_call(conn, rd_iface, "SelectDevices", [V("o", sess), V("a{sv}", dev_opts)], tb + "_rdd", 4000)
+            src_opts = {
+                "handle_token": V("s", tb + "_sc"),
+                "types": V("u", 1),
+                "multiple": V("b", False),
+                "cursor_mode": V("u", 2),
+                "persist_mode": V("u", 2),
+            }
+            portal_call(conn, sc_iface, "SelectSources", [V("o", sess), V("a{sv}", src_opts)], tb + "_sc", 4000)
+            start = portal_call(
+                conn, rd_iface, "Start",
+                [V("o", sess), V("s", ""), V("a{sv}", {"handle_token": V("s", tb + "_st")})],
+                tb + "_st", 15000,
+            )
+            save_tok(rd_path, start.get("restore_token"))
+            if start.get("streams"):
+                rd_active = True
+    except Exception:
+        sess = ""
+        start = None
+        rd_active = False
+
+    if not rd_active:
+        r = portal_call(
+            conn, sc_iface, "CreateSession",
+            [V("a{sv}", {"handle_token": V("s", tb + "_c"), "session_handle_token": V("s", tb + "_s")})],
+            tb + "_c", 5000,
+        )
+        sess = str(uw(r.get("session_handle", "")))
+        if not sess:
+            raise RuntimeError("portal returned no session_handle")
+        opts = {
+            "handle_token": V("s", tb + "_src"),
+            "types": V("u", 1),
+            "multiple": V("b", False),
+            "cursor_mode": V("u", 2),
+            "persist_mode": V("u", 2),
+        }
+        if tok_sc:
+            opts["restore_token"] = V("s", tok_sc)
+        portal_call(conn, sc_iface, "SelectSources", [V("o", sess), V("a{sv}", opts)], tb + "_src", 5000)
+        start = portal_call(
+            conn, sc_iface, "Start",
+            [V("o", sess), V("s", ""), V("a{sv}", {"handle_token": V("s", tb + "_st2")})],
+            tb + "_st2", 15000,
+        )
+        save_tok(RESTORE, start.get("restore_token"))
+
+    streams = start.get("streams", []) if start else []
+    if not streams:
+        raise RuntimeError("portal returned no streams")
+    node_id = int(streams[0][0])
+    props = streams[0][1] if len(streams[0]) > 1 and isinstance(streams[0][1], dict) else {}
+    sz = props.get("size") or (W, H)
+    src_w = float(sz[0]) if sz and sz[0] else float(W)
+    src_h = float(sz[1]) if sz and sz[1] else float(H)
+    reply, fds = conn.call_with_unix_fd_list_sync(
+        bus, path, sc_iface, "OpenPipeWireRemote",
+        V.new_tuple([V("o", sess), V("a{sv}", {})]),
+        GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 3000, Gio.UnixFDList.new(), None,
+    )
+    pw_fd = fds.get(reply.unpack()[0])
+    os.set_inheritable(pw_fd, True)
+    return conn, sess, rd_active, node_id, pw_fd, src_w, src_h
+
+def pick_gst_h264_chain(Gst, gop):
+    has = lambda n: Gst.ElementFactory.find(n) is not None
+    if has("vah264enc") and has("vapostproc"):
+        return (
+            f"vapostproc ! video/x-raw,width={W},height={H},format=NV12 ! "
+            f"vah264enc name=venc rate-control=cbr bitrate={KBPS} key-int-max={gop} b-frames=0 aud=true",
+            "vah264enc",
+        )
+    if has("nvh264enc"):
+        return (
+            f"videoconvert ! videoscale ! video/x-raw,width={W},height={H},format=NV12 ! "
+            f"nvh264enc name=venc preset=low-latency-hq rc-mode=cbr bitrate={KBPS} gop-size={gop} zerolatency=true aud=true",
+            "nvh264enc",
+        )
+    if has("nvcudah264enc"):
+        return (
+            f"videoconvert ! videoscale ! video/x-raw,width={W},height={H},format=NV12 ! "
+            f"nvcudah264enc name=venc preset=p1 tune=ultra-low-latency rate-control=cbr bitrate={KBPS} gop-size={gop} b-frames=0 aud=true",
+            "nvcudah264enc",
+        )
+    if has("vaapih264enc"):
+        return (
+            f"vaapipostproc ! video/x-raw,width={W},height={H},format=NV12 ! "
+            f"vaapih264enc name=venc rate-control=cbr bitrate={KBPS} keyframe-period={gop} max-bframes=0 aud=true",
+            "vaapih264enc",
+        )
+    if has("v4l2h264enc"):
+        return (
+            f"videoconvert ! videoscale ! video/x-raw,width={W},height={H},format=NV12 ! "
+            f"v4l2h264enc name=venc",
+            "v4l2h264enc",
+        )
+    if has("x264enc"):
+        return (
+            f"videoconvert ! videoscale ! video/x-raw,width={W},height={H},format=I420 ! "
+            f"x264enc name=venc tune=zerolatency speed-preset=ultrafast bitrate={KBPS} key-int-max={gop} bframes=0 aud=true",
+            "x264enc",
+        )
+    if has("openh264enc"):
+        return (
+            f"videoconvert ! videoscale ! video/x-raw,width={W},height={H},format=I420 ! "
+            f"openh264enc name=venc bitrate={KBPS * 1000} gop-size={gop} complexity=low",
+            "openh264enc",
+        )
+    return None, ""
+
+def build_video_src(pw_fd, node_id):
+    if SRC == "portal":
+        return f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! videorate drop-only=true max-rate={FPS}"
+    if SRC.startswith("x11:"):
+        parts = SRC.split(":")
+        dpy = ":" + parts[1] if len(parts) > 1 and parts[1] else ":0"
+        wid = parts[2] if len(parts) > 2 else ""
+        xid = f" xid={int(wid, 16)}" if wid.startswith("0x") else ""
+        return f"ximagesrc display-name={dpy}{xid} use-damage=false show-pointer=true ! video/x-raw,framerate={FPS}/1"
+    return f"videotestsrc is-live=true ! video/x-raw,width={W},height={H},framerate={FPS}/1"
+
+def start_stdin_reader(portal_ctx, on_kf, on_rtc):
+    conn, sess, rd_active, node_id, src_w, src_h = portal_ctx
+    bus, path, rd_iface = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.RemoteDesktop"
+    def call_rd(method, args):
+        if not rd_active:
+            return
+        try:
+            conn.call_sync(bus, path, rd_iface, method, V.new_tuple(args), None, Gio.DBusCallFlags.NONE, 500, None)
+        except Exception:
+            pass
+    def run():
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            if line == "KF":
+                on_kf()
+            elif line.startswith("RTC "):
+                try:
+                    on_rtc(json.loads(line[4:]))
+                except Exception:
+                    pass
+            elif rd_active:
+                p = line.split(" ")
+                op = p[0]
+                if op == "PM" and len(p) == 3:
+                    nx, ny = int(p[1]), int(p[2])
+                    call_rd("NotifyPointerMotionAbsolute", [V("o", sess), V("a{sv}", {}), V("u", node_id), V("d", nx * src_w / 65535.0), V("d", ny * src_h / 65535.0)])
+                elif op == "PR" and len(p) == 3:
+                    call_rd("NotifyPointerMotion", [V("o", sess), V("a{sv}", {}), V("d", float(p[1])), V("d", float(p[2]))])
+                elif op == "PB" and len(p) == 3:
+                    call_rd("NotifyPointerButton", [V("o", sess), V("a{sv}", {}), V("i", int(p[1])), V("u", int(p[2]))])
+                elif op == "PS" and len(p) == 3:
+                    dx, dy = int(p[1]), int(p[2])
+                    if dy != 0:
+                        call_rd("NotifyPointerAxisDiscrete", [V("o", sess), V("a{sv}", {}), V("u", 0), V("i", dy)])
+                    if dx != 0:
+                        call_rd("NotifyPointerAxisDiscrete", [V("o", sess), V("a{sv}", {}), V("u", 1), V("i", dx)])
+                elif op == "PK" and len(p) == 3:
+                    call_rd("NotifyKeyboardKeysym", [V("o", sess), V("a{sv}", {}), V("i", int(p[1])), V("u", int(p[2]))])
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+def main():
+    conn, sess, rd_active, node_id, pw_fd, src_w, src_h = (None, "", False, 0, -1, float(W), float(H))
+    if SRC == "portal":
+        conn, sess, rd_active, node_id, pw_fd, src_w, src_h = open_portal()
+
+    if MODE == "tiles":
+        os.execvp(
+            "gst-launch-1.0",
+            [
+                "gst-launch-1.0", "-q", "pipewiresrc", f"fd={pw_fd}", f"path={node_id}",
+                "do-timestamp=true", "!", "videoconvert", "!", "videoscale", "!",
+                f"video/x-raw,format=RGBA,width={W},height={H}", "!", "fdsink", "fd=1", "sync=false",
+            ],
+        )
+
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import Gst, GstVideo
+    Gst.init(None)
+
+    if rd_active:
+        emit_status(0, "input:portal")
+
+    gop = max(15, FPS * 2)
+    vsrc = build_video_src(pw_fd, node_id)
+    enc_chain, enc_name = pick_gst_h264_chain(Gst, gop)
+    if not enc_chain:
+        emit_status(1, "video:fallback")
+        sys.exit(3)
+
+    loop = GLib.MainLoop()
+    pipe = None
+    venc = None
+
+    def force_kf():
+        if venc is not None:
+            ev = GstVideo.video_event_new_downstream_force_key_unit(
+                Gst.CLOCK_TIME_NONE, Gst.CLOCK_TIME_NONE, Gst.CLOCK_TIME_NONE, True, 0,
+            )
+            venc.send_event(ev)
+
+    if MODE == "webrtc":
+        gi.require_version("GstWebRTC", "1.0")
+        gi.require_version("GstSdp", "1.0")
+        from gi.repository import GstWebRTC, GstSdp
+        if not (Gst.ElementFactory.find("webrtcbin") and Gst.ElementFactory.find("nicesrc") and Gst.ElementFactory.find("dtlssrtpenc")):
+            emit_status(1, "video:fallback")
+            sys.exit(4)
+        audio_branch = ""
+        if AUDIO and Gst.ElementFactory.find("pulsesrc") and Gst.ElementFactory.find("opusenc") and Gst.ElementFactory.find("rtpopuspay"):
+            mon = ICE_CFG.get("audio_src", "")
+            dev_prop = f" device={mon}" if mon else ""
+            audio_branch = (
+                f" pulsesrc{dev_prop} buffer-time=20000 latency-time=10000 ! "
+                "audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=128000 frame-size=20 audio-type=restricted-lowdelay ! "
+                "rtpopuspay ! queue max-size-buffers=4 leaky=downstream ! "
+                "application/x-rtp,media=audio,encoding-name=OPUS,payload=111 ! wb."
+            )
+        desc = (
+            f"webrtcbin name=wb bundle-policy=max-bundle "
+            f"{vsrc} ! {enc_chain} ! h264parse config-interval=-1 ! "
+            f"rtph264pay config-interval=-1 aggregate-mode=zero-latency ! "
+            f"queue max-size-buffers=2 leaky=downstream ! "
+            f"application/x-rtp,media=video,encoding-name=H264,payload=96 ! wb.{audio_branch}"
+        )
+        pipe = Gst.parse_launch(desc)
+        wb = pipe.get_by_name("wb")
+        venc = pipe.get_by_name("venc")
+        stun = ICE_CFG.get("stun", "stun://stun.l.google.com:19302")
+        if stun:
+            wb.set_property("stun-server", stun)
+        turn = ICE_CFG.get("turn", "")
+        if turn:
+            wb.set_property("turn-server", turn)
+
+        def on_offer_created(promise, _wb):
+            reply = promise.get_reply()
+            if not reply:
+                emit_status(1, "video:fallback")
+                loop.quit()
+                return
+            offer = reply.get_value("offer")
+            wb.emit("set-local-description", offer, Gst.Promise.new())
+            emit_rtc({"type": "offer", "sdp": offer.sdp.as_text()})
+
+        def on_neg(_wb):
+            p = Gst.Promise.new_with_change_func(on_offer_created, wb)
+            wb.emit("create-offer", None, p)
+
+        def on_ice(_wb, mline, cand):
+            emit_rtc({"type": "ice", "sdpMLineIndex": int(mline), "candidate": str(cand)})
+
+        wb.connect("on-negotiation-needed", on_neg)
+        wb.connect("on-ice-candidate", on_ice)
+
+        def handle_rtc(msg):
+            t = msg.get("type")
+            if t == "answer" and msg.get("sdp"):
+                res, sdp = GstSdp.SDPMessage.new_from_text(msg["sdp"])
+                if res == GstSdp.SDPResult.OK:
+                    ans = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.ANSWER, sdp)
+                    wb.emit("set-remote-description", ans, Gst.Promise.new())
+            elif t == "ice" and msg.get("candidate"):
+                wb.emit("add-ice-candidate", int(msg.get("sdpMLineIndex", 0)), str(msg["candidate"]))
+
+        emit_status(0, f"video:webrtc:{enc_name}")
+        start_stdin_reader((conn, sess, rd_active, node_id, src_w, src_h), force_kf, handle_rtc)
+    else:
+        desc = (
+            f"{vsrc} ! {enc_chain} ! h264parse config-interval=-1 ! "
+            "video/x-h264,stream-format=byte-stream,alignment=au ! "
+            "appsink name=vsink emit-signals=true sync=false drop=true max-buffers=2"
+        )
+        pipe = Gst.parse_launch(desc)
+        venc = pipe.get_by_name("venc")
+        vsink = pipe.get_by_name("vsink")
+        t0 = time.monotonic()
+
+        def on_sample(sink):
+            sample = sink.emit("pull-sample")
+            if not sample:
+                return Gst.FlowReturn.OK
+            buf = sample.get_buffer()
+            ok, info = buf.map(Gst.MapFlags.READ)
+            if ok:
+                try:
+                    is_key = (buf.get_flags() & Gst.BufferFlags.DELTA_UNIT) == 0
+                    pts_ms = int((time.monotonic() - t0) * 1000.0) & 0xffffffff
+                    emit(0x56, struct.pack(">BI", 1 if is_key else 0, pts_ms) + bytes(info.data))
+                finally:
+                    buf.unmap(info)
+            return Gst.FlowReturn.OK
+
+        vsink.connect("new-sample", on_sample)
+        emit_status(0, f"video:h264:{enc_name}")
+        start_stdin_reader((conn, sess, rd_active, node_id, src_w, src_h), force_kf, lambda _m: None)
+
+    bus = pipe.get_bus()
+    bus.add_signal_watch()
+    def on_msg(_bus, msg):
+        if msg.type in (Gst.MessageType.ERROR, Gst.MessageType.EOS):
+            if MODE == "webrtc":
+                emit_status(1, "video:fallback")
+            loop.quit()
+    bus.connect("message", on_msg)
+    pipe.set_state(Gst.State.PLAYING)
+    try:
+        loop.run()
+    finally:
+        pipe.set_state(Gst.State.NULL)
+
+try:
+    main()
+except Exception as exc:
+    sys.stderr.write(f"zuko media helper failed: {exc}\\n")
+    sys.exit(2)
+"""

@@ -16,6 +16,9 @@ pub const TAG_DATA_CHUNK: u8 = 0x12u8
 pub const DTAG_INFO: u8 = 0x20u8
 pub const DTAG_STATUS: u8 = 0x22u8
 pub const DTAG_TILES: u8 = 0x24u8
+pub const DTAG_VIDEO: u8 = 0x25u8
+pub const DTAG_AUDIO: u8 = 0x26u8
+pub const DTAG_RTC_SIGNAL: u8 = 0x27u8
 pub const DTAG_ATTACH: u8 = 0x30u8
 pub const DTAG_POINTER_MOVE: u8 = 0x31u8
 pub const DTAG_POINTER_BTN: u8 = 0x32u8
@@ -23,6 +26,13 @@ pub const DTAG_POINTER_SCROLL: u8 = 0x33u8
 pub const DTAG_KEY: u8 = 0x34u8
 pub const DTAG_KEYFRAME: u8 = 0x35u8
 pub const DTAG_GAMEPAD: u8 = 0x36u8
+pub const DTAG_RTC_SIGNAL_IN: u8 = 0x37u8
+pub const DTAG_POINTER_REL: u8 = 0x38u8
+pub const ATTACH_FLAG_H264: u8 = 0x01u8
+pub const ATTACH_FLAG_AUDIO: u8 = 0x02u8
+pub const ATTACH_FLAG_WEBRTC: u8 = 0x04u8
+pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01u8
+pub const VIDEO_FLAG_MORE: u8 = 0x02u8
 pub const RESUME_MODE_DELTA: u8 = 0x00u8
 pub const RESUME_MODE_REHYDRATE: u8 = 0x01u8
 pub const ERR_PROTOCOL: u8 = 0x02u8
@@ -150,15 +160,20 @@ pub fn sanitize_paste_text(input: str) -> str {
     out.finish()
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum DesktopClientMsg {
-    Attach { token: [u8; 16], max_width: u16, max_height: u16, fps: u8, want_h264: bool },
+    Attach {
+        token: [u8; 16], max_width: u16, max_height: u16, fps: u8,
+        want_h264: bool, want_audio: bool, want_webrtc: bool, bitrate_kbps: u16,
+    },
     PointerMove { nx: u16, ny: u16 },
+    PointerRel { dx: i16, dy: i16 },
     PointerButton { nx: u16, ny: u16, button: u8, pressed: bool },
     PointerScroll { dx: i16, dy: i16 },
     Key { keysym: u32, pressed: bool },
     Keyframe,
     Gamepad { active: bool, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8 },
+    RtcSignal { json: str },
     Unknown { tag: u8 },
 }
 
@@ -167,10 +182,24 @@ pub fn decode_desktop_client_msg(buf: [u8]) -> DesktopClientMsg fails { WireErro
     let tag = buf[0u64]
     match tag {
         DTAG_ATTACH => {
-            if buf.len != 22u64 && buf.len != 23u64 { fail WireError.MalformedFrame { why: "DESKTOP_ATTACH must be 22 or 23 bytes" } }
-            .Attach { token: read_16(buf, 1u64), max_width: std.bytes.load_u16_be(buf, 17u64), max_height: std.bytes.load_u16_be(buf, 19u64), fps: buf[21u64], want_h264: buf.len == 23u64 && (buf[22u64] & 1u8) != 0u8 }
+            if buf.len != 22u64 && buf.len != 23u64 && buf.len != 25u64 {
+                fail WireError.MalformedFrame { why: "DESKTOP_ATTACH must be 22, 23 or 25 bytes" }
+            }
+            let flags = if buf.len >= 23u64 { buf[22u64] } else { 0u8 }
+            let bitrate_kbps = if buf.len == 25u64 { std.bytes.load_u16_be(buf, 23u64) } else { 0u16 }
+            .Attach {
+                token: read_16(buf, 1u64),
+                max_width: std.bytes.load_u16_be(buf, 17u64),
+                max_height: std.bytes.load_u16_be(buf, 19u64),
+                fps: buf[21u64],
+                want_h264: (flags & ATTACH_FLAG_H264) != 0u8,
+                want_audio: (flags & ATTACH_FLAG_AUDIO) != 0u8,
+                want_webrtc: (flags & ATTACH_FLAG_WEBRTC) != 0u8,
+                bitrate_kbps,
+            }
         },
         DTAG_POINTER_MOVE => { check_len(buf.len, 5u64, "POINTER_MOVE must be 5 bytes")?; .PointerMove { nx: std.bytes.load_u16_be(buf, 1u64), ny: std.bytes.load_u16_be(buf, 3u64) } },
+        DTAG_POINTER_REL => { check_len(buf.len, 5u64, "POINTER_REL must be 5 bytes")?; .PointerRel { dx: std.bytes.load_i16_be(buf, 1u64), dy: std.bytes.load_i16_be(buf, 3u64) } },
         DTAG_POINTER_BTN => { check_len(buf.len, 7u64, "POINTER_BTN must be 7 bytes")?; .PointerButton { nx: std.bytes.load_u16_be(buf, 1u64), ny: std.bytes.load_u16_be(buf, 3u64), button: buf[5u64], pressed: buf[6u64] != 0u8 } },
         DTAG_POINTER_SCROLL => { check_len(buf.len, 5u64, "POINTER_SCROLL must be 5 bytes")?; .PointerScroll { dx: std.bytes.load_i16_be(buf, 1u64), dy: std.bytes.load_i16_be(buf, 3u64) } },
         DTAG_KEY => { check_len(buf.len, 6u64, "DESKTOP_KEY must be 6 bytes")?; .Key { keysym: std.bytes.load_u32_be(buf, 1u64), pressed: buf[5u64] != 0u8 } },
@@ -188,6 +217,10 @@ pub fn decode_desktop_client_msg(buf: [u8]) -> DesktopClientMsg fails { WireErro
                 rt: buf[13u64],
             }
         },
+        DTAG_RTC_SIGNAL_IN => {
+            if buf.len < 2u64 || buf.len > 65537u64 { fail WireError.MalformedFrame { why: "RTC_SIGNAL invalid len" } }
+            .RtcSignal { json: std.text.from_utf8_lossy(buf[1u64..buf.len]) }
+        },
         _ => .Unknown { tag },
     }
 }
@@ -196,6 +229,41 @@ pub fn encode_desktop_info(width: u16, height: u16, fps: u8, backend: str) -> Ve
     let b: Vec<u8> = [DTAG_INFO]; b.push_u16_be(width); b.push_u16_be(height); b.push_byte(fps); b.push_str(backend); b
 }
 pub fn encode_desktop_status(code: u8, msg: str) -> Vec<u8> { let b: Vec<u8> = [DTAG_STATUS, code]; b.push_str(msg); b }
+
+pub fn encode_desktop_video_chunks(au: [u8], keyframe: bool, seq: u16, pts_ms: u32, max_payload: u64, mut out: Vec<Vec<u8>>) {
+    if au.len == 0u64 || max_payload == 0u64 { return }
+    let off: u64 = 0u64
+    while off < au.len {
+        let rem = au.len - off
+        let take = if rem > max_payload { max_payload } else { rem }
+        let more = off + take < au.len
+        let flags = (if keyframe { VIDEO_FLAG_KEYFRAME } else { 0u8 }) | (if more { VIDEO_FLAG_MORE } else { 0u8 })
+        let b = Vec.with_capacity<u8>(8u64 + take)
+        b.push_byte(DTAG_VIDEO)
+        b.push_byte(flags)
+        b.push_u16_be(seq)
+        b.push_u32_be(pts_ms)
+        b.push_bytes(au[off..(off + take)])
+        out.push(move b)
+        off += take
+    }
+}
+
+pub fn encode_desktop_audio(seq: u16, pts_ms: u32, opus_pkt: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(7u64 + opus_pkt.len)
+    b.push_byte(DTAG_AUDIO)
+    b.push_u16_be(seq)
+    b.push_u32_be(pts_ms)
+    b.push_bytes(opus_pkt)
+    b
+}
+
+pub fn encode_desktop_rtc_signal(json: str) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(1u64 + json.len())
+    b.push_byte(DTAG_RTC_SIGNAL)
+    b.push_str(json)
+    b
+}
 pub fn encode_stream_hello(kind: u8) -> Vec<u8> { [STREAM_HELLO_TAG, kind] }
 
 @derive(Eq, Show)

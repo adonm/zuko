@@ -50,6 +50,43 @@ priv fn queue_frame_tx(mut txq: Vec<Vec<u8>>, f: Frame) {
     if (try encode_frame_bytes(f)) is .Ok(b) && txq.len() < MAX_Q_FRAMES { txq.push(move b) }
 }
 
+/// Low-latency desktop TX queue: prioritizes control/signaling, caps audio to <=4 packets (~80ms),
+/// and caps video to <=6 packets (~1-2 frames) so latency never spirals on congested links.
+priv fn desktop_queue_push(mut txq: Vec<Vec<u8>>, move msg: Vec<u8>) -> bool {
+    if msg.is_empty() { return true }
+    let tag = msg[0u64]
+    if tag == DTAG_INFO || tag == DTAG_STATUS || tag == DTAG_RTC_SIGNAL {
+        if txq.len() < MAX_Q_FRAMES { txq.push(move msg) }
+        return true
+    }
+    if tag == DTAG_AUDIO {
+        let acnt: u64 = 0u64
+        for q in txq { if !q.is_empty() && q[0u64] == DTAG_AUDIO { acnt += 1u64 } }
+        if acnt < 4u64 && txq.len() < MAX_Q_FRAMES { txq.push(move msg) }
+        return true
+    }
+    if tag == DTAG_VIDEO {
+        let is_key = msg.len() >= 2u64 && (msg[1u64] & VIDEO_FLAG_KEYFRAME) != 0u8
+        let vcnt: u64 = 0u64
+        for q in txq { if !q.is_empty() && q[0u64] == DTAG_VIDEO { vcnt += 1u64 } }
+        if vcnt >= 6u64 {
+            if !is_key { return false }
+            let qi: u64 = 0u64
+            while qi < txq.len() {
+                let drop_it = !txq[qi].is_empty() && txq[qi][0u64] == DTAG_VIDEO
+                    && txq[qi].len() >= 2u64 && (txq[qi][1u64] & VIDEO_FLAG_KEYFRAME) == 0u8
+                if drop_it { let _ = txq.try_remove(qi) } else { qi += 1u64 }
+            }
+        }
+        if txq.len() < MAX_Q_FRAMES { txq.push(move msg) }
+        return true
+    }
+    let tcnt: u64 = 0u64
+    for q in txq { if !q.is_empty() && q[0u64] == DTAG_TILES { tcnt += 1u64 } }
+    if tcnt < 32u64 && txq.len() < MAX_Q_FRAMES { txq.push(move msg) }
+    true
+}
+
 priv fn queue_chunks_tx(mut txq: Vec<Vec<u8>>, raw: [u8], start_offset: u64, with_offset: bool) {
     if txq.len() >= MAX_Q_FRAMES { return }
     let off: u64 = 0u64
@@ -290,16 +327,22 @@ priv fn handle_channel_msg(mut ch: Channel, msg: [u8], cfg: HostCfg, mut session
     if ch.kind == STREAM_KIND_DESKTOP {
         if cfg.opts.no_desktop { ch.close_after_tx = true; return }
         let .Ok(dmsg) = try decode_desktop_client_msg(msg) else { return }
-        match dmsg {
-            DesktopClientMsg.Attach { max_width, max_height, fps, .. } => {
-                if ch.desk is .None {
-                    let ds = start_desktop_session(cfg.opts.desktop_backend, max_width, max_height, if fps > 0u8 && fps <= 30u8 { fps } else { cfg.desktop_fps })
-                    std.sys.Stdio.eprintln("[zuko] desktop session attached: ${desktop_backend_name(ds)}")
-                    if move std.mem.replace(mut ch.desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
+        match move dmsg {
+            DesktopClientMsg.Attach { max_width, max_height, fps, want_h264, want_audio, want_webrtc, bitrate_kbps, .. } => {
+                let eff_fps = if fps > 0u8 && fps <= 60u8 { fps } else { cfg.desktop_fps }
+                let aopts = DesktopAttachOpts {
+                    max_w: max_width, max_h: max_height, fps: eff_fps,
+                    want_h264, want_audio, want_webrtc, bitrate_kbps,
+                    turn: DesktopTurnCfg { url: cfg.opts.turn_url.clone(), user: cfg.opts.turn_user.clone(), pass: cfg.opts.turn_pass.clone() },
                 }
+                if move std.mem.take(mut ch.desk) is .Some(old) { close_desktop_session(move old) }
+                ch.tx_queue.clear()
+                let ds = start_desktop_session(cfg.opts.desktop_backend, aopts)
+                std.sys.Stdio.eprintln("[zuko] desktop session attached: ${desktop_backend_name(ds)}")
+                if move std.mem.replace(mut ch.desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
             },
-            _ => if move std.mem.take(mut ch.desk) is .Some(ds) {
-                desktop_handle_input(mut ds, dmsg)
+            other => if move std.mem.take(mut ch.desk) is .Some(ds) {
+                desktop_handle_input(mut ds, other)
                 if move std.mem.replace(mut ch.desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
             },
         }
@@ -420,7 +463,7 @@ priv fn poll_tcp_list(mut list: Vec<TcpClient>, is_ctrl: bool) needs { std.sys.N
 priv fn asset_ctype(f: str) -> Option<str> {
     match f {
         "index.html" => .Some("text/html; charset=utf-8"),
-        "app.js" | "desktop_input.js" | "sw.js" | "vendor/p2p.js" | "p2p_client.js" | "session_crypto.js" | "tiles.js" | "vt_wasm.js" => .Some("text/javascript; charset=utf-8"),
+        "app.js" | "desktop_input.js" | "media_player.js" | "sw.js" | "vendor/p2p.js" | "p2p_client.js" | "session_crypto.js" | "tiles.js" | "vt_wasm.js" => .Some("text/javascript; charset=utf-8"),
         "app.css" => .Some("text/css; charset=utf-8"),
         "manifest.json" => .Some("application/manifest+json"),
         "icon.svg" => .Some("image/svg+xml"),
@@ -567,10 +610,16 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
         pump_pty_sessions(mut sessions, mut channels, now_s, mut scratch)
 
         let demote: Vec<u64> = []
+        let any_desktop = false
         for ci in 0u64..channels.len() {
             if channels[ci].dead { continue }
             if move std.mem.take(mut channels[ci].desk) is .Some(ds) {
-                for m in move desktop_poll_messages(mut ds, now_ms) { if channels[ci].tx_queue.len() < MAX_Q_FRAMES { channels[ci].tx_queue.push(move m) } }
+                any_desktop = true
+                let dropped_video = false
+                for m in move desktop_poll_messages(mut ds, now_ms) {
+                    if !desktop_queue_push(mut channels[ci].tx_queue, move m) { dropped_video = true }
+                }
+                if dropped_video { desktop_note_video_drop(mut ds) }
                 if move std.mem.replace(mut channels[ci].desk, .Some(move ds)) is .Some(old) { close_desktop_session(move old) }
             }
             if channels[ci].ep_kind == 0u8 { drain_channel_rx(mut channels[ci], mut ep_main, cfg, mut sessions, mut demote) }
@@ -629,7 +678,7 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
                 if !alive { channels[mci].dead = true }
             }
         }
-        std.sys.Clock.sleep(std.time.millis(2))
+        std.sys.Clock.sleep(std.time.millis(if any_desktop { 1 } else { 2 }))
     }
 
     for ch in move channels { close_channel(move ch) }

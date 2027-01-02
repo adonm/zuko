@@ -6,8 +6,10 @@ import { decodeTilePayloadToOps } from './tiles.js';
 export const TAG_DATA = 0x00, TAG_RESIZE = 0x01, TAG_PING = 0x04, TAG_PONG = 0x05, TAG_ERROR = 0x09;
 export const TAG_RESUME = 0x0e, TAG_RESUMED = 0x0f, TAG_TAKEOVER = 0x10, TAG_OWNERSHIP = 0x11, TAG_DATA_CHUNK = 0x12;
 export const RESUME_MODE_REHYDRATE = 1;
-export const DTAG_INFO = 0x20, DTAG_STATUS = 0x22, DTAG_TILES = 0x24;
-export const DTAG_ATTACH = 0x30, DTAG_POINTER_MOVE = 0x31, DTAG_POINTER_BTN = 0x32, DTAG_POINTER_SCROLL = 0x33, DTAG_KEY = 0x34, DTAG_KEYFRAME = 0x35, DTAG_GAMEPAD = 0x36;
+export const DTAG_INFO = 0x20, DTAG_STATUS = 0x22, DTAG_TILES = 0x24, DTAG_VIDEO = 0x25, DTAG_AUDIO = 0x26, DTAG_RTC_SIGNAL = 0x27;
+export const DTAG_ATTACH = 0x30, DTAG_POINTER_MOVE = 0x31, DTAG_POINTER_BTN = 0x32, DTAG_POINTER_SCROLL = 0x33, DTAG_KEY = 0x34, DTAG_KEYFRAME = 0x35, DTAG_GAMEPAD = 0x36, DTAG_RTC_SIGNAL_IN = 0x37, DTAG_POINTER_REL = 0x38;
+export const ATTACH_FLAG_H264 = 0x01, ATTACH_FLAG_AUDIO = 0x02, ATTACH_FLAG_WEBRTC = 0x04;
+export const VIDEO_FLAG_KEYFRAME = 0x01, VIDEO_FLAG_MORE = 0x02;
 export const PROTOCOL_PAIR = 'zuko-pair/1', PROTOCOL_WEB = 'zuko-web/1';
 export { toHex as bytesToHex, fromHex as hexToBytes, textEnc, textDec };
 
@@ -167,17 +169,31 @@ export const encodeTakeover = (cols, rows, pxW, pxH) => encodeDims(TAG_TAKEOVER,
 export const encodeResize = (cols, rows, pxW, pxH) => encodeDims(TAG_RESIZE, cols, rows, pxW, pxH);
 export const encodePing = (payload = new Uint8Array(8)) => encodeFrame(TAG_PING, payload);
 
-export const encodeDesktopAttach = (token16, maxW, maxH, fps) => pack(22, (o, dv) => {
+export const encodeDesktopAttach = (token16, maxW, maxH, fps, opts = {}) => pack(25, (o, dv) => {
   o[0] = DTAG_ATTACH;
   o.set(token16 instanceof Uint8Array && token16.byteLength === 16 ? token16 : ZERO_16, 1);
   dv.setUint16(17, clamp(maxW, 1, 65535)); dv.setUint16(19, clamp(maxH, 1, 65535));
-  o[21] = clamp(fps, 1, 255);
+  o[21] = clamp(fps, 1, 60);
+  let flags = 0;
+  if (opts.wantH264) flags |= ATTACH_FLAG_H264;
+  if (opts.wantAudio) flags |= ATTACH_FLAG_AUDIO;
+  if (opts.wantWebRtc) flags |= ATTACH_FLAG_WEBRTC;
+  o[22] = flags;
+  dv.setUint16(23, clamp(opts.bitrateKbps || 0, 0, 65535));
 });
 export const encodePointerMove = (nx, ny) => pack(5, (o, dv) => { o[0] = DTAG_POINTER_MOVE; dv.setUint16(1, clamp(nx, 0, 65535)); dv.setUint16(3, clamp(ny, 0, 65535)); });
+export const encodePointerRel = (dx, dy) => pack(5, (o, dv) => { o[0] = DTAG_POINTER_REL; dv.setInt16(1, clamp(Math.round(dx), -32768, 32767)); dv.setInt16(3, clamp(Math.round(dy), -32768, 32767)); });
 export const encodePointerBtn = (nx, ny, button, pressed) => pack(7, (o, dv) => { o[0] = DTAG_POINTER_BTN; dv.setUint16(1, clamp(nx, 0, 65535)); dv.setUint16(3, clamp(ny, 0, 65535)); o[5] = button & 0xff; o[6] = pressed ? 1 : 0; });
 export const encodePointerScroll = (dx, dy) => pack(5, (o, dv) => { o[0] = DTAG_POINTER_SCROLL; dv.setInt16(1, clamp(dx, -32768, 32767)); dv.setInt16(3, clamp(dy, -32768, 32767)); });
 export const encodeDesktopKey = (keysym, pressed) => pack(6, (o, dv) => { o[0] = DTAG_KEY; dv.setUint32(1, keysym >>> 0); o[5] = pressed ? 1 : 0; });
 export const encodeKeyframeRequest = () => new Uint8Array([DTAG_KEYFRAME]);
+export const encodeDesktopRtcSignal = (obj) => {
+  const jb = textEnc.encode(typeof obj === 'string' ? obj : JSON.stringify(obj));
+  const out = new Uint8Array(1 + jb.byteLength);
+  out[0] = DTAG_RTC_SIGNAL_IN;
+  out.set(jb, 1);
+  return out;
+};
 export const encodeDesktopGamepad = (active, s = {}) => pack(14, (o, dv) => {
   o[0] = DTAG_GAMEPAD;
   o[1] = active ? 1 : 0;
@@ -419,6 +435,10 @@ export class DesktopConnection extends PeerLink {
   constructor(host, handlers = {}) { super(host, handlers); this.tileChain = Promise.resolve(); }
   send(bytes) { return this._enqueue(bytes, this.seq); }
   requestKeyframe() { return this._enqueue(encodeKeyframeRequest(), this.seq); }
+  reconfigure(opts = {}) {
+    if (!this.connected) return Promise.resolve();
+    return this._enqueue(encodeDesktopAttach(ZERO_16, opts.maxW || 1280, opts.maxH || 720, opts.fps || 30, opts), this.seq);
+  }
 
   async connect(opts = {}) {
     const seq = this._reset(true);
@@ -427,7 +447,7 @@ export class DesktopConnection extends PeerLink {
     try {
       const opened = await this._openAuthed(seq, { kind: AUTH_KIND_DESKTOP, epSeed: randomBytes(32), authTimeoutMsg: 'desktop session_auth timed out', rejectPrefix: 'Host rejected desktop auth: ' });
       if (!opened) return;
-      await this._enqueue(encodeDesktopAttach(ZERO_16, opts.maxW || 1280, opts.maxH || 720, opts.fps || 20), seq);
+      await this._enqueue(encodeDesktopAttach(ZERO_16, opts.maxW || 1280, opts.maxH || 720, opts.fps || 30, opts), seq);
       if (!this._isLive(seq)) return;
       this.currentPath = routePath(opened.conn) || 'direct'; this.connected = true;
       emit(this.handlers.onConnected, this.currentPath);
@@ -439,6 +459,15 @@ export class DesktopConnection extends PeerLink {
           tryCall(this.handlers.onInfo, 'desktop info handler error', { w: dv.getUint16(1), h: dv.getUint16(3), fps: plain[5], backend: textDec.decode(plain.subarray(6)) });
         } else if (tag === DTAG_STATUS && plain.length >= 2) {
           tryCall(this.handlers.onStatusMsg, 'desktop status handler error', { code: plain[1], msg: textDec.decode(plain.subarray(2)) });
+        } else if (tag === DTAG_VIDEO) {
+          tryCall(this.handlers.onVideo, 'desktop video handler error', plain);
+        } else if (tag === DTAG_AUDIO) {
+          tryCall(this.handlers.onAudio, 'desktop audio handler error', plain);
+        } else if (tag === DTAG_RTC_SIGNAL && plain.length >= 2) {
+          try {
+            const parsed = JSON.parse(textDec.decode(plain.subarray(1)));
+            tryCall(this.handlers.onRtcSignal, 'desktop rtc signal handler error', parsed);
+          } catch {}
         } else if (tag === DTAG_TILES) {
           const payload = plain.slice(1);
           this.tileChain = this.tileChain.then(async () => {

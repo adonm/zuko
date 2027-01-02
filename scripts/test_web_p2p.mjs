@@ -188,7 +188,12 @@ await test('decodeTilePayloadToOps rejects truncated/unknown payloads', async ()
 });
 
 console.log('== desktop input (viewport, zoom/pan, acceleration, gestures) ==');
-import { encodeDesktopGamepad, DTAG_GAMEPAD } from '../web/p2p_client.js';
+import {
+  encodeDesktopAttach, encodePointerRel, encodeDesktopRtcSignal, encodeDesktopGamepad,
+  DTAG_ATTACH, DTAG_VIDEO, DTAG_GAMEPAD, DTAG_RTC_SIGNAL_IN, DTAG_POINTER_REL,
+  ATTACH_FLAG_H264, ATTACH_FLAG_AUDIO, ATTACH_FLAG_WEBRTC, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_MORE,
+} from '../web/p2p_client.js';
+import { findAnnexBNals, parseAnnexBMetadata, VideoChunkAssembler } from '../web/media_player.js';
 import {
   computeDesktopViewport, screenToNorm, normToScreen, zoomAroundPoint,
   autoPanForCursor, accelerateTrackpadDelta, WheelAccumulator, TouchGestureController,
@@ -391,4 +396,58 @@ await test('virtual gamepad wire encoding, sticks, d-pad, multitouch and physica
   assert.equal(ctrl.snapshot().lx, 0);
 });
 
+
+await test('extended desktop attach, relative mouse, RTC signal, and H.264 Annex-B assembler', async () => {
+  const att = encodeDesktopAttach(new Uint8Array(16).fill(0x55), 1920, 1080, 60, {
+    wantH264: true, wantAudio: true, wantWebRtc: true, bitrateKbps: 14000,
+  });
+  assert.equal(att.byteLength, 25);
+  assert.equal(att[0], DTAG_ATTACH);
+  const adv = new DataView(att.buffer, att.byteOffset, att.byteLength);
+  assert.equal(adv.getUint16(17), 1920);
+  assert.equal(adv.getUint16(19), 1080);
+  assert.equal(att[21], 60);
+  assert.equal(att[22], ATTACH_FLAG_H264 | ATTACH_FLAG_AUDIO | ATTACH_FLAG_WEBRTC);
+  assert.equal(adv.getUint16(23), 14000);
+
+  const rel = encodePointerRel(-42, 17);
+  assert.equal(rel.byteLength, 5);
+  assert.equal(rel[0], DTAG_POINTER_REL);
+  const rdv = new DataView(rel.buffer, rel.byteOffset, rel.byteLength);
+  assert.equal(rdv.getInt16(1), -42);
+  assert.equal(rdv.getInt16(3), 17);
+
+  const sig = encodeDesktopRtcSignal({ type: 'answer', sdp: 'v=0' });
+  assert.equal(sig[0], DTAG_RTC_SIGNAL_IN);
+  assert.equal(JSON.parse(new TextDecoder().decode(sig.subarray(1))).type, 'answer');
+
+  // Annex-B SPS + PPS + IDR metadata parsing
+  const au = new Uint8Array([
+    0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f,
+    0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+    0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+  ]);
+  assert.equal(findAnnexBNals(au).length, 3);
+  const meta = parseAnnexBMetadata(au);
+  assert.equal(meta.hasSps, true);
+  assert.equal(meta.hasPps, true);
+  assert.equal(meta.hasIdr, true);
+  assert.equal(meta.codec, 'avc1.42e01f');
+
+  // Multi-fragment VideoChunkAssembler
+  const asm = new VideoChunkAssembler();
+  const mkChunk = (flags, seq, pts, body) => {
+    const out = new Uint8Array(8 + body.length);
+    const dv = new DataView(out.buffer);
+    out[0] = DTAG_VIDEO; out[1] = flags; dv.setUint16(2, seq); dv.setUint32(4, pts);
+    out.set(body, 8);
+    return out;
+  };
+  assert.equal(asm.pushPacket(mkChunk(VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_MORE, 5, 100, au.subarray(0, 12))), null);
+  const joined = asm.pushPacket(mkChunk(VIDEO_FLAG_KEYFRAME, 5, 100, au.subarray(12)));
+  assert.ok(joined);
+  assert.equal(joined.keyframe, true);
+  assert.equal(joined.ptsMs, 100);
+  assert.deepEqual(joined.data, au);
+});
 console.log(`\nPASS: ${passed} tests (golden crypto vectors + vendor smoke + tiles + desktop input)`);

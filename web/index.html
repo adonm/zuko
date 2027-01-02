@@ -86,8 +86,9 @@
     <main id="terminal-stage" class="terminal-stage" aria-label="Remote session">
       <canvas id="term-canvas" class="term-canvas" tabindex="0" aria-label="Terminal screen"></canvas>
 
-      <div id="desktop-view" class="desktop-view" data-dmode="trackpad" data-touch="false" data-gamescope="false" data-gamepad="false">
+      <div id="desktop-view" class="desktop-view" data-dmode="trackpad" data-touch="false" data-gamescope="false" data-gamepad="false" data-rtc="false">
         <div id="desktop-video-wrap" class="desktop-video-wrap">
+          <video id="desktop-video" class="desktop-video" autoplay playsinline muted hidden aria-hidden="true"></video>
           <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="Remote desktop screen"></canvas>
 
           <div id="desk-cursor" class="desk-cursor" data-dragging="false" hidden aria-hidden="true">
@@ -101,6 +102,7 @@
             <button type="button" id="btn-zoom-reset" class="desk-chip" hidden aria-label="Reset zoom to fit">1.0× ✕</button>
             <button type="button" id="btn-drag-chip" class="desk-chip desk-chip-accent" hidden aria-label="Release drag lock">Dragging · tap to drop</button>
             <button type="button" id="btn-rclick-chip" class="desk-chip desk-chip-accent" hidden aria-label="Cancel right-click mode">Next tap: Right-click ✕</button>
+            <button type="button" id="btn-lock-chip" class="desk-chip desk-chip-accent" hidden aria-label="Release locked mouse">Mouse locked · Esc to release</button>
           </div>
 
           <div id="desk-hint" class="desk-hint" hidden aria-live="polite"></div>
@@ -241,6 +243,12 @@
         <button type="button" class="desk-btn desk-btn-compact" data-dact="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
       </div>
 
+      <button type="button" id="btn-desk-audio" class="desk-btn" data-dact="audio" aria-pressed="false" title="Toggle remote desktop audio" aria-label="Desktop audio">
+        <svg id="icon-audio-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+        <svg id="icon-audio-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        <span>Sound</span>
+      </button>
+
       <button type="button" id="btn-desk-gamepad" class="desk-btn" data-dact="gamepad" aria-pressed="false" title="Toggle virtual gamepad" aria-label="Virtual gamepad">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
         <span>Pad</span>
@@ -299,6 +307,47 @@
           <button type="button" id="btn-pop-drag" class="pop-btn" data-dact="drag-lock" aria-pressed="false">Drag Lock</button>
           <button type="button" class="pop-btn" data-dact="rclick-now">Right Click</button>
           <button type="button" class="pop-btn" data-dact="mclick-now">Middle Click</button>
+          <button type="button" id="btn-pop-lock" class="pop-btn" data-dact="pointer-lock" aria-pressed="false" title="Lock pointer for 3D / FPS games (Ctrl+Alt+L)">Lock Mouse (FPS)</button>
+          <button type="button" id="btn-pop-audio" class="pop-btn" data-dact="audio" aria-pressed="false">Audio: Off</button>
+        </div>
+      </div>
+      <div class="pop-section">
+        <div class="pop-title">Stream Quality</div>
+        <div class="pop-select-grid">
+          <label class="pop-field" for="sel-desk-res">
+            <span>Resolution</span>
+            <select id="sel-desk-res" name="desk_res" class="desk-select">
+              <option value="auto">Auto</option>
+              <option value="1280x720">720p</option>
+              <option value="1920x1080">1080p</option>
+            </select>
+          </label>
+          <label class="pop-field" for="sel-desk-fps">
+            <span>FPS</span>
+            <select id="sel-desk-fps" name="desk_fps" class="desk-select">
+              <option value="auto">Auto</option>
+              <option value="60">60 fps</option>
+              <option value="30">30 fps</option>
+              <option value="20">20 fps</option>
+            </select>
+          </label>
+          <label class="pop-field" for="sel-desk-kbps">
+            <span>Bitrate</span>
+            <select id="sel-desk-kbps" name="desk_kbps" class="desk-select">
+              <option value="0">Auto</option>
+              <option value="4000">4 Mbps</option>
+              <option value="8000">8 Mbps</option>
+              <option value="15000">15 Mbps</option>
+              <option value="25000">25 Mbps</option>
+            </select>
+          </label>
+          <label class="pop-field" for="sel-desk-codec">
+            <span>Codec</span>
+            <select id="sel-desk-codec" name="desk_codec" class="desk-select">
+              <option value="auto">Auto (H.264)</option>
+              <option value="tiles">Tiles (Lossless)</option>
+            </select>
+          </label>
         </div>
       </div>
       <div class="pop-section">

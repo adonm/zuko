@@ -1,178 +1,332 @@
-/// Live desktop sharing session manager for `zuko` over blooddesk-compatible tile frames.
-/// Backends: `gamescope` (XWayland window `ffmpeg -f x11grab`, never Gamescope PipeWire),
-/// `portal` (XDG ScreenCast Gio bootstrap -> `gst-launch-1.0 pipewiresrc`), `x11`, and `test`.
+/// Live desktop sharing session manager for `zuko`.
+/// Backends: `kms` (DRM/KMS zero-copy VA-API), `gamescope` (XWayland window),
+/// `portal` (Wayland XDG RemoteDesktop+ScreenCast PipeWire), `x11`, and `test`.
+/// Media: optional GStreamer `webrtcbin` SRTP -> hardware/low-latency H.264 (WebCodecs) + Opus audio -> dirty tiles.
+/// Input: persistent in-process `/dev/uinput` (abs pointer, rel mouse, keyboard, Xbox 360 gamepad) ->
+/// Wayland Portal RemoteDesktop -> `ydotool` -> `xdotool`.
 namespace zuko
 
 priv const DT_MAX_TILE_PAYLOAD: u64 = 190_000u64
-
-priv const PORTAL_BOOTSTRAP_PY: str = """
-import os, sys, gi
-gi.require_version("Gio", "2.0")
-from gi.repository import Gio, GLib
-
-W, H, RESTORE = sys.argv[1], sys.argv[2], sys.argv[4]
-uw = lambda v: v.deep_unpack() if isinstance(v, GLib.Variant) else v
-V = GLib.Variant
-
-def main():
-    conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    sender = conn.get_unique_name().lstrip(":").replace(".", "_")
-    bus, path, iface = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast"
-    def req(method, params, tok):
-        box, loop = {"code": 1, "res": {}}, GLib.MainLoop()
-        def on_resp(_c, _s, _p, _i, _n, sig):
-            code, res = sig.unpack()
-            box.update(code=code, res={k: uw(v) for k, v in res.items()})
-            loop.quit()
-        sub = conn.signal_subscribe(bus, "org.freedesktop.portal.Request", "Response", f"/org/freedesktop/portal/desktop/request/{sender}/{tok}", None, Gio.DBusSignalFlags.NONE, on_resp)
-        tmr = GLib.timeout_add(5000, lambda: (loop.quit(), False)[1])
-        try:
-            conn.call_sync(bus, path, iface, method, V.new_tuple(params), GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 3000, None)
-            loop.run()
-        finally:
-            conn.signal_unsubscribe(sub)
-            if tmr: GLib.source_remove(tmr)
-        if box["code"] != 0: raise RuntimeError(f"portal {method} declined code={box['code']}")
-        return box["res"]
-    tb = f"zuko_{os.getpid()}"
-    sess = str(uw(req("CreateSession", [V("a{sv}", {"handle_token": V("s", tb + "_c"), "session_handle_token": V("s", tb + "_s")})], tb + "_c").get("session_handle", "")))
-    if not sess: raise RuntimeError("portal returned no session_handle")
-    opts = {"handle_token": V("s", tb + "_src"), "types": V("u", 1), "multiple": V("b", False), "cursor_mode": V("u", 2), "persist_mode": V("u", 2)}
-    if RESTORE and os.path.exists(RESTORE):
-        try:
-            tok = open(RESTORE).read().strip()
-            if tok: opts["restore_token"] = V("s", tok)
-        except Exception: pass
-    req("SelectSources", [V("o", sess), V("a{sv}", opts)], tb + "_src")
-    start = req("Start", [V("o", sess), V("s", ""), V("a{sv}", {"handle_token": V("s", tb + "_st")})], tb + "_st")
-    rt = start.get("restore_token")
-    if rt and RESTORE:
-        try:
-            os.makedirs(os.path.dirname(RESTORE), exist_ok=True)
-            open(RESTORE, "w").write(str(rt))
-        except Exception: pass
-    streams = start.get("streams", [])
-    if not streams: raise RuntimeError("portal returned no streams")
-    reply, fds = conn.call_with_unix_fd_list_sync(bus, path, iface, "OpenPipeWireRemote", V.new_tuple([V("o", sess), V("a{sv}", {})]), GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 3000, Gio.UnixFDList.new(), None)
-    pw_fd = fds.get(reply.unpack()[0])
-    os.set_inheritable(pw_fd, True)
-    os.execvp("gst-launch-1.0", ["gst-launch-1.0", "-q", "pipewiresrc", f"fd={pw_fd}", f"path={int(streams[0][0])}", "do-timestamp=true", "!", "videoconvert", "!", "videoscale", "!", f"video/x-raw,format=RGBA,width={W},height={H}", "!", "fdsink", "fd=1", "sync=false"])
-
-try: main()
-except Exception as exc:
-    sys.stderr.write(f"portal bootstrap failed: {exc}\n")
-    sys.exit(2)
-"""
+priv const DT_MAX_VIDEO_PAYLOAD: u64 = 188_000u64
 
 @derive(Copy, Eq, Show)
-priv enum DtBackend { Test, Gamescope, Portal, X11 }
+priv enum DtBackend { Test, Kms, Gamescope, Portal, X11 }
+
+@derive(Copy, Eq, Show)
+priv enum DtStreamMode { Tiles, FlvH264, FramedH264, WebRtc }
+
+@derive(Copy, Eq, Show)
+priv enum DtEncoder { None, Vaapi, Nvenc, Qsv, Amf, VideoToolbox, X264, OpenH264 }
+
+pub struct DesktopTurnCfg {
+    pub url: str,
+    pub user: str,
+    pub pass: str,
+}
+
+pub struct DesktopAttachOpts {
+    pub max_w: u16,
+    pub max_h: u16,
+    pub fps: u8,
+    pub want_h264: bool,
+    pub want_audio: bool,
+    pub want_webrtc: bool,
+    pub bitrate_kbps: u16,
+    pub turn: DesktopTurnCfg,
+}
 
 /// Linear desktop capture session; consume with `close_desktop_session`.
 pub linear struct DesktopSession {
-    backend: DtBackend, backend_name: str, dpy: str, width: u16, height: u16,
-    input_x: u64, input_y: u64, input_w: u64, input_h: u64,
-    use_ydotool: bool, shift_held: bool,
-    fps: u8, in_container: bool, encoder: TileEncoder,
-    frame: Vec<u8>, rx_buf: std.bytes.Bytes, tile_out: std.bytes.Bytes,
-    child: Option<std.sys.IoChild>, has_frame: bool, last_frame_ms: u64,
-    frame_index: u64, force_keyframe: bool, cursor_nx: u16, cursor_ny: u16,
-    pending_move: bool, last_move_ms: u64, last_info_backend: str,
-    gamepad: Option<VirtualGamepad>, gamepad_tried: bool, gamepad_prev_buttons: u16,
-    pending_status_code: u8, pending_status_msg: str,
+    backend: DtBackend,
+    stream_mode: DtStreamMode,
+    backend_name: str,
+    dpy: str,
+    wid: str,
+    kms_card: str,
+    width: u16,
+    height: u16,
+    raw_w: u64,
+    raw_h: u64,
+    input_x: u64,
+    input_y: u64,
+    input_w: u64,
+    input_h: u64,
+    use_ydotool: bool,
+    portal_input_ok: bool,
+    shift_held: bool,
+    fps: u8,
+    bitrate_kbps: u16,
+    want_h264: bool,
+    want_audio: bool,
+    want_webrtc: bool,
+    turn: DesktopTurnCfg,
+    in_container: bool,
+    encoder: TileEncoder,
+    flv_parser: FlvH264Parser,
+    ogg_parser: OggOpusParser,
+    frame: Vec<u8>,
+    rx_buf: std.bytes.Bytes,
+    audio_rx_buf: std.bytes.Bytes,
+    tile_out: std.bytes.Bytes,
+    child: Option<std.sys.IoChild>,
+    audio_child: Option<std.sys.IoChild>,
+    has_frame: bool,
+    last_frame_ms: u64,
+    frame_index: u64,
+    video_seq: u16,
+    audio_seq: u16,
+    start_ms: u64,
+    force_keyframe: bool,
+    wait_for_idr: bool,
+    cursor_nx: u16,
+    cursor_ny: u16,
+    pending_move: bool,
+    last_move_ms: u64,
+    last_info_key: str,
+    vinput: Option<VirtualInput>,
+    gamepad: Option<VirtualGamepad>,
+    gamepad_tried: bool,
+    gamepad_prev_buttons: u16,
+    pending_statuses: Vec<(u8, str)>,
 }
 
 priv fn dt_clamp_dim(v: u16, fallback: u16) -> u16 {
     if v == 0u16 { fallback } else if v < 16u16 { 16u16 } else if v > 1920u16 { 1920u16 } else { v }
 }
 
-priv fn dt_backend_label(b: DtBackend) -> str {
-    match b { .Test => "test-pattern", .Gamescope => "gamescope", .Portal => "portal", .X11 => "x11" }
+priv fn dt_backend_base_label(b: DtBackend) -> str {
+    match b {
+        .Test => "test-pattern",
+        .Kms => "kms",
+        .Gamescope => "gamescope",
+        .Portal => "portal",
+        .X11 => "x11",
+    }
 }
 
-priv fn dt_pick_pref(pref: str, in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Env } {
+priv fn dt_encoder_label(e: DtEncoder) -> str {
+    match e {
+        .None => "",
+        .Vaapi => "vaapi",
+        .Nvenc => "nvenc",
+        .Qsv => "qsv",
+        .Amf => "amf",
+        .VideoToolbox => "vt",
+        .X264 => "x264",
+        .OpenH264 => "openh264",
+    }
+}
+
+priv fn dt_choose_bitrate_kbps(w: u16, h: u16, fps: u8, req: u16) -> u16 {
+    if req >= 500u16 {
+        return if req > 30000u16 { 30000u16 } else { req }
+    }
+    let px = w.to_u64() * h.to_u64()
+    let hi_fps = fps >= 45u8
+    if px <= 960u64 * 540u64 {
+        if hi_fps { 5000u16 } else { 3500u16 }
+    } else if px <= 1280u64 * 720u64 {
+        if hi_fps { 8500u16 } else { 5500u16 }
+    } else {
+        if hi_fps { 14000u16 } else { 9000u16 }
+    }
+}
+
+priv fn dt_pick_pref(pref: str, in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if pref == "kms" || pref == "drm" { return .Kms }
     if pref == "gamescope" || pref == "steam" { return .Gamescope }
-    if pref == "portal" { return .Portal }
+    if pref == "portal" || pref == "wayland" { return .Portal }
     if pref == "x11" { return .X11 }
     if pref == "test" { return .Test }
     dt_choose_auto_backend(in_ctr)
 }
 
-priv fn dt_resolve_capture(chosen: DtBackend, in_ctr: bool, w: u16, h: u16) -> (str, str, u16, u16, u64, u64, u64, u64)
-    needs { std.sys.Process, std.sys.Env } {
+priv fn dt_resolve_capture(chosen: DtBackend, in_ctr: bool, w: u16, h: u16) -> (str, str, str, u16, u16, u64, u64, u64, u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match chosen {
+        .Kms => {
+            let card = dt_probe_kms_card(in_ctr)
+            let dpy = dt_pick_x11_display(in_ctr)
+            let (rw, rh) = if !dpy.is_empty() { dt_x11_root_wh(dpy, in_ctr) } else { (1920u64, 1080u64) }
+            let (fw, fh) = if rw > 0u64 && rh > 0u64 { dt_fit_wh(rw, rh, w, h) } else { (w, h) }
+            (dpy, "", card, fw, fh, if rw > 0u64 { rw } else { fw.to_u64() }, if rh > 0u64 { rh } else { fh.to_u64() }, 0u64, 0u64)
+        },
         .Gamescope => {
-            let (gdpy, gwid, gww, gwh, gwx, gwy) = dt_gamescope_window(in_ctr)
-            if gwid.is_empty() { return (gdpy, gwid, w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
-            let (cw, ch) = dt_fit_wh(gww, gwh, w, h)
-            (gdpy, gwid, cw, ch, gww, gwh, gwx, gwy)
+            let (gd, gw, rw, rh, rx, ry) = dt_gamescope_window(in_ctr)
+            let (fw, fh) = if rw > 0u64 && rh > 0u64 { dt_fit_wh(rw, rh, w, h) } else { (w, h) }
+            (gd, gw, "", fw, fh, rw, rh, rx, ry)
         },
         .X11 => {
-            let dpy = dt_pick_x11_display(in_ctr)
-            if dpy.is_empty() { return ("", "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
-            let (xw, xh) = dt_x11_root_wh(dpy, in_ctr)
-            if xw == 0u64 || xh == 0u64 { return (dpy, "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
-            let (cw, ch) = dt_fit_wh(xw, xh, w, h)
-            (dpy, "0", cw, ch, xw, xh, 0u64, 0u64)
+            let xd = dt_pick_x11_display(in_ctr)
+            let (rw, rh) = if xd.is_empty() { (0u64, 0u64) } else { dt_x11_root_wh(xd, in_ctr) }
+            let (fw, fh) = if rw > 0u64 && rh > 0u64 { dt_fit_wh(rw, rh, w, h) } else { (w, h) }
+            (xd, "", "", fw, fh, rw, rh, 0u64, 0u64)
         },
         .Portal => {
-            let dpy = dt_pick_x11_display(in_ctr)
-            let (xw, xh) = if dpy.is_empty() { (0u64, 0u64) } else { dt_x11_root_wh(dpy, in_ctr) }
-            let rw = if xw > 0u64 { xw } else { w.to_u64() }
-            let rh = if xh > 0u64 { xh } else { h.to_u64() }
-            (dpy, "0", w, h, rw, rh, 0u64, 0u64)
+            let xd = dt_pick_x11_display(in_ctr)
+            let (rw, rh) = if xd.is_empty() { (w.to_u64(), h.to_u64()) } else { dt_x11_root_wh(xd, in_ctr) }
+            let (fw, fh) = if rw > 0u64 && rh > 0u64 { dt_fit_wh(rw, rh, w, h) } else { (w, h) }
+            (xd, "", "", fw, fh, if rw > 0u64 { rw } else { fw.to_u64() }, if rh > 0u64 { rh } else { fh.to_u64() }, 0u64, 0u64)
         },
-        .Test => ("", "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64),
+        .Test => ("", "", "", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64),
     }
 }
 
-pub fn start_desktop_session(backend_pref: str, max_w: u16, max_h: u16, fps: u8) -> DesktopSession
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn start_desktop_session(backend_pref: str, opts: DesktopAttachOpts) -> DesktopSession
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, GamepadSys } {
     let in_ctr = fs_exists("/run/.containerenv")
-    let f = if fps == 0u8 { 20u8 } else if fps > 60u8 { 60u8 } else { fps }
+    let f = if opts.fps == 0u8 { 20u8 } else if opts.fps > 60u8 { 60u8 } else { opts.fps }
     let pref = backend_pref.trim()
     let chosen = dt_pick_pref(pref, in_ctr)
-    let (dpy, wid, w, h, rw, rh, rx, ry) = dt_resolve_capture(chosen, in_ctr, dt_clamp_dim(max_w, 640u16), dt_clamp_dim(max_h, 360u16))
+    let cw = dt_clamp_dim(opts.max_w, 640u16)
+    let ch_dim = dt_clamp_dim(opts.max_h, 360u16)
+    let (dpy, wid, kms_card, w, h, rw, rh, rx, ry) = dt_resolve_capture(chosen, in_ctr, cw, ch_dim)
+    let kbps = dt_choose_bitrate_kbps(w, h, f, opts.bitrate_kbps)
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
 
-    let can_spawn = !(chosen is .Test || (chosen is .Gamescope && wid.is_empty()) || (chosen is .X11 && dpy.is_empty()))
-    let spawned: Option<std.sys.IoChild> = if can_spawn { dt_spawn_backend(chosen, in_ctr, w, h, rw, rh, dpy, wid, f) } else { .None }
-    let is_fallback = !can_spawn && pref != "test" && pref != "auto" && !pref.is_empty()
-    let (backend, backend_name, child): (DtBackend, str, Option<std.sys.IoChild>) = match move spawned {
-        .Some(ch) => (chosen, dt_backend_label(chosen), .Some(move ch)),
-        .None => (.Test, if can_spawn || is_fallback { "test-pattern (fallback)" } else { "test-pattern" }, .None),
+    let can_spawn = !(chosen is .Test
+        || (chosen is .Kms && kms_card.is_empty())
+        || (chosen is .Gamescope && wid.is_empty())
+        || (chosen is .X11 && dpy.is_empty()))
+
+    let statuses: Vec<(u8, str)> = []
+    let (backend, stream_mode, backend_name, child): (DtBackend, DtStreamMode, str, Option<std.sys.IoChild>) = if can_spawn {
+        dt_start_capture(chosen, in_ctr, w, h, rw, rh, dpy, wid, kms_card, f, kbps, opts.want_h264, opts.want_audio, opts.want_webrtc, opts.turn, mut statuses)
+    } else {
+        let is_fb = pref != "test" && pref != "auto" && !pref.is_empty()
+        (.Test, .Tiles, if is_fb { "test-pattern (fallback)" } else { "test-pattern" }, .None)
     }
-    let use_ydotool = (backend is .Gamescope || backend is .Portal) && dt_exec("ydotool", ["click", "0x00"], "", in_ctr, 500_000_000u64, false).0
-    let frame_bytes = w.to_u64() * h.to_u64() * 4u64
+
+    let vinput: Option<VirtualInput> = if !(backend is .Test) { open_virtual_input() } else { .None }
+    if vinput is .Some(_) { statuses.push((0u8, "input:uinput")) }
+    let use_ydotool = vinput is .None && (backend is .Gamescope || backend is .Portal || backend is .Kms)
+        && dt_exec("ydotool", ["click", "0x00"], "", in_ctr, 500_000_000u64, false).0
+
+    let audio_child: Option<std.sys.IoChild> = if opts.want_audio && !(backend is .Test) && !(stream_mode is .WebRtc) {
+        let ac = dt_spawn_audio(in_ctr)
+        if ac is .Some(_) { statuses.push((0u8, "audio:opus")) } else { statuses.push((0u8, "audio:off")) }
+        move ac
+    } else {
+        .None
+    }
+
+    let frame_bytes = if stream_mode is .Tiles { w.to_u64() * h.to_u64() * 4u64 } else { 0u64 }
+    let rx_cap = if frame_bytes > 0u64 { frame_bytes * 2u64 } else { 262_144u64 }
+    let tile_cap = if frame_bytes > 0u64 { frame_bytes + 1024u64 } else { 1024u64 }
+
     DesktopSession {
-        backend, backend_name, dpy, width: w, height: h,
-        input_x: rx, input_y: ry, input_w: if rw > 0u64 { rw } else { w.to_u64() }, input_h: if rh > 0u64 { rh } else { h.to_u64() },
-        use_ydotool, shift_held: false, fps: f, in_container: in_ctr, encoder: TileEncoder.new(w.to_u32(), h.to_u32()),
-        frame: Vec.filled<u8>(frame_bytes, 0u8), rx_buf: std.bytes.Bytes.with_capacity(frame_bytes * 2u64),
-        tile_out: std.bytes.Bytes.with_capacity(frame_bytes + 1024u64), child: move child,
-        has_frame: false, last_frame_ms: 0u64, frame_index: 0u64, force_keyframe: true,
-        cursor_nx: 0u16, cursor_ny: 0u16, pending_move: false, last_move_ms: 0u64, last_info_backend: "",
-        gamepad: .None, gamepad_tried: false, gamepad_prev_buttons: 0u16,
-        pending_status_code: 0u8, pending_status_msg: "",
+        backend, stream_mode, backend_name, dpy, wid, kms_card,
+        width: w, height: h, raw_w: rw, raw_h: rh,
+        input_x: rx, input_y: ry,
+        input_w: if rw > 0u64 { rw } else { w.to_u64() },
+        input_h: if rh > 0u64 { rh } else { h.to_u64() },
+        use_ydotool, portal_input_ok: false, shift_held: false,
+        fps: f, bitrate_kbps: kbps,
+        want_h264: opts.want_h264, want_audio: opts.want_audio, want_webrtc: opts.want_webrtc,
+        turn: DesktopTurnCfg { url: opts.turn.url.clone(), user: opts.turn.user.clone(), pass: opts.turn.pass.clone() },
+        in_container: in_ctr,
+        encoder: TileEncoder.new(w.to_u32(), h.to_u32()),
+        flv_parser: FlvH264Parser.new(),
+        ogg_parser: OggOpusParser.new(),
+        frame: Vec.filled<u8>(frame_bytes, 0u8),
+        rx_buf: std.bytes.Bytes.with_capacity(rx_cap),
+        audio_rx_buf: std.bytes.Bytes.with_capacity(16_384u64),
+        tile_out: std.bytes.Bytes.with_capacity(tile_cap),
+        child: move child, audio_child: move audio_child,
+        has_frame: false, last_frame_ms: 0u64, frame_index: 0u64,
+        video_seq: 0u16, audio_seq: 0u16, start_ms: now_ms,
+        force_keyframe: true, wait_for_idr: false,
+        cursor_nx: 0u16, cursor_ny: 0u16, pending_move: false, last_move_ms: 0u64,
+        last_info_key: "",
+        vinput: move vinput, gamepad: .None, gamepad_tried: false, gamepad_prev_buttons: 0u16,
+        pending_statuses: move statuses,
     }
 }
 
 pub fn desktop_backend_name(ds: DesktopSession) -> str { ds.backend_name.clone() }
 
-pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>> needs { std.sys.Process } {
-    let msgs: Vec<Vec<u8>> = []
-    if ds.last_info_backend != ds.backend_name {
-        msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
-        ds.last_info_backend = ds.backend_name.clone()
+pub fn desktop_note_video_drop(mut ds: DesktopSession) needs { std.sys.Process } {
+    if ds.stream_mode is .FlvH264 || ds.stream_mode is .FramedH264 {
+        ds.wait_for_idr = true
+        if ds.stream_mode is .FramedH264 { dt_write_child_line(mut ds, "KF\n") }
     }
-    if !ds.pending_status_msg.is_empty() {
-        msgs.push(encode_desktop_status(ds.pending_status_code, ds.pending_status_msg))
-        ds.pending_status_msg = ""
+}
+
+pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, GamepadSys } {
+    let msgs: Vec<Vec<u8>> = []
+    let info_key = "${ds.width}x${ds.height}@${ds.fps}:${ds.backend_name}"
+    if ds.last_info_key != info_key {
+        msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
+        ds.last_info_key = info_key
+    }
+    if !ds.pending_statuses.is_empty() {
+        let sts = std.mem.take(mut ds.pending_statuses)
+        for (code, msg) in move sts {
+            if !msg.is_empty() { msgs.push(encode_desktop_status(code, msg)) }
+        }
     }
     dt_flush_pending_move(mut ds, now_ms)
-    if ds.backend is .Test { dt_poll_test(mut ds, now_ms, mut msgs) } else { dt_poll_capture(mut ds, now_ms, mut msgs) }
+    if ds.backend is .Test {
+        dt_poll_test(mut ds, now_ms, mut msgs)
+    } else {
+        match ds.stream_mode {
+            .Tiles => dt_poll_capture_tiles(mut ds, now_ms, mut msgs),
+            .FlvH264 => dt_poll_capture_flv(mut ds, now_ms, mut msgs),
+            .FramedH264 | .WebRtc => dt_poll_capture_framed(mut ds, now_ms, mut msgs),
+        }
+    }
+    if ds.audio_child is .Some(_) {
+        dt_poll_audio(mut ds, now_ms, mut msgs)
+    }
     msgs
 }
 
-priv fn dt_gamepad_fallback(mut ds: DesktopSession, prev: u16, next: u16) needs { std.sys.Process } {
+pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, GamepadSys } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    match msg {
+        .Attach { .. } | .Unknown { .. } => (),
+        .Keyframe => {
+            ds.force_keyframe = true
+            ds.wait_for_idr = false
+            if ds.stream_mode is .FramedH264 || ds.stream_mode is .WebRtc {
+                dt_write_child_line(mut ds, "KF\n")
+            }
+        },
+        .PointerMove { nx, ny } => {
+            ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = true
+            dt_flush_pending_move(mut ds, now_ms)
+        },
+        .PointerRel { dx, dy } => dt_inject_rel_move(mut ds, dx, dy),
+        .PointerButton { nx, ny, button, pressed } => {
+            ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = false
+            dt_inject_move(mut ds, nx, ny)
+            dt_inject_button(mut ds, button, pressed)
+        },
+        .PointerScroll { dx, dy } => dt_inject_scroll(mut ds, dx, dy),
+        .Key { keysym, pressed } => dt_inject_key(mut ds, keysym, pressed),
+        .Gamepad { active, buttons, lx, ly, rx, ry, lt, rt } =>
+            dt_handle_gamepad(mut ds, active, buttons, lx, ly, rx, ry, lt, rt),
+        .RtcSignal { json } => {
+            if ds.stream_mode is .WebRtc {
+                dt_write_child_line(mut ds, "RTC ${json}\n")
+            }
+        },
+    }
+}
+
+pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process, GamepadSys } {
+    let DesktopSession { child, audio_child, vinput, gamepad, .. } = move ds
+    if move gamepad is .Some(gp) { close_virtual_gamepad(move gp) }
+    if move vinput is .Some(vi) { close_virtual_input(move vi) }
+    if move audio_child is .Some(ac) { dt_close_child(move ac) }
+    if move child is .Some(ch) { dt_close_child(move ch) }
+}
+
+// --- Gamepad handling ---
+
+priv fn dt_gamepad_fallback(mut ds: DesktopSession, prev: u16, next: u16) needs { std.sys.Process, GamepadSys } {
     let changed = prev ^ next
     if changed == 0u16 { return }
     let bits: [u16; 12] = [
@@ -194,29 +348,20 @@ priv fn dt_gamepad_fallback(mut ds: DesktopSession, prev: u16, next: u16) needs 
 }
 
 priv fn dt_handle_gamepad(
-    mut ds: DesktopSession,
-    active: bool,
-    buttons: u16,
-    lx: i16,
-    ly: i16,
-    rx: i16,
-    ry: i16,
-    lt: u8,
-    rt: u8,
+    mut ds: DesktopSession, active: bool, buttons: u16,
+    lx: i16, ly: i16, rx: i16, ry: i16, lt: u8, rt: u8,
 ) needs { std.sys.Process, std.sys.Stdio, GamepadSys } {
     if !active {
         let had_gp = ds.gamepad is .Some(_)
         if move std.mem.take(mut ds.gamepad) is .Some(gp) {
             close_virtual_gamepad(move gp)
             std.sys.Stdio.eprintln("[zuko] virtual gamepad disconnected")
-            ds.pending_status_code = 0u8
-            ds.pending_status_msg = "gamepad:off"
+            ds.pending_statuses.push((0u8, "gamepad:off"))
         } else if ds.gamepad_prev_buttons != 0u16 && !(ds.backend is .Test) {
             dt_gamepad_fallback(mut ds, ds.gamepad_prev_buttons, 0u16)
         }
         if !had_gp && ds.gamepad_tried {
-            ds.pending_status_code = 0u8
-            ds.pending_status_msg = "gamepad:off"
+            ds.pending_statuses.push((0u8, "gamepad:off"))
         }
         ds.gamepad_tried = false
         ds.gamepad_prev_buttons = 0u16
@@ -232,13 +377,11 @@ priv fn dt_handle_gamepad(
             .Some(gp) => {
                 if move std.mem.replace(mut ds.gamepad, .Some(move gp)) is .Some(old) { close_virtual_gamepad(move old) }
                 std.sys.Stdio.eprintln("[zuko] virtual gamepad connected (/dev/uinput)")
-                ds.pending_status_code = 0u8
-                ds.pending_status_msg = "gamepad:uinput"
+                ds.pending_statuses.push((0u8, "gamepad:uinput"))
             },
             .None => {
                 std.sys.Stdio.eprintln("[zuko] virtual gamepad unavailable (/dev/uinput); using key fallback")
-                ds.pending_status_code = 0u8
-                ds.pending_status_msg = "gamepad:fallback"
+                ds.pending_statuses.push((0u8, "gamepad:fallback"))
             },
         }
     }
@@ -248,8 +391,7 @@ priv fn dt_handle_gamepad(
             if move std.mem.replace(mut ds.gamepad, .Some(move gp)) is .Some(old) { close_virtual_gamepad(move old) }
         } else {
             close_virtual_gamepad(move gp)
-            ds.pending_status_code = 0u8
-            ds.pending_status_msg = "gamepad:fallback"
+            ds.pending_statuses.push((0u8, "gamepad:fallback"))
         }
     } else {
         dt_gamepad_fallback(mut ds, ds.gamepad_prev_buttons, buttons)
@@ -257,26 +399,7 @@ priv fn dt_handle_gamepad(
     ds.gamepad_prev_buttons = buttons
 }
 
-pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, GamepadSys } {
-    let now_ms = std.sys.Clock.now() / 1_000_000u64
-    match msg {
-        .Attach { .. } | .Unknown { .. } => (),
-        .Keyframe => { ds.force_keyframe = true },
-        .PointerMove { nx, ny } => { ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = true; dt_flush_pending_move(mut ds, now_ms) },
-        .PointerButton { nx, ny, button, pressed } => { ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = false; dt_inject_move(ds, nx, ny); dt_inject_button(ds, button, pressed) },
-        .PointerScroll { dx, dy } => dt_inject_scroll(ds, dx, dy),
-        .Key { keysym, pressed } => dt_inject_key(mut ds, keysym, pressed),
-        .Gamepad { active, buttons, lx, ly, rx, ry, lt, rt } => dt_handle_gamepad(mut ds, active, buttons, lx, ly, rx, ry, lt, rt),
-    }
-}
-
-pub fn close_desktop_session(move ds: DesktopSession) needs { std.sys.Process, GamepadSys } {
-    let DesktopSession { child, gamepad, .. } = move ds
-    if move gamepad is .Some(gp) { close_virtual_gamepad(move gp) }
-    if move child is .Some(ch) { dt_close_child(move ch) }
-}
-
-// --- Backend selection and process spawning ---
+// --- Backend selection, encoder probing, and process spawning ---
 
 priv fn dt_cmd(prog: str, args: Vec<str>, dpy: str, in_ctr: bool) -> std.sys.Command {
     let (p, a): (str, Vec<str>) = if dpy.is_empty() { (prog.clone(), args.clone()) } else {
@@ -290,29 +413,41 @@ priv fn dt_cmd(prog: str, args: Vec<str>, dpy: str, in_ctr: bool) -> std.sys.Com
     cmd
 }
 
-priv fn dt_exec(prog: str, args: Vec<str>, dpy: str, in_ctr: bool, timeout_ns: u64, capture: bool) -> (bool, str) needs { std.sys.Process } {
-    let cmd = dt_cmd(prog, args, dpy, in_ctr)
-    cmd.stdout = if capture { .Capture } else { .Null }
-    cmd.stderr = .Null
-    cmd.timeout_ns = timeout_ns
-    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "") }
-    let ok = match res.status { .Code { code } => code == 0u8, _ => false }
-    (ok, if ok && capture { res.stdout.clone() } else { "" })
+priv fn dt_exec(prog: str, args: Vec<str>, dpy: str, in_ctr: bool, timeout_ns: u64, want_out: bool) -> (bool, str) needs { std.sys.Process } {
+    let .Ok(ch) = try std.sys.spawn_io(dt_cmd(prog, args, dpy, in_ctr), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return (false, "") }
+    ch.close_stdin()
+    let out = std.bytes.Bytes.new()
+    if want_out {
+        for _i in 0u64..16u64 {
+            match try ch.read_stdout_within(mut out, timeout_ns / 4u64) {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(_) => break,
+            }
+        }
+    }
+    let exit_opt = ch.wait_within(timeout_ns) catch { std.sys.IoError { .. } => .None }
+    ch.abort()
+    let ok = match exit_opt { .Some(std.sys.Exit.Code { code: 0u8 }) => true, _ => false }
+    (ok, if want_out { std.text.from_utf8_lossy(out.view_of()) } else { "" })
+}
+
+priv fn dt_write_child_line(mut ds: DesktopSession, line: str) needs { std.sys.Process } {
+    if move std.mem.take(mut ds.child) is .Some(ch) {
+        let wrote = match try ch.write_all(std.bytes.of_str(line).view_of()) { .Ok(_) => true, .Err(_) => false }
+        if !wrote { ds.portal_input_ok = false }
+        if move std.mem.replace(mut ds.child, .Some(move ch)) is .Some(old) { dt_close_child(move old) }
+    }
 }
 
 priv fn dt_x11_root_wh(dpy: str, in_ctr: bool) -> (u64, u64) needs { std.sys.Process } {
-    let (ok, txt) = dt_exec("xwininfo", ["-root"], dpy, in_ctr, 2_000_000_000u64, true)
-    if !ok || txt.is_empty() { return (0u64, 0u64) }
-    let w: u64 = 0u64
-    let h: u64 = 0u64
+    let (ok, txt) = dt_exec("xwininfo", ["-root"], dpy, in_ctr, 1_500_000_000u64, true)
+    if !ok { return (0u64, 0u64) }
+    let w: u64 = 0u64; let h: u64 = 0u64
     for raw in txt.split("\n") {
         let line = raw.trim()
-        if line.starts_with("Width:") || line.starts_with("Height:") {
-            let p = std.text.split_whitespace(line)
-            if p.len() >= 2u64 {
-                if line.starts_with("Width:") { w = parse_u64_or(p[1u64], 0u64) } else { h = parse_u64_or(p[1u64], 0u64) }
-            }
-        }
+        if line.starts_with("Width:") { w = parse_u64_or(line[6u64..line.len()].trim(), 0u64) }
+        else if line.starts_with("Height:") { h = parse_u64_or(line[7u64..line.len()].trim(), 0u64) }
     }
     (w, h)
 }
@@ -367,10 +502,8 @@ priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64, u64, u64) need
         let (ok, txt) = dt_exec("xwininfo", ["-root", "-tree"], dpy, in_ctr, 2_000_000_000u64, true)
         if !ok || txt.is_empty() { continue }
         let best_id = ""
-        let best_w: u64 = 0u64
-        let best_h: u64 = 0u64
-        let best_x: u64 = 0u64
-        let best_y: u64 = 0u64
+        let best_w: u64 = 0u64; let best_h: u64 = 0u64
+        let best_x: u64 = 0u64; let best_y: u64 = 0u64
         let best_area: u64 = 0u64
         for raw in txt.split("\n") {
             let indent: u64 = 0u64
@@ -393,8 +526,102 @@ priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64, u64, u64) need
     ("", "", 0u64, 0u64, 0u64, 0u64)
 }
 
-priv fn dt_choose_auto_backend(in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Env } {
+pub fn dt_probe_kms_card(in_ctr: bool) -> str needs { std.sys.Process, std.sys.Fs } {
+    for card in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2"] {
+        if !in_ctr && !fs_exists(card) { continue }
+        if dt_exec("ffmpeg", ["-hide_banner", "-loglevel", "error", "-device", card.clone(), "-f", "kmsgrab", "-i", "-", "-frames:v", "1", "-f", "null", "-"], "", in_ctr, 1_000_000_000u64, false).0 {
+            return card.clone()
+        }
+    }
+    ""
+}
+
+priv fn dt_probe_vaapi_render(in_ctr: bool) -> str needs { std.sys.Process, std.sys.Fs } {
+    for dev in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+        if !in_ctr && !fs_exists(dev) { continue }
+        if dt_exec("ffmpeg", [
+            "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30",
+            "-frames:v", "1", "-vaapi_device", dev.clone(), "-vf", "format=nv12,hwupload",
+            "-c:v", "h264_vaapi", "-f", "null", "-",
+        ], "", in_ctr, 1_500_000_000u64, false).0 {
+            return dev.clone()
+        }
+    }
+    ""
+}
+
+priv fn dt_probe_ffmpeg_h264(in_ctr: bool) -> (DtEncoder, str) needs { std.sys.Process, std.sys.Fs } {
+    let (ok, encs) = dt_exec("ffmpeg", ["-hide_banner", "-encoders"], "", in_ctr, 2_000_000_000u64, true)
+    if !ok { return (.None, "") }
+    if encs.contains("h264_vaapi") {
+        let dev = dt_probe_vaapi_render(in_ctr)
+        if !dev.is_empty() { return (.Vaapi, dev) }
+    }
+    if encs.contains("h264_nvenc") && dt_exec("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30",
+        "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+    ], "", in_ctr, 1_500_000_000u64, false).0 {
+        return (.Nvenc, "")
+    }
+    if encs.contains("h264_qsv") && dt_exec("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30",
+        "-frames:v", "1", "-c:v", "h264_qsv", "-f", "null", "-",
+    ], "", in_ctr, 1_500_000_000u64, false).0 {
+        return (.Qsv, "")
+    }
+    if encs.contains("h264_amf") && dt_exec("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30",
+        "-frames:v", "1", "-c:v", "h264_amf", "-f", "null", "-",
+    ], "", in_ctr, 1_500_000_000u64, false).0 {
+        return (.Amf, "")
+    }
+    if encs.contains("h264_videotoolbox") { return (.VideoToolbox, "") }
+    if encs.contains("libx264") { return (.X264, "") }
+    if encs.contains("libopenh264") { return (.OpenH264, "") }
+    (.None, "")
+}
+
+pub fn dt_probe_gst_webrtc(in_ctr: bool) -> bool needs { std.sys.Process } {
+    dt_exec("python3", ["-c",
+        "import gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); assert all(Gst.ElementFactory.find(x) for x in ('webrtcbin','nicesrc','dtlssrtpenc','rtph264pay'))",
+    ], "", in_ctr, 2_000_000_000u64, false).0
+}
+
+priv fn dt_default_audio_monitor(in_ctr: bool) -> str needs { std.sys.Process } {
+    let (ok, sink) = dt_exec("pactl", ["get-default-sink"], "", in_ctr, 1_000_000_000u64, true)
+    let clean = sink.trim()
+    if ok && !clean.is_empty() { "${clean}.monitor" } else { "default" }
+}
+
+priv fn dt_spawn_audio(in_ctr: bool) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let mon = dt_default_audio_monitor(in_ctr)
+    let cmd = dt_cmd("ffmpeg", [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "pulse", "-i", mon.clone(),
+        "-ac", "2", "-ar", "48000",
+        "-c:a", "libopus", "-b:a", "128k", "-frame_duration", "20", "-application", "lowdelay",
+        "-flush_packets", "1", "-page_duration", "20000", "-f", "ogg", "pipe:1",
+    ], "", in_ctr)
+    if (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })) is .Ok(ch) {
+        ch.close_stdin()
+        return .Some(move ch)
+    }
+    let gcmd = dt_cmd("gst-launch-1.0", [
+        "-q", "pulsesrc", "device=${mon}", "buffer-time=20000", "latency-time=10000",
+        "!", "audio/x-raw,rate=48000,channels=2",
+        "!", "opusenc", "bitrate=128000", "frame-size=20", "audio-type=restricted-lowdelay",
+        "!", "oggmux", "max-delay=0", "max-page-delay=0",
+        "!", "fdsink", "fd=1", "sync=false",
+    ], "", in_ctr)
+    match try std.sys.spawn_io(gcmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) {
+        .Ok(ch) => { ch.close_stdin(); .Some(move ch) },
+        .Err(_) => .None,
+    }
+}
+
+priv fn dt_choose_auto_backend(in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let has_ff = dt_exec("ffmpeg", ["-version"], "", in_ctr, 1_500_000_000u64, false).0
+    if has_ff && !dt_probe_kms_card(in_ctr).is_empty() { return .Kms }
     if has_ff && !dt_gamescope_window(in_ctr).1.is_empty() { return .Gamescope }
     let (pok, pout) = dt_exec("busctl", ["--user", "introspect", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"], "", in_ctr, 1_500_000_000u64, true)
     if pok && pout.contains("org.freedesktop.portal.ScreenCast") && dt_exec("python3", ["-c", "import gi"], "", in_ctr, 1_500_000_000u64, false).0 { return .Portal }
@@ -402,19 +629,201 @@ priv fn dt_choose_auto_backend(in_ctr: bool) -> DtBackend needs { std.sys.Proces
     .Test
 }
 
-priv fn dt_spawn_backend(backend: DtBackend, in_ctr: bool, w: u16, h: u16, rw: u64, rh: u64, dpy: str, wid: str, fps: u8) -> Option<std.sys.IoChild>
-    needs { std.sys.Process, std.sys.Env } {
-    let cmd = match backend {
-        .Test => return .None,
-        .Portal => dt_cmd("python3", ["-u", "-c", PORTAL_BOOTSTRAP_PY.clone(), "${w}", "${h}", "1", std.path.join(config_dir(), "portal_restore_token")], "", in_ctr),
+priv fn dt_build_ice_json(turn: DesktopTurnCfg, audio_mon: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("stun", "stun://stun.l.google.com:19302")
+    if !turn.url.is_empty() {
+        let t = if !turn.user.is_empty() && !turn.url.contains("@") {
+            let clean = if turn.url.starts_with("turn:") { turn.url[5u64..turn.url.len()].clone() }
+                else if turn.url.starts_with("turn://") { turn.url[7u64..turn.url.len()].clone() }
+                else { turn.url.clone() }
+            "turn://${turn.user}:${turn.pass}@${clean}"
+        } else { turn.url.clone() }
+        w.field_str("turn", t)
+    }
+    if !audio_mon.is_empty() { w.field_str("audio_src", audio_mon) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dt_spawn_media_helper(
+    src_spec: str, mode: str, in_ctr: bool, w: u16, h: u16, fps: u8, kbps: u16,
+    want_audio: bool, turn: DesktopTurnCfg,
+) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    let mon = if want_audio && mode == "webrtc" { dt_default_audio_monitor(in_ctr) } else { "" }
+    let ice_json = dt_build_ice_json(turn, mon)
+    let restore = std.path.join(config_dir(), "portal_restore_token")
+    let cmd = dt_cmd("python3", [
+        "-u", "-c", MEDIA_HELPER_PY.clone(),
+        src_spec.clone(), mode.clone(), "${w}", "${h}", "${fps}", "${kbps}", restore,
+        if want_audio { "1" } else { "0" }, ice_json,
+    ], "", in_ctr)
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+
+priv fn dt_spawn_ffmpeg_h264(
+    backend: DtBackend, enc: DtEncoder, va_dev: str, in_ctr: bool,
+    w: u16, h: u16, rw: u64, rh: u64, dpy: str, wid: str, kms_card: str, fps: u8, kbps: u16,
+) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let gop = if fps.to_u64() * 2u64 < 30u64 { 30u64 } else { fps.to_u64() * 2u64 }
+    let buf_k = if kbps / 2u16 < 500u16 { 500u16 } else { kbps / 2u16 }
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error"]
+    if backend is .Kms {
+        if !(enc is .Vaapi) { return .None }
+        args.push("-device"); args.push(kms_card.clone())
+        args.push("-framerate"); args.push("${fps}")
+        args.push("-f"); args.push("kmsgrab"); args.push("-i"); args.push("-")
+        args.push("-vaapi_device"); args.push(va_dev.clone())
+        args.push("-vf"); args.push("hwmap=derive_device=vaapi,scale_vaapi=w=${w}:h=${h}:format=nv12")
+    } else {
+        let d = (if dpy.is_empty() { ":0" } else { dpy }).clone()
+        let wsel = if wid.is_empty() { "0" } else { wid }
+        args.push("-f"); args.push("x11grab")
+        args.push("-window_id"); args.push(wsel.clone())
+        args.push("-framerate"); args.push("${fps}")
+        args.push("-video_size"); args.push("${rw}x${rh}")
+        args.push("-i"); args.push(d)
+        if enc is .Vaapi {
+            args.push("-vaapi_device"); args.push(va_dev.clone())
+            args.push("-vf"); args.push("hwupload,scale_vaapi=w=${w}:h=${h}:format=nv12")
+        } else {
+            args.push("-vf"); args.push("scale=${w}:${h},format=yuv420p")
+        }
+    }
+    match enc {
+        .Vaapi => {
+            args.push("-c:v"); args.push("h264_vaapi")
+            args.push("-profile:v"); args.push("constrained_baseline")
+            args.push("-rc_mode"); args.push("CBR")
+            args.push("-b:v"); args.push("${kbps}k")
+            args.push("-maxrate"); args.push("${kbps}k")
+            args.push("-bufsize"); args.push("${buf_k}k")
+            args.push("-async_depth"); args.push("1")
+            args.push("-bf"); args.push("0")
+            args.push("-g"); args.push("${gop}")
+        },
+        .Nvenc => {
+            args.push("-c:v"); args.push("h264_nvenc")
+            args.push("-preset"); args.push("p1"); args.push("-tune"); args.push("ull")
+            args.push("-rc"); args.push("cbr"); args.push("-zerolatency"); args.push("1")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-maxrate"); args.push("${kbps}k"); args.push("-bufsize"); args.push("${buf_k}k")
+            args.push("-bf"); args.push("0"); args.push("-g"); args.push("${gop}")
+        },
+        .Qsv => {
+            args.push("-c:v"); args.push("h264_qsv")
+            args.push("-preset"); args.push("veryfast"); args.push("-low_delay_brc"); args.push("1")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-maxrate"); args.push("${kbps}k"); args.push("-bufsize"); args.push("${buf_k}k")
+            args.push("-bf"); args.push("0"); args.push("-g"); args.push("${gop}")
+        },
+        .Amf => {
+            args.push("-c:v"); args.push("h264_amf")
+            args.push("-usage"); args.push("ultralowlatency"); args.push("-rc"); args.push("cbr")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-maxrate"); args.push("${kbps}k"); args.push("-bufsize"); args.push("${buf_k}k")
+            args.push("-bf"); args.push("0"); args.push("-g"); args.push("${gop}")
+        },
+        .VideoToolbox => {
+            args.push("-c:v"); args.push("h264_videotoolbox")
+            args.push("-realtime"); args.push("true"); args.push("-allow_sw"); args.push("true")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-g"); args.push("${gop}")
+        },
+        .X264 => {
+            args.push("-c:v"); args.push("libx264")
+            args.push("-preset"); args.push("ultrafast"); args.push("-tune"); args.push("zerolatency")
+            args.push("-profile:v"); args.push("baseline")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-maxrate"); args.push("${kbps}k"); args.push("-bufsize"); args.push("${buf_k}k")
+            args.push("-bf"); args.push("0"); args.push("-g"); args.push("${gop}")
+            args.push("-x264-params"); args.push("repeat-headers=1:scenecut=0")
+        },
+        .OpenH264 => {
+            args.push("-c:v"); args.push("libopenh264")
+            args.push("-b:v"); args.push("${kbps}k"); args.push("-g"); args.push("${gop}")
+        },
+        .None => return .None,
+    }
+    args.push("-flush_packets"); args.push("1")
+    args.push("-flvflags"); args.push("no_duration_filesize")
+    args.push("-f"); args.push("flv"); args.push("pipe:1")
+    match try std.sys.spawn_io(dt_cmd("ffmpeg", args, "", in_ctr), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) {
+        .Ok(ch) => { ch.close_stdin(); .Some(move ch) },
+        .Err(_) => .None,
+    }
+}
+
+priv fn dt_spawn_tiles_backend(
+    backend: DtBackend, in_ctr: bool, w: u16, h: u16, rw: u64, rh: u64, dpy: str, wid: str, kms_card: str, fps: u8,
+) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match backend {
+        .Test => .None,
+        .Portal => dt_spawn_media_helper("portal", "tiles", in_ctr, w, h, fps, 4000u16, false, DesktopTurnCfg { url: "", user: "", pass: "" }),
+        .Kms => {
+            let va_dev = dt_probe_vaapi_render(in_ctr)
+            if va_dev.is_empty() { return .None }
+            let cmd = dt_cmd("ffmpeg", [
+                "-hide_banner", "-loglevel", "error", "-device", kms_card.clone(), "-framerate", "${fps}",
+                "-f", "kmsgrab", "-i", "-", "-vaapi_device", va_dev,
+                "-vf", "hwmap=derive_device=vaapi,scale_vaapi=w=${w}:h=${h}:format=bgr0,hwdownload,format=bgr0,format=rgba",
+                "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+            ], "", in_ctr)
+            match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) { .Ok(ch) => { ch.close_stdin(); .Some(move ch) }, .Err(_) => .None }
+        },
         .Gamescope | .X11 => {
             let d = (if dpy.is_empty() { ":0" } else { dpy }).clone()
             let wsel = if wid.is_empty() { "0" } else { wid }
-            dt_cmd("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "x11grab", "-window_id", wsel.clone(), "-framerate", "${fps}", "-video_size", "${rw}x${rh}", "-i", d.clone(), "-vf", "scale=${w}:${h}", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], d, in_ctr)
+            let cmd = dt_cmd("ffmpeg", [
+                "-hide_banner", "-loglevel", "error", "-f", "x11grab", "-window_id", wsel.clone(),
+                "-framerate", "${fps}", "-video_size", "${rw}x${rh}", "-i", d,
+                "-vf", "scale=${w}:${h}", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+            ], "", in_ctr)
+            match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) { .Ok(ch) => { ch.close_stdin(); .Some(move ch) }, .Err(_) => .None }
         },
     }
-    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    (try std.sys.spawn_io(cmd, opts)).ok()
+}
+
+priv fn dt_start_capture(
+    chosen: DtBackend, in_ctr: bool, w: u16, h: u16, rw: u64, rh: u64,
+    dpy: str, wid: str, kms_card: str, fps: u8, kbps: u16,
+    want_h264: bool, want_audio: bool, want_webrtc: bool,
+    turn: DesktopTurnCfg,
+    mut statuses: Vec<(u8, str)>,
+) -> (DtBackend, DtStreamMode, str, Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let base = dt_backend_base_label(chosen)
+    // Tier 1: Native GStreamer WebRTC SRTP media track (video + Opus audio) when host has webrtcbin + nice
+    if want_webrtc && (chosen is .Portal || chosen is .Gamescope || chosen is .X11) && dt_probe_gst_webrtc(in_ctr) {
+        let src_spec = match chosen {
+            .Portal => "portal",
+            _ => "x11:${if dpy.starts_with(":") { dpy[1u64..dpy.len()].clone() } else { dpy.clone() }}:${wid}",
+        }
+        if dt_spawn_media_helper(src_spec, "webrtc", in_ctr, w, h, fps, kbps, want_audio, turn) is .Some(ch) {
+            statuses.push((0u8, "video:webrtc"))
+            if want_audio { statuses.push((0u8, "audio:webrtc")) }
+            return (chosen, .WebRtc, "${base}+webrtc", .Some(move ch))
+        }
+    }
+    // Tier 2: Hardware / low-latency H.264 for WebCodecs
+    if want_h264 {
+        if chosen is .Portal {
+            if dt_spawn_media_helper("portal", "h264", in_ctr, w, h, fps, kbps, false, DesktopTurnCfg { url: "", user: "", pass: "" }) is .Some(ch) {
+                statuses.push((0u8, "video:h264"))
+                return (chosen, .FramedH264, "${base}+h264", .Some(move ch))
+            }
+        } else if chosen is .Kms || chosen is .Gamescope || chosen is .X11 {
+            let (enc, va_dev) = dt_probe_ffmpeg_h264(in_ctr)
+            if !(enc is .None) {
+                if dt_spawn_ffmpeg_h264(chosen, enc, va_dev, in_ctr, w, h, rw, rh, dpy, wid, kms_card, fps, kbps) is .Some(ch) {
+                    let elbl = dt_encoder_label(enc)
+                    statuses.push((0u8, "video:h264:${elbl}"))
+                    return (chosen, .FlvH264, "${base}+h264(${elbl})", .Some(move ch))
+                }
+            }
+        }
+    }
+    // Tier 3: Lossless dirty tiles
+    if dt_spawn_tiles_backend(chosen, in_ctr, w, h, rw, rh, dpy, wid, kms_card, fps) is .Some(ch) {
+        statuses.push((0u8, "video:tiles"))
+        return (chosen, .Tiles, base, .Some(move ch))
+    }
+    (.Test, .Tiles, "test-pattern (fallback)", .None)
 }
 
 priv fn dt_close_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
@@ -423,7 +832,148 @@ priv fn dt_close_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
     ch.abort()
 }
 
-// --- Polling capture and synthetic test frames ---
+// --- Polling capture, audio, and fallbacks ---
+
+priv fn dt_downgrade_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    ds.rx_buf.clear()
+    ds.flv_parser.clear_state()
+    ds.portal_input_ok = false
+    let tried_webrtc = ds.stream_mode is .WebRtc
+    let tried_h264 = ds.stream_mode is .FlvH264 || ds.stream_mode is .FramedH264
+    if tried_webrtc && ds.want_h264 {
+        let sts: Vec<(u8, str)> = []
+        let (nb, nmode, nname, nch) = dt_start_capture(
+            ds.backend, ds.in_container, ds.width, ds.height, ds.raw_w, ds.raw_h,
+            ds.dpy, ds.wid, ds.kms_card, ds.fps, ds.bitrate_kbps,
+            true, false, false, DesktopTurnCfg { url: "", user: "", pass: "" }, mut sts,
+        )
+        for s in move sts { ds.pending_statuses.push(move s) }
+        if !(nb is .Test) && nch is .Some(_) {
+            ds.stream_mode = nmode; ds.backend_name = nname; ds.wait_for_idr = false
+            if move std.mem.replace(mut ds.child, move nch) is .Some(old) { dt_close_child(move old) }
+            if ds.want_audio && ds.audio_child is .None {
+                let ac = dt_spawn_audio(ds.in_container)
+                if ac is .Some(_) { ds.pending_statuses.push((0u8, "audio:opus")) }
+                if move std.mem.replace(mut ds.audio_child, move ac) is .Some(old) { dt_close_child(move old) }
+            }
+            return
+        }
+        if move nch is .Some(old) { dt_close_child(move old) }
+    }
+    if tried_webrtc || tried_h264 {
+        if dt_spawn_tiles_backend(ds.backend, ds.in_container, ds.width, ds.height, ds.raw_w, ds.raw_h, ds.dpy, ds.wid, ds.kms_card, ds.fps) is .Some(ch) {
+            let fb_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
+            ds.frame = Vec.filled<u8>(fb_bytes, 0u8)
+            ds.stream_mode = .Tiles
+            ds.backend_name = dt_backend_base_label(ds.backend)
+            ds.encoder.force_keyframe()
+            ds.pending_statuses.push((0u8, "video:tiles"))
+            if move std.mem.replace(mut ds.child, .Some(move ch)) is .Some(old) { dt_close_child(move old) }
+            return
+        }
+    }
+    dt_switch_to_test_fallback(mut ds, now_ms, mut msgs)
+}
+
+priv fn dt_drain_stdout(mut ch: std.sys.IoChild, mut buf: std.bytes.Bytes, max_reads: u64, first_ns: u64, next_ns: u64, stop_len: u64) -> bool {
+    let eof = false
+    for r in 0u64..max_reads {
+        if buf.len() >= stop_len { break }
+        let to_ns = if r == 0u64 { first_ns } else { next_ns }
+        match try ch.read_stdout_within(mut buf, to_ns) {
+            .Ok(0u64) => { eof = true; break },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut || kind is .WouldBlock { break }
+                if kind is .Other { code } && code == std.os.EINTR { continue }
+                eof = true; break
+            },
+        }
+    }
+    eof || ((try ch.try_wait()).ok() ?? .None) is .Some(_)
+}
+
+priv fn dt_poll_capture_flv(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let .Some(ch) = std.mem.take(mut ds.child) else { dt_downgrade_capture(mut ds, now_ms, mut msgs); return }
+    let exited = dt_drain_stdout(mut ch, mut ds.rx_buf, 64u64, 2_000_000u64, 200_000u64, 1_048_576u64)
+    let frames: Vec<H264Frame> = []
+    ds.flv_parser.parse_from_buf(mut ds.rx_buf, mut frames)
+    for fr in move frames {
+        if ds.wait_for_idr && !fr.keyframe { continue }
+        if fr.keyframe { ds.wait_for_idr = false }
+        let seq = ds.video_seq
+        ds.video_seq = (seq.to_u32() + 1u32).to_u16()
+        ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64
+        encode_desktop_video_chunks(fr.data.view_of(), fr.keyframe, seq, fr.pts_ms, DT_MAX_VIDEO_PAYLOAD, mut msgs)
+    }
+    if exited {
+        dt_close_child(move ch)
+        dt_downgrade_capture(mut ds, now_ms, mut msgs)
+        return
+    }
+    if move std.mem.replace(mut ds.child, .Some(move ch)) is .Some(old) { dt_close_child(move old) }
+}
+
+priv fn dt_poll_capture_framed(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let .Some(ch) = std.mem.take(mut ds.child) else { dt_downgrade_capture(mut ds, now_ms, mut msgs); return }
+    let exited = dt_drain_stdout(mut ch, mut ds.rx_buf, 64u64, 2_000_000u64, 200_000u64, 1_048_576u64)
+    let pkts: Vec<HelperPacket> = []
+    parse_helper_packets(mut ds.rx_buf, mut pkts)
+    let want_fallback = false
+    for p in move pkts {
+        match move p {
+            .Video { frame } => {
+                if ds.wait_for_idr && !frame.keyframe { continue }
+                if frame.keyframe { ds.wait_for_idr = false }
+                let seq = ds.video_seq
+                ds.video_seq = (seq.to_u32() + 1u32).to_u16()
+                ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64
+                encode_desktop_video_chunks(frame.data.view_of(), frame.keyframe, seq, frame.pts_ms, DT_MAX_VIDEO_PAYLOAD, mut msgs)
+            },
+            .Audio { pts_ms, opus } => {
+                let aseq = ds.audio_seq
+                ds.audio_seq = (aseq.to_u32() + 1u32).to_u16()
+                msgs.push(encode_desktop_audio(aseq, pts_ms, opus.view_of()))
+            },
+            .RtcSignal { json } => msgs.push(encode_desktop_rtc_signal(json)),
+            .Status { code, msg } => {
+                if msg == "input:portal" { ds.portal_input_ok = true }
+                if msg == "video:fallback" { want_fallback = true }
+                else { msgs.push(encode_desktop_status(code, msg)) }
+            },
+        }
+    }
+    if exited || want_fallback {
+        dt_close_child(move ch)
+        dt_downgrade_capture(mut ds, now_ms, mut msgs)
+        return
+    }
+    if move std.mem.replace(mut ds.child, .Some(move ch)) is .Some(old) { dt_close_child(move old) }
+}
+
+priv fn dt_poll_audio(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) needs { std.sys.Process } {
+    let .Some(ac) = std.mem.take(mut ds.audio_child) else { return }
+    let exited = dt_drain_stdout(mut ac, mut ds.audio_rx_buf, 16u64, 200_000u64, 200_000u64, 65_536u64)
+    let pkts: Vec<Vec<u8>> = []
+    ds.ogg_parser.parse_from_buf(mut ds.audio_rx_buf, mut pkts)
+    let pts_ms = (if now_ms >= ds.start_ms { now_ms - ds.start_ms } else { 0u64 }).to_u32()
+    for pkt in move pkts {
+        if pkt.len() > 0u64 && pkt.len() <= 4096u64 {
+            let aseq = ds.audio_seq
+            ds.audio_seq = (aseq.to_u32() + 1u32).to_u16()
+            msgs.push(encode_desktop_audio(aseq, pts_ms, pkt.view_of()))
+        }
+    }
+    if exited {
+        dt_close_child(move ac)
+        ds.pending_statuses.push((0u8, "audio:off"))
+        return
+    }
+    if move std.mem.replace(mut ds.audio_child, .Some(move ac)) is .Some(old) { dt_close_child(move old) }
+}
 
 priv fn dt_poll_test(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) {
     let f = if ds.fps == 0u8 { 20u8 } else { ds.fps }
@@ -437,23 +987,10 @@ priv fn dt_poll_test(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>
     dt_encode_frame_into_msgs(mut ds, force, mut msgs)
 }
 
-priv fn dt_poll_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) needs { std.sys.Process } {
+priv fn dt_poll_capture_tiles(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) needs { std.sys.Process } {
     let frame_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
     let .Some(ch) = std.mem.take(mut ds.child) else { dt_switch_to_test_fallback(mut ds, now_ms, mut msgs); return }
-    let eof = false
-    for _r in 0u64..256u64 {
-        if ds.rx_buf.len() >= frame_bytes { break }
-        match try ch.read_stdout_within(mut ds.rx_buf, 3_000_000u64) {
-            .Ok(0u64) => { eof = true; break },
-            .Ok(_) => (),
-            .Err(std.sys.IoError { kind, .. }) => {
-                if kind is .TimedOut || kind is .WouldBlock { break }
-                if kind is .Other { code } && code == std.os.EINTR { continue }
-                eof = true; break
-            },
-        }
-    }
-    let exited = eof || ((try ch.try_wait()).ok() ?? .None) is .Some(_)
+    let exited = dt_drain_stdout(mut ch, mut ds.rx_buf, 256u64, 3_000_000u64, 3_000_000u64, frame_bytes)
     if exited && ds.rx_buf.len() < frame_bytes {
         dt_close_child(move ch)
         dt_switch_to_test_fallback(mut ds, now_ms, mut msgs)
@@ -471,14 +1008,18 @@ priv fn dt_poll_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u
 }
 
 priv fn dt_switch_to_test_fallback(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) {
+    let fb_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
+    if ds.frame.len() != fb_bytes { ds.frame = Vec.filled<u8>(fb_bytes, 0u8) }
     ds.backend = .Test
+    ds.stream_mode = .Tiles
     ds.backend_name = "test-pattern (fallback)"
     ds.rx_buf.clear()
     ds.encoder.force_keyframe()
     msgs.push(encode_desktop_status(1u8, "capture backend ended; using test pattern"))
-    if ds.last_info_backend != ds.backend_name {
+    let info_key = "${ds.width}x${ds.height}@${ds.fps}:${ds.backend_name}"
+    if ds.last_info_key != info_key {
         msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
-        ds.last_info_backend = ds.backend_name.clone()
+        ds.last_info_key = info_key
     }
     dt_poll_test(mut ds, now_ms, mut msgs)
 }
@@ -528,9 +1069,7 @@ priv fn dt_load_frame(src: [u8], mut dst: Vec<u8>) {
     }
 }
 
-// --- Pure-Blood synthetic test desktop ---
-
-priv fn dt_rgba(r: u32, g: u32, b: u32) -> u32 { (r & 0xFFu32) | ((g & 0xFFu32) << 8u32) | ((b & 0xFFu32) << 16u32) | 0xFF000000u32 }
+priv fn dt_rgba(r: u32, g: u32, b: u32) -> u32 { r | (g << 8u32) | (b << 16u32) | 0xFF000000u32 }
 
 priv fn dt_fill_rect(mut frame: Vec<u8>, w: u64, h: u64, x0: u64, y0: u64, rw: u64, rh: u64, px: u32) {
     if x0 >= w || y0 >= h || rw == 0u64 || rh == 0u64 { return }
@@ -573,7 +1112,7 @@ priv fn dt_render_test_frame(mut ds: DesktopSession, tick: u64) {
     dt_fill_rect(mut ds.frame, w, h, dt_scale_coord(ds.cursor_nx, w), dt_scale_coord(ds.cursor_ny, h), csize, csize, dt_rgba(255u32, 255u32, 255u32))
 }
 
-// --- Input injection ---
+// --- Zero-fork uinput + Portal RemoteDesktop + ydotool/xdotool input injection ---
 
 priv fn dt_scale_coord(nx: u16, dim: u64) -> u64 {
     if dim <= 1u64 { 0u64 } else { (nx.to_u64() * (dim - 1u64)) / 65535u64 }
@@ -587,14 +1126,27 @@ priv fn dt_input_exec(ds: DesktopSession, prog: str, args: Vec<str>, use_dpy: bo
     let _ = dt_exec(prog, args, if use_dpy { ds.dpy } else { "" }, ds.in_container, 350_000_000u64, false)
 }
 
-priv fn dt_flush_pending_move(mut ds: DesktopSession, now_ms: u64) needs { std.sys.Process } {
-    if !ds.pending_move || now_ms < ds.last_move_ms + 33u64 { return }
+priv fn dt_flush_pending_move(mut ds: DesktopSession, now_ms: u64) needs { std.sys.Process, GamepadSys } {
+    let min_gap: u64 = if ds.vinput is .Some(_) || ds.portal_input_ok { 8u64 } else { 33u64 }
+    if !ds.pending_move || now_ms < ds.last_move_ms + min_gap { return }
     ds.pending_move = false; ds.last_move_ms = now_ms
-    dt_inject_move(ds, ds.cursor_nx, ds.cursor_ny)
+    let nx = ds.cursor_nx; let ny = ds.cursor_ny
+    dt_inject_move(mut ds, nx, ny)
 }
 
-priv fn dt_inject_move(ds: DesktopSession, nx: u16, ny: u16) needs { std.sys.Process } {
+priv fn dt_inject_move(mut ds: DesktopSession, nx: u16, ny: u16) needs { std.sys.Process, GamepadSys } {
     if ds.backend is .Test { return }
+    if ds.input_x == 0u64 && ds.input_y == 0u64 {
+        if move std.mem.take(mut ds.vinput) is .Some(vi) {
+            let ok = vinput_abs_move(vi, nx, ny)
+            if move std.mem.replace(mut ds.vinput, .Some(move vi)) is .Some(old) { close_virtual_input(move old) }
+            if ok { return }
+        }
+    }
+    if ds.portal_input_ok {
+        dt_write_child_line(mut ds, "PM ${nx} ${ny}\n")
+        return
+    }
     let px = ds.input_x + dt_scale_coord(nx, ds.input_w)
     let py = ds.input_y + dt_scale_coord(ny, ds.input_h)
     if ds.use_ydotool {
@@ -604,8 +1156,36 @@ priv fn dt_inject_move(ds: DesktopSession, nx: u16, ny: u16) needs { std.sys.Pro
     }
 }
 
-priv fn dt_inject_button(ds: DesktopSession, button: u8, pressed: bool) needs { std.sys.Process } {
+priv fn dt_inject_rel_move(mut ds: DesktopSession, dx: i16, dy: i16) needs { std.sys.Process, GamepadSys } {
+    if ds.backend is .Test || (dx == 0i16 && dy == 0i16) { return }
+    if move std.mem.take(mut ds.vinput) is .Some(vi) {
+        let ok = vinput_rel_move(vi, dx, dy)
+        if move std.mem.replace(mut ds.vinput, .Some(move vi)) is .Some(old) { close_virtual_input(move old) }
+        if ok { return }
+    }
+    if ds.portal_input_ok {
+        dt_write_child_line(mut ds, "PR ${dx} ${dy}\n")
+        return
+    }
+    if ds.use_ydotool {
+        dt_input_exec(ds, "ydotool", ["mousemove", "--", "${dx}", "${dy}"], false)
+    } else if !ds.dpy.is_empty() {
+        dt_input_exec(ds, "xdotool", ["mousemove_relative", "--", "${dx}", "${dy}"], true)
+    }
+}
+
+priv fn dt_inject_button(mut ds: DesktopSession, button: u8, pressed: bool) needs { std.sys.Process, GamepadSys } {
     if ds.backend is .Test { return }
+    if move std.mem.take(mut ds.vinput) is .Some(vi) {
+        let ok = vinput_abs_btn(vi, button, pressed)
+        if move std.mem.replace(mut ds.vinput, .Some(move vi)) is .Some(old) { close_virtual_input(move old) }
+        if ok { return }
+    }
+    if ds.portal_input_ok {
+        let lcode: i32 = if button == 1u8 { 274i32 } else if button == 2u8 { 273i32 } else { 272i32 }
+        dt_write_child_line(mut ds, "PB ${lcode} ${if pressed { 1u8 } else { 0u8 }}\n")
+        return
+    }
     if ds.use_ydotool {
         let code = match button { 0u8 => if pressed { "0x40" } else { "0x80" }, 1u8 => if pressed { "0x42" } else { "0x82" }, 2u8 => if pressed { "0x41" } else { "0x81" }, _ => return }
         dt_input_exec(ds, "ydotool", ["click", code], false)
@@ -614,11 +1194,20 @@ priv fn dt_inject_button(ds: DesktopSession, button: u8, pressed: bool) needs { 
     }
 }
 
-priv fn dt_inject_scroll(ds: DesktopSession, dx: i16, dy: i16) needs { std.sys.Process } {
+priv fn dt_inject_scroll(mut ds: DesktopSession, dx: i16, dy: i16) needs { std.sys.Process, GamepadSys } {
     if ds.backend is .Test { return }
     let sx = dt_clamp_scroll(dx)
     let sy = dt_clamp_scroll(dy)
     if sx == 0i16 && sy == 0i16 { return }
+    if move std.mem.take(mut ds.vinput) is .Some(vi) {
+        let ok = vinput_scroll(vi, sx, sy)
+        if move std.mem.replace(mut ds.vinput, .Some(move vi)) is .Some(old) { close_virtual_input(move old) }
+        if ok { return }
+    }
+    if ds.portal_input_ok {
+        dt_write_child_line(mut ds, "PS ${sx} ${sy}\n")
+        return
+    }
     if ds.use_ydotool {
         dt_input_exec(ds, "ydotool", ["mousemove", "-w", "--", "${sx}", "${-sy}"], false)
     } else if !ds.dpy.is_empty() {
@@ -633,10 +1222,12 @@ priv fn dt_inject_scroll(ds: DesktopSession, dx: i16, dy: i16) needs { std.sys.P
     }
 }
 
-priv const DT_ALPHA_CODES: [u16; 26] = [30u16, 48u16, 46u16, 32u16, 18u16, 33u16, 34u16, 35u16, 23u16, 36u16, 37u16, 38u16, 50u16, 49u16, 24u16, 25u16, 16u16, 19u16, 31u16, 20u16, 22u16, 47u16, 17u16, 45u16, 21u16, 44u16]
+priv const DT_ALPHA_CODES: [u16; 26] = [
+    30u16, 48u16, 46u16, 32u16, 18u16, 33u16, 34u16, 35u16, 23u16, 36u16, 37u16, 38u16, 50u16,
+    49u16, 24u16, 25u16, 16u16, 19u16, 31u16, 20u16, 22u16, 47u16, 17u16, 45u16, 21u16, 44u16,
+]
 priv const DT_ALNUM_NAMES: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
-/// Maps an X11 keysym to `(evdev_keycode, needs_shift, xdotool_keysym_name)`.
 priv fn dt_key_info(sym: u32) -> (u16, bool, str) {
     match sym {
         0xff1bu32 => return (1u16, false, "Escape"), 0xff08u32 => return (14u16, false, "BackSpace"), 0xff09u32 => return (15u16, false, "Tab"),
@@ -679,10 +1270,26 @@ priv fn dt_key_info(sym: u32) -> (u16, bool, str) {
     (0u16, false, "")
 }
 
-priv fn dt_inject_key(mut ds: DesktopSession, keysym: u32, pressed: bool) needs { std.sys.Process } {
+priv fn dt_inject_key(mut ds: DesktopSession, keysym: u32, pressed: bool) needs { std.sys.Process, GamepadSys } {
     if keysym == 0xffe1u32 || keysym == 0xffe2u32 { ds.shift_held = pressed }
     if ds.backend is .Test { return }
     let (code, needs_shift, name) = dt_key_info(keysym)
+    if code != 0u16 {
+        if move std.mem.take(mut ds.vinput) is .Some(vi) {
+            let ok = if needs_shift && !ds.shift_held {
+                if pressed { vinput_key(vi, 42u16, true) && vinput_key(vi, code, true) }
+                else { vinput_key(vi, code, false) && vinput_key(vi, 42u16, false) }
+            } else {
+                vinput_key(vi, code, pressed)
+            }
+            if move std.mem.replace(mut ds.vinput, .Some(move vi)) is .Some(old) { close_virtual_input(move old) }
+            if ok { return }
+        }
+    }
+    if ds.portal_input_ok {
+        dt_write_child_line(mut ds, "PK ${keysym} ${if pressed { 1u8 } else { 0u8 }}\n")
+        return
+    }
     if ds.use_ydotool {
         if code == 0u16 { return }
         if needs_shift && !ds.shift_held {
