@@ -21,11 +21,12 @@
 - **Paste sanitization:** PWA paste and `zuko send` strip `ESC`, C0 controls except `\t`/`\n`/`\r`, `DEL`, C1 controls, and Unicode BiDi override/isolate code points (`U+061C`, `U+200E`, `U+200F`, `U+202A–U+202E`, `U+2066–U+2069`). `zuko send --raw` bypasses the filter intentionally.
 - **Ownership:** Only the current owner's terminal input and resize are applied; other viewers are read-only until they are promoted or send `TAKEOVER`.
 - **`--view-only`:** Drops terminal input frames and rejects RPC `send` (`host is view-only`). `--no-desktop` separately disables desktop auth kind and streams.
-- **Pasteless browser storage:** The device seed and saved host list live in `localStorage`; clearing site data forgets the browser identity and requires re-pairing. The PWA requires a secure context so `crypto.subtle` is available.
+- **Durable browser storage:** The device seed and saved host list are mirrored between `localStorage` and `IndexedDB` (with `navigator.storage.persist()` requested) and auto-reconnect on reload until explicitly disconnected; clearing site data forgets the browser identity and requires re-pairing. The PWA requires a secure context so `crypto.subtle` is available.
 
 ## Revocation and key rotation
 
-- Revoke one device: `zuko rm <device-name-or-pubkey>` (also removes a saved host of the same name).
+- List long-lived pairs: `zuko pairs` (or `zuko pairs --devices` / `--hosts` / `--json`).
+- Revoke one device or forget a saved host: `zuko pairs rm <name-or-key-prefix>` (or `zuko rm ...`, optionally scoped with `--devices` or `--hosts`). Removing an authorized device immediately disconnects its active terminal/desktop channels on the running host.
 - Rotate the host identity and invalidate every authorized device and saved host: `zuko reset --yes`. This writes a new `identity.key` and empties `hosts`/`devices`. Restart a running `zuko host` to load the new key. Because `host_pub` changes, browser saved-host records must be removed and re-paired.
 - The browser's device seed can be reset by clearing site data; the old device entry on the host should then be removed with `zuko rm`.
 

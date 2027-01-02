@@ -6,6 +6,8 @@ import {
   encodeKeyframeRequest, encodeDesktopGamepad, encodeDesktopRtcSignal,
   TAG_DATA, TAG_RESUMED, TAG_OWNERSHIP, TAG_DATA_CHUNK, TAG_ERROR, RESUME_MODE_REHYDRATE,
   getTurnConfig, setTurnConfig, getIceServers, textEnc, textDec,
+  initPersistentStorage, getLastHostName, setLastHostName, getAutoConnect, setAutoConnect,
+  getLastMode, setLastMode, getDeviceName, setDeviceName, getDevicePubHex, defaultDeviceLabel,
 } from './p2p_client.js';
 import { drawTileOps } from './tiles.js';
 import {
@@ -60,8 +62,9 @@ const DOM_IDS = {
   modeTermBtn: 'btn-mode-term', modeDeskBtn: 'btn-mode-desk', mobileInput: 'mobile-input',
   statusPill: 'status-pill', titleEl: 'term-title', pathBadge: 'path-badge',
   overlay: 'overlay-banner', overlayMsg: 'overlay-message', overlayBtn: 'btn-overlay-pair',
-  hostsList: 'hosts-list', hostsEmpty: 'hosts-empty', pairInlineForm: 'pair-inline-form',
-  pairInput: 'pair-input', pairName: 'pair-name', pairError: 'pair-error',
+  hostsList: 'hosts-list', hostsEmpty: 'hosts-empty', deviceIdentity: 'device-identity',
+  pairDisclosure: 'pair-disclosure', pairInlineForm: 'pair-inline-form',
+  pairInput: 'pair-input', pairName: 'pair-name', pairDeviceName: 'pair-device-name', pairError: 'pair-error',
   pairSubmitBtn: 'btn-pair-submit', turnUrlInput: 'turn-url', turnUserInput: 'turn-user',
   turnPassInput: 'turn-pass', turnStatus: 'turn-status',
 };
@@ -72,7 +75,7 @@ class ZukoWebApp {
     this.deskCtx = this.deskCanvas.getContext('2d');
     const coarse = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
     Object.assign(this, {
-      mode: 'term', vt: null, term: null, currentHost: null, attached: false, isOwner: true, termTail: '',
+      mode: 'term', pendingInitialMode: '', vt: null, term: null, currentHost: null, attached: false, isOwner: true, termTail: '',
       stickyCtrl: false, stickyAlt: false, touchY: null,
       desk: null, deskFrameCanvas: null, deskFrameCtx: null,
       deskZoom: 1, deskPanX: 0, deskPanY: 0,
@@ -152,10 +155,23 @@ class ZukoWebApp {
   closeTerm() { const old = this.term; this.term = null; old?.disconnect(); }
   shutdown() { this.closeDesktop(); this.closeTerm(); }
 
+  refreshDeviceIdentity() {
+    if (this.pairDeviceName) this.pairDeviceName.placeholder = defaultDeviceLabel();
+    if (!this.deviceIdentity) return;
+    getDevicePubHex().then((hex) => {
+      if (!this.deviceIdentity) return;
+      this.deviceIdentity.textContent = `This browser: ${getDeviceName()} · ${hex.slice(0, 8)} (saved long-lived)`;
+      this.deviceIdentity.hidden = false;
+    }).catch(() => {});
+  }
+
   renderHosts() {
     const hosts = listSavedHosts();
     this.hostsList.replaceChildren();
     this.hostsEmpty.hidden = hosts.length > 0;
+    if (this.pairDisclosure) {
+      this.pairDisclosure.open = hosts.length === 0 || Boolean(this.pairError?.textContent);
+    }
     hosts.forEach((host, idx) => {
       const row = mk('div', 'host-row');
       const btn = mk('button', 'host-connect'); btn.type = 'button'; btn.dataset.host = host.name;
@@ -183,49 +199,72 @@ class ZukoWebApp {
   async init() {
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
     this.setStatus('connecting', 'loading vt…');
+    await initPersistentStorage().catch(() => {});
     this.vt = await loadBloodVt(this.canvas);
     this.vt.fitToContainer(this.stage);
     this.bindEvents();
     this.bindViewportResize();
     const cfg = getTurnConfig();
     if (cfg) { this.turnUrlInput.value = cfg.url || ''; this.turnUserInput.value = cfg.username || ''; this.turnPassInput.value = cfg.credential || ''; }
+    this.refreshDeviceIdentity();
     this.renderHosts();
     const hashToken = this.extractHashPairToken();
-    if (hashToken) { this.scrubHash(); this.pairInput.value = hashToken; await this.pairAndConnect(hashToken, ''); return; }
+    if (hashToken) {
+      this.scrubHash();
+      if (this.pairDisclosure) this.pairDisclosure.open = true;
+      this.pairInput.value = hashToken;
+      await this.pairAndConnect(hashToken, '');
+      return;
+    }
+    if (getAutoConnect()) {
+      const saved = getHostByName(getLastHostName()) || listSavedHosts()[0] || null;
+      if (saved) {
+        await this.openHost(saved, { initialMode: getLastMode() === 'desktop' ? 'desktop' : 'term' });
+        return;
+      }
+    }
     this.showLanding();
   }
 
-  showLanding() {
+  showLanding(opts = {}) {
+    if (opts.manual) { setAutoConnect(false); setLastMode('term'); }
+    this.pendingInitialMode = '';
     this.shutdown();
     this.currentHost = null; this.attached = false; this.isOwner = true; this.mode = 'term';
     this.titleEl.textContent = 'zuko'; this.overlay.hidden = true;
     this.syncView('landing'); this.setStatus('disconnected', 'ready'); this.renderHosts();
   }
 
-  async pairAndConnect(input, name) {
+  async pairAndConnect(input, name, deviceLabel = '') {
     if (this.pairSubmitBtn.disabled) return;
     this.setPairError('');
     this.pairSubmitBtn.disabled = true; this.pairSubmitBtn.textContent = 'Pairing…';
     this.setStatus('connecting', 'pairing…');
+    const cleanDev = String(deviceLabel || '').trim();
+    if (cleanDev) setDeviceName(cleanDev);
     try {
-      const host = await pairWithInput(input, { name: name || '', onProgress: (msg) => this.setStatus('connecting', msg) });
+      const host = await pairWithInput(input, { name: name || '', deviceLabel: cleanDev || undefined, onProgress: (msg) => this.setStatus('connecting', msg) });
       this.pairInput.value = this.pairName.value = '';
+      if (this.pairDeviceName) this.pairDeviceName.value = '';
+      this.refreshDeviceIdentity();
       this.renderHosts();
       await this.openHost(host);
     } catch (err) {
       const msg = errStr(err);
       this.setStatus('disconnected', 'ready');
       this.setPairError(/invalid_token|token pair|expected 22|base64url/i.test(msg) ? 'Invalid pairing code or link.' : (msg || 'Pairing failed.'));
+      if (this.pairDisclosure) this.pairDisclosure.open = true;
       this.syncView('landing');
     } finally {
       this.pairSubmitBtn.disabled = false; this.pairSubmitBtn.textContent = 'Pair & Connect';
     }
   }
 
-  async openHost(host) {
+  async openHost(host, opts = {}) {
     this.shutdown();
-    this.currentHost = host; touchHost(host.name); this.scrubHash();
+    this.currentHost = host; touchHost(host.name); setLastHostName(host.name); setAutoConnect(true); this.scrubHash();
     this.attached = false; this.isOwner = true; this.mode = 'term';
+    this.pendingInitialMode = opts.initialMode === 'desktop' ? 'desktop' : '';
     this.titleEl.textContent = host.name;
     this.pathBadge.dataset.path = ''; this.pathBadge.textContent = 'connecting…';
     this.overlay.hidden = true;
@@ -238,10 +277,27 @@ class ZukoWebApp {
         else if (state === 'error') this.setStatus('error', 'error');
       },
       onPath: (path) => this.updatePathBadge(path),
-      onConnected: (path) => { this.updatePathBadge(path); this.overlay.hidden = true; if (this.mode === 'term') this.refreshTermStatus(); },
+      onConnected: (path) => {
+        this.updatePathBadge(path); this.overlay.hidden = true;
+        if (this.pendingInitialMode === 'desktop') {
+          this.pendingInitialMode = '';
+          this.setMode('desktop');
+          return;
+        }
+        if (this.mode === 'term') this.refreshTermStatus();
+      },
       onDrop: () => { this.attached = false; this.syncView(); },
       onFrame: (frame) => this.handleTermFrame(frame),
-      onError: (err, fatal) => { this.attached = false; this.syncView(); this.setStatus('error', 'error'); this.showOverlay(errStr(err, 'Connection failed'), Boolean(fatal)); },
+      onError: (err, fatal) => {
+        this.attached = false; this.pendingInitialMode = ''; this.syncView();
+        this.setStatus('error', 'error');
+        const msg = errStr(err, 'Connection failed');
+        if (fatal) setAutoConnect(false);
+        const uiMsg = fatal && /not authorized|revoked/i.test(msg)
+          ? `${msg} — re-pair with a fresh code from \`zuko share\` or pick another host.`
+          : msg;
+        this.showOverlay(uiMsg, Boolean(fatal));
+      },
     }));
     conn.setDimsProvider(() => (this.vt && this.inSession ? this.vt.fitToContainer(this.stage) : { cols: 80, rows: 24, pixelWidth: 800, pixelHeight: 480 }));
     this.term = conn;
@@ -266,8 +322,11 @@ class ZukoWebApp {
     else if (f.tag === TAG_DATA_CHUNK && f.payload.length >= 8) this.feedTerm(f.payload.subarray(8));
     else if (f.tag === TAG_DATA) this.feedTerm(f.payload);
     else if (f.tag === TAG_ERROR) {
-      this.setStatus('error', (f.payload[0] || 0) === 1 ? 'unauthorized' : 'error');
-      this.showOverlay(textDec.decode(f.payload.subarray(1)) || 'Connection rejected by host.', true);
+      const code = f.payload[0] || 0;
+      if (code === 1) setAutoConnect(false);
+      this.setStatus('error', code === 1 ? 'unauthorized' : 'error');
+      const reason = textDec.decode(f.payload.subarray(1)) || 'Connection rejected by host.';
+      this.showOverlay(code === 1 ? `${reason} — re-pair with a fresh code from \`zuko share\`.` : reason, true);
     }
   }
 
@@ -317,6 +376,7 @@ class ZukoWebApp {
   setMode(nextMode) {
     if (this.mode === nextMode) return;
     this.mode = nextMode;
+    if (this.inSession) setLastMode(nextMode);
     if (nextMode === 'desktop') this.connectDesktop();
     else { this.closeDesktop(); this.refitTerm(); this.refreshTermStatus(); }
     this.syncView(this.inSession ? nextMode : 'landing');
@@ -933,7 +993,11 @@ class ZukoWebApp {
             return;
           }
         }
-        if (st.code !== 0) { if (this.mode === 'desktop') this.setStatus('error', 'desktop err'); this.deskHud.textContent = st.msg || 'desktop error'; }
+        if (st.code !== 0) {
+          if (/revoked|not authorized/i.test(st.msg || '')) { this.deskFatalErr = true; setAutoConnect(false); }
+          if (this.mode === 'desktop') this.setStatus('error', 'desktop err');
+          this.deskHud.textContent = st.msg || 'desktop error';
+        }
         else if (st.msg) this.deskHud.textContent = st.msg;
       },
       onVideo: (pkt) => { this.h264Player?.pushPacket(pkt); },
@@ -1225,9 +1289,9 @@ class ZukoWebApp {
   bindEvents() {
     for (const [id, fn] of [
       ['btn-mode-term', () => this.setMode('term')], ['btn-mode-desk', () => this.setMode('desktop')],
-      ['btn-reconnect', () => this.reconnectUser()], ['btn-disconnect', () => this.showLanding()],
+      ['btn-reconnect', () => this.reconnectUser()], ['btn-disconnect', () => this.showLanding({ manual: true })],
       ['btn-takeover', () => this.requestTakeover()], ['btn-banner-takeover', () => this.requestTakeover()],
-      ['btn-overlay-pair', () => this.showLanding()],
+      ['btn-overlay-pair', () => this.showLanding({ manual: true })],
       ['btn-zoom-reset', () => this.setDesktopZoom(MIN_ZOOM)],
       ['btn-drag-chip', () => this.setDesktopDragLock(false)],
       ['btn-rclick-chip', () => this.setDesktopNextRight(false)],
@@ -1239,7 +1303,7 @@ class ZukoWebApp {
       ev.preventDefault();
       const input = this.pairInput.value.trim();
       if (!input) { this.setPairError('Paste a pairing code or link.'); return; }
-      this.pairAndConnect(input, this.pairName.value.trim());
+      this.pairAndConnect(input, this.pairName.value.trim(), this.pairDeviceName?.value?.trim() || '');
     });
 
     const on = (el, map, opts) => { for (const [k, fn] of Object.entries(map)) el.addEventListener(k, fn, opts); };
@@ -1582,10 +1646,11 @@ class ZukoWebApp {
 
   installTestHook() {
     window.zukoTest = {
-      pairAndConnect: (input, name = '') => this.pairAndConnect(input, name),
+      pairAndConnect: (input, name = '', deviceLabel = '') => this.pairAndConnect(input, name, deviceLabel),
       connectSaved: (name) => { const h = name ? getHostByName(name) : listSavedHosts()[0]; if (!h) throw new Error('no saved host'); return this.openHost(h); },
       listHosts: () => listSavedHosts(),
-      disconnect: () => this.showLanding(),
+      getDevicePubHex: () => getDevicePubHex(),
+      disconnect: () => this.showLanding({ manual: true }),
       sendTermText: (text) => { if (!this.canSendTermInput()) throw new Error('terminal not attached as owner yet'); this.sendBytes(textEnc.encode(String(text))); },
       openDesktop: () => this.setMode('desktop'),
       closeDesktop: () => this.setMode('term'),

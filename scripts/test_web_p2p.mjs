@@ -450,4 +450,45 @@ await test('extended desktop attach, relative mouse, RTC signal, and H.264 Annex
   assert.equal(joined.ptsMs, 100);
   assert.deepEqual(joined.data, au);
 });
+
+await test('browser defaultDeviceLabel and persistent saved-host helpers', async () => {
+  const mod = await import('../web/p2p_client.js');
+  assert.equal(mod.defaultDeviceLabel('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'), 'chrome-linux');
+  assert.equal(mod.defaultDeviceLabel('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'), 'safari-ios');
+  assert.equal(mod.defaultDeviceLabel('Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0'), 'firefox-macos');
+  assert.equal(mod.defaultDeviceLabel('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'), 'edge-windows');
+  assert.equal(mod.defaultDeviceLabel(''), 'web-pwa');
+
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  try {
+    assert.equal(mod.getAutoConnect(), true);
+    mod.setAutoConnect(false);
+    assert.equal(mod.getAutoConnect(), false);
+    mod.setAutoConnect(true);
+    assert.equal(mod.getAutoConnect(), true);
+    mod.setLastMode('desktop');
+    assert.equal(mod.getLastMode(), 'desktop');
+    mod.setDeviceName('pixel-9');
+    assert.equal(mod.getDeviceName(), 'pixel-9');
+
+    const pub = 'a'.repeat(64);
+    const raw = 'b'.repeat(64);
+    const h = mod.saveHost({ name: 'tv', hostPubHex: pub, rawPeerKeyHex: raw, relayUrl: 'wss://p2p.anoma.ly/ws' });
+    assert.equal(h.name, 'tv');
+    assert.ok(h.pairedAt > 0);
+    assert.equal(mod.listSavedHosts().length, 1);
+    const devPub = await mod.getDevicePubHex();
+    assert.match(devPub, /^[0-9a-f]{64}$/);
+    mod.removeHost('tv');
+    assert.equal(mod.listSavedHosts().length, 0);
+    assert.equal(mod.getAutoConnect(), false);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
 console.log(`\nPASS: ${passed} tests (golden crypto vectors + vendor smoke + tiles + desktop input)`);

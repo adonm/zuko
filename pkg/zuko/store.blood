@@ -4,8 +4,28 @@ namespace zuko
 pub const DEFAULT_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
 pub const DEFAULT_PWA_BASE_URL: str = "https://zuko.adonm.dev/app/"
 
-pub struct SavedHost { pub name: str, pub host_pub_hex: str, pub relay_url: str, pub last_used_secs: u64 }
-pub struct DeviceRecord { pub pub_hex: str, pub name: str, pub added_secs: u64 }
+pub struct SavedHost {
+    pub name: str,
+    pub host_pub_hex: str,
+    pub relay_url: str,
+    pub last_used_secs: u64,
+    pub paired_secs: u64,
+}
+
+pub struct DeviceRecord {
+    pub pub_hex: str,
+    pub name: str,
+    pub added_secs: u64,
+    pub platform: str,
+    pub last_seen_secs: u64,
+}
+
+pub struct DeviceEnroll {
+    pub name: str,
+    pub pub_hex: str,
+    pub platform: str,
+}
+
 pub struct ControlInfo { pub port: u16, pub token_hex: str }
 
 priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
@@ -39,6 +59,27 @@ pub fn sanitize_name(raw: str, fallback: str) -> str {
     let end = s.len()
     while end > 0u64 && s.byte(end - 1u64) == '-' { end -= 1u64 }
     if end == 0u64 { fallback.clone() } else { s[0u64..end].clone() }
+}
+
+pub fn is_hex_prefix(s: str) -> bool {
+    let n = s.len()
+    if n < 6u64 || n > 64u64 { return false }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn format_relative_age(ts_secs: u64, now_secs: u64) -> str {
+    if ts_secs == 0u64 { return "unknown" }
+    if now_secs <= ts_secs { return "just now" }
+    let d = now_secs - ts_secs
+    if d < 60u64 { return "just now" }
+    if d < 3600u64 { return "${d / 60u64}m ago" }
+    if d < 86400u64 { return "${d / 3600u64}h ago" }
+    "${d / 86400u64}d ago"
 }
 
 pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { ZukoError } {
@@ -84,42 +125,88 @@ pub fn load_hosts(path: str) -> Vec<SavedHost> needs { std.sys.Fs } fails { Zuko
     for line in read_text_or_empty(path)?.lines() {
         let f = std.text.split_whitespace(line)
         if f.len() < 3u64 || f[1].len() != 64u64 { continue }
-        out.push(SavedHost { name: f[0].clone(), host_pub_hex: f[1].clone(), relay_url: f[2].clone(), last_used_secs: if f.len() >= 4u64 { parse_u64_or(f[3], 0u64) } else { 0u64 } })
+        let last_used = if f.len() >= 4u64 { parse_u64_or(f[3], 0u64) } else { 0u64 }
+        let paired = if f.len() >= 5u64 { parse_u64_or(f[4], last_used) } else { last_used }
+        out.push(SavedHost {
+            name: f[0].clone(),
+            host_pub_hex: std.text.ascii_lower_str(f[1]),
+            relay_url: f[2].clone(),
+            last_used_secs: last_used,
+            paired_secs: paired,
+        })
     }
     out
 }
 
 pub fn save_hosts_all(path: str, hosts: Vec<SavedHost>) needs { std.sys.Fs } fails { ZukoError } {
     let b = std.text.Builder.new()
-    for h in hosts { b.push_str("${h.name}\t${h.host_pub_hex}\t${h.relay_url}\t${h.last_used_secs}\n") }
+    for h in hosts { b.push_str("${h.name}\t${h.host_pub_hex}\t${h.relay_url}\t${h.last_used_secs}\t${h.paired_secs}\n") }
     write_text(path, b.finish())?
 }
 
 pub fn save_host(path: str, host: SavedHost) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
     let clean = sanitize_name(host.name, "host")
+    let key = std.text.ascii_lower_str(host.host_pub_hex)
     let ts = if host.last_used_secs > 0u64 { host.last_used_secs } else { store_now_secs() }
-    let next: Vec<SavedHost> = [SavedHost { name: clean.clone(), host_pub_hex: host.host_pub_hex.clone(), relay_url: host.relay_url.clone(), last_used_secs: ts }]
-    for h in load_hosts(path)? { if h.name != clean && h.host_pub_hex != host.host_pub_hex { next.push(h.clone()) } }
+    let existing = load_hosts(path)?
+    let prev_paired: u64 = 0u64
+    for h in existing {
+        if h.host_pub_hex == key && h.paired_secs > 0u64 { prev_paired = h.paired_secs }
+    }
+    let paired = if prev_paired > 0u64 { prev_paired } else if host.paired_secs > 0u64 { host.paired_secs } else { ts }
+    let next: Vec<SavedHost> = [SavedHost {
+        name: clean.clone(),
+        host_pub_hex: key.clone(),
+        relay_url: host.relay_url.clone(),
+        last_used_secs: ts,
+        paired_secs: paired,
+    }]
+    for h in existing { if h.name != clean && h.host_pub_hex != key { next.push(h.clone()) } }
     save_hosts_all(path, next)?
 }
 
 pub fn touch_host(path: str, name: str) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
     for h in load_hosts(path)? {
-        if h.name == name { save_host(path, SavedHost { name: h.name.clone(), host_pub_hex: h.host_pub_hex.clone(), relay_url: h.relay_url.clone(), last_used_secs: store_now_secs() })?; return }
+        if h.name == name {
+            save_host(path, SavedHost {
+                name: h.name.clone(),
+                host_pub_hex: h.host_pub_hex.clone(),
+                relay_url: h.relay_url.clone(),
+                last_used_secs: store_now_secs(),
+                paired_secs: h.paired_secs,
+            })?
+            return
+        }
     }
 }
 
 pub fn lookup_host(path: str, name: str) -> SavedHost needs { std.sys.Fs } fails { ZukoError } {
     for h in load_hosts(path)? { if h.name == name { return h.clone() } }
-    fail ZukoError.Store { msg: "unknown saved host '$name' (run `zuko ls`)" }
+    fail ZukoError.Store { msg: "unknown saved host '$name' (run `zuko pairs`)" }
 }
 
-pub fn remove_host(path: str, name: str) -> bool needs { std.sys.Fs } fails { ZukoError } {
-    let keep = load_hosts(path)?
-    let before = keep.len()
-    keep.retain { h => h.name != name && h.host_pub_hex != name }
-    if keep.len() < before { save_hosts_all(path, keep)?; return true }
-    false
+priv fn host_matches(h: SavedHost, query: str, q_low: str, q_hex: bool) -> bool {
+    h.name == query || h.host_pub_hex == q_low || (q_hex && h.host_pub_hex.starts_with(q_low))
+}
+
+pub fn remove_host(path: str, query: str) -> Vec<SavedHost> needs { std.sys.Fs } fails { ZukoError } {
+    let q = query.trim()
+    if q.is_empty() { return [] }
+    let q_low = std.text.ascii_lower_str(q)
+    let q_hex = is_hex_prefix(q)
+    let all = load_hosts(path)?
+    let matched: Vec<SavedHost> = []
+    let keep: Vec<SavedHost> = []
+    for h in all {
+        if host_matches(h, q, q_low, q_hex) { matched.push(h.clone()) } else { keep.push(h.clone()) }
+    }
+    if matched.len() > 1u64 {
+        let hints: Vec<str> = []
+        for m in matched { hints.push("${m.name} (${m.host_pub_hex[0u64..8u64]})") }
+        fail ZukoError.Store { msg: "ambiguous host '$q' matches ${std.text.join(hints, ", ")}; pass exact name or longer key prefix" }
+    }
+    if !matched.is_empty() { save_hosts_all(path, keep)? }
+    matched
 }
 
 pub fn load_devices(path: str) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { ZukoError } {
@@ -127,40 +214,119 @@ pub fn load_devices(path: str) -> Vec<DeviceRecord> needs { std.sys.Fs } fails {
     for line in read_text_or_empty(path)?.lines() {
         let f = std.text.split_whitespace(line)
         if f.len() < 2u64 || f[0].len() != 64u64 { continue }
-        out.push(DeviceRecord { pub_hex: f[0].clone(), name: f[1].clone(), added_secs: if f.len() >= 3u64 { parse_u64_or(f[2], 0u64) } else { 0u64 } })
+        let added = if f.len() >= 3u64 { parse_u64_or(f[2], 0u64) } else { 0u64 }
+        let plat = if f.len() >= 4u64 && f[3] != "-" { f[3].clone() } else { "" }
+        let seen = if f.len() >= 5u64 { parse_u64_or(f[4], added) } else { added }
+        out.push(DeviceRecord {
+            pub_hex: std.text.ascii_lower_str(f[0]),
+            name: f[1].clone(),
+            added_secs: added,
+            platform: plat,
+            last_seen_secs: seen,
+        })
     }
     out
 }
 
 pub fn save_devices_all(path: str, devs: Vec<DeviceRecord>) needs { std.sys.Fs } fails { ZukoError } {
     let b = std.text.Builder.new()
-    for d in devs { b.push_str("${d.pub_hex}\t${d.name}\t${d.added_secs}\n") }
+    for d in devs {
+        let plat = if d.platform.trim().is_empty() { "-" } else { sanitize_name(d.platform, "-") }
+        b.push_str("${d.pub_hex}\t${d.name}\t${d.added_secs}\t${plat}\t${d.last_seen_secs}\n")
+    }
     write_text(path, b.finish())?
 }
 
-pub fn authorize_device(path: str, name: str, pub_hex: str) needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
-    let key = std.text.ascii_lower_str(pub_hex)
+priv fn device_name_taken(devs: Vec<DeviceRecord>, candidate: str, ignore_key: str) -> bool {
+    for d in devs {
+        if d.pub_hex != ignore_key && d.name == candidate { return true }
+    }
+    false
+}
+
+pub fn authorize_device(path: str, enroll: DeviceEnroll) -> DeviceRecord
+    needs { std.sys.Clock, std.sys.Fs } fails { ZukoError } {
+    let key = std.text.ascii_lower_str(enroll.pub_hex)
     if key.len() != 64u64 { fail ZukoError.Store { msg: "invalid device pubkey hex" } }
-    let next = load_devices(path)?
-    next.retain { d => std.text.ascii_lower_str(d.pub_hex) != key }
-    next.push(DeviceRecord { pub_hex: key, name: sanitize_name(name, "device"), added_secs: store_now_secs() })
+    let now = store_now_secs()
+    let existing = load_devices(path)?
+    let prev_added: u64 = 0u64
+    let prev_plat = ""
+    let next: Vec<DeviceRecord> = []
+    for d in existing {
+        if d.pub_hex == key {
+            if d.added_secs > 0u64 { prev_added = d.added_secs }
+            if !d.platform.is_empty() { prev_plat = d.platform.clone() }
+        } else {
+            next.push(d.clone())
+        }
+    }
+    let base = sanitize_name(enroll.name, "device")
+    let unique_name = if !device_name_taken(next, base, key) {
+        base.clone()
+    } else {
+        let c4 = "${base}-${key[0u64..4u64]}"
+        if !device_name_taken(next, c4, key) { c4 } else { "${base}-${key[0u64..8u64]}" }
+    }
+    let clean_plat = if !enroll.platform.trim().is_empty() { sanitize_name(enroll.platform, "") } else { prev_plat }
+    let rec = DeviceRecord {
+        pub_hex: key,
+        name: unique_name,
+        added_secs: if prev_added > 0u64 { prev_added } else { now },
+        platform: clean_plat,
+        last_seen_secs: now,
+    }
+    next.push(rec.clone())
     save_devices_all(path, next)?
+    rec
+}
+
+pub fn touch_device_seen(path: str, pub_hex: str, now_s: u64) needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(pub_hex)
+    if key.len() != 64u64 || now_s == 0u64 { return }
+    let .Ok(devs) = try load_devices(path) else { return }
+    let changed = false
+    for i in 0u64..devs.len() {
+        if devs[i].pub_hex == key {
+            if devs[i].last_seen_secs == 0u64 || now_s >= devs[i].last_seen_secs + 60u64 {
+                devs[i].last_seen_secs = now_s
+                changed = true
+            }
+            break
+        }
+    }
+    if changed { match try save_devices_all(path, devs) { .Ok(()) => (), .Err(_) => () } }
 }
 
 pub fn is_device_authorized(path: str, pub_hex: str) -> bool needs { std.sys.Fs } {
     let devs = match try load_devices(path) { .Ok(v) => v, .Err(_) => return false }
     let key = std.text.ascii_lower_str(pub_hex)
-    for d in devs { if std.text.ascii_lower_str(d.pub_hex) == key { return true } }
+    for d in devs { if d.pub_hex == key { return true } }
     false
 }
 
-pub fn remove_device(path: str, name_or_pub: str) -> bool needs { std.sys.Fs } fails { ZukoError } {
-    let next = load_devices(path)?
-    let before = next.len()
-    let target = std.text.ascii_lower_str(name_or_pub)
-    next.retain { d => d.name != name_or_pub && std.text.ascii_lower_str(d.pub_hex) != target }
-    if next.len() < before { save_devices_all(path, next)?; return true }
-    false
+priv fn device_matches(d: DeviceRecord, query: str, q_low: str, q_hex: bool) -> bool {
+    d.name == query || d.pub_hex == q_low || (q_hex && d.pub_hex.starts_with(q_low))
+}
+
+pub fn remove_device(path: str, query: str) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { ZukoError } {
+    let q = query.trim()
+    if q.is_empty() { return [] }
+    let q_low = std.text.ascii_lower_str(q)
+    let q_hex = is_hex_prefix(q)
+    let all = load_devices(path)?
+    let matched: Vec<DeviceRecord> = []
+    let keep: Vec<DeviceRecord> = []
+    for d in all {
+        if device_matches(d, q, q_low, q_hex) { matched.push(d.clone()) } else { keep.push(d.clone()) }
+    }
+    if matched.len() > 1u64 {
+        let hints: Vec<str> = []
+        for m in matched { hints.push("${m.name} (${m.pub_hex[0u64..8u64]})") }
+        fail ZukoError.Store { msg: "ambiguous device '$q' matches ${std.text.join(hints, ", ")}; pass a key prefix" }
+    }
+    if !matched.is_empty() { save_devices_all(path, keep)? }
+    matched
 }
 
 pub fn write_control(path: str, info: ControlInfo) needs { std.sys.Fs } fails { ZukoError } { write_text(path, "${info.port}\t${info.token_hex}\n")? }

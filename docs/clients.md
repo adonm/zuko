@@ -23,14 +23,15 @@ The same binary is the client: `zuko pair`, `connect`, `capture`, and `send` dia
 | `zuko <name>` | Shorthand for `zuko connect <name>` |
 | `zuko <22-char-code-or-link>` | Shorthand for `zuko pair <input>` |
 | `zuko claim <code\|link> [opts]` | Alias for `pair` (`--label` is rewritten to `--as`) |
-| `zuko pair <input> [-a\|--as NAME] [--label NAME] [--url RELAY] [--no-connect]` | Pair using a 22-char code or URL containing the token; saves the host (`--as` name wins, then host label, then assigned name, then key prefix); connects unless `--no-connect` |
+| `zuko pair <input> [-a\|--as NAME] [--device-name NAME] [--url RELAY] [--no-connect]` | Pair using a 22-char code or URL; saves the long-lived pair by default (`--as` names the saved host locally, `--device-name` names this client on the host); connects unless `--no-connect` |
 | `zuko connect <name>` | Attach to a saved host (also accepts a 22-char code to pair, or a 64-hex host pubkey for an ad-hoc connection) |
 | `zuko host [opts]` | Run the host daemon — see [Host daemon](host.md) |
 | `zuko share [--url BASE] [--count N]` | Mint 1..8 single-use codes from the running local host, print link + code + QR (see [host.md](host.md)) |
 | `zuko capture <name> [-n\|--lines N]` | Print plain text from the host's VT mirror (default 40 lines); auto-spawns a detached 120×30 session for that device token if none exists |
 | `zuko send <name> <text...> [-e\|--enter] [--raw]` | Send text into the active remote PTY; args are joined with spaces; `--enter` appends CR; sanitized unless `--raw`; auto-spawns if needed |
-| `zuko ls [--saved-only]` | List saved hosts; without `--saved-only` also list authorized devices and local running-host status |
-| `zuko rm <name>` | Remove a saved host and/or authorized device matching name or pubkey |
+| `zuko pairs [ls\|rm\|clear] [target] [--hosts\|--devices] [--json] [--yes]` | List, revoke/remove (by name or key prefix, disconnecting live sessions immediately), or clear long-lived pairs |
+| `zuko ls [--saved-only\|--hosts\|--devices] [--json]` | Alias for `zuko pairs ls` (lists saved hosts, authorized devices with timestamps & `[online]` status, and local host status) |
+| `zuko rm <name-or-key> [--hosts\|--devices]` | Alias for `zuko pairs rm` (supports name, full key, or unambiguous >=6-char hex prefix; disconnects live host sessions) |
 | `zuko reset -y\|--yes` | Rotate `identity.key` and clear `hosts` and `devices` (`-y` required) |
 | `zuko doctor [--json]` | Diagnostics and desktop tool checks (see [host.md](host.md)) |
 | `zuko service install\|uninstall\|status` | Manage the `systemd --user` unit |

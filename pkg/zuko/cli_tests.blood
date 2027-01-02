@@ -136,3 +136,38 @@ test "completions generate non-empty scripts for every shell" {
     let fish = cli.complete(cli.describe<Cli>("zuko"), cli.Shell.Fish)
     assert bash.len() > 0u64 && bash.contains("zuko") && zsh.len() > 0u64 && fish.len() > 0u64
 }
+
+test "parses pairs command, device-name flag, and ls/rm scope flags" {
+    assert mc_is_subcommand("pairs")
+    match ct_parse(["pairs"])? {
+        Cli.Pairs { action, target, hosts_only, devices_only, json, yes } =>
+            assert action == "ls" && target == "" && !hosts_only && !devices_only && !json && !yes,
+        _ => assert false,
+    }
+    match ct_parse(["pairs", "ls", "--devices", "--json"])? {
+        Cli.Pairs { action, devices_only, json, .. } => assert action == "ls" && devices_only && json,
+        _ => assert false,
+    }
+    match ct_parse(["pairs", "rm", "deadbeef", "--devices"])? {
+        Cli.Pairs { action, target, devices_only, .. } => assert action == "rm" && target == "deadbeef" && devices_only,
+        _ => assert false,
+    }
+    match ct_parse(["pairs", "clear", "--hosts", "--yes"])? {
+        Cli.Pairs { action, hosts_only, yes, .. } => assert action == "clear" && hosts_only && yes,
+        _ => assert false,
+    }
+    match ct_parse(["ls", "--devices", "--json"])? {
+        Cli.Ls { devices_only, json, .. } => assert devices_only && json,
+        _ => assert false,
+    }
+    match ct_parse(["rm", "3a4cfdd7", "--devices"])? {
+        Cli.Rm { name, devices_only, hosts_only } => assert name == "3a4cfdd7" && devices_only && !hosts_only,
+        _ => assert false,
+    }
+    let tok = "0123456789012345678901"
+    match ct_parse(["pair", tok.clone(), "--as", "tv", "--device-name", "my-laptop", "--no-connect"])? {
+        Cli.Pair { input, as_name, device_name, no_connect, .. } =>
+            assert input == tok && as_name == "tv" && device_name == "my-laptop" && no_connect,
+        _ => assert false,
+    }
+}

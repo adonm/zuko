@@ -23,7 +23,7 @@ priv struct HostCfg {
 
 priv linear struct Channel {
     conn_id: p2p_core.ConnId, ep_kind: u8, stream_id: u16, kind: u8, viewer_id: u64,
-    token_hex: str, tx_queue: Vec<Vec<u8>>, pending_wire: Vec<u8>,
+    device_pub_hex: str, token_hex: str, tx_queue: Vec<Vec<u8>>, pending_wire: Vec<u8>,
     close_after_tx: bool, dead: bool, crypto: SessionCrypto, desk: Option<DesktopSession>,
 }
 
@@ -41,9 +41,79 @@ priv fn close_channel(move ch: Channel) needs { std.sys.Process, GamepadSys } {
     if move desk is .Some(ds) { close_desktop_session(move ds) }
 }
 
-priv fn push_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, stream_id: u16, kind: u8, mut gate: Gate, crypto: SessionCrypto) {
+priv fn push_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, stream_id: u16, kind: u8, device_pub_hex: str, mut gate: Gate, crypto: SessionCrypto) {
     let vid = gate.next_viewer_id; gate.next_viewer_id += 1u64
-    channels.push(Channel { conn_id, ep_kind, stream_id, kind, viewer_id: vid, token_hex: "", tx_queue: [], pending_wire: [], close_after_tx: false, dead: false, crypto, desk: .None })
+    channels.push(Channel {
+        conn_id, ep_kind, stream_id, kind, viewer_id: vid,
+        device_pub_hex: device_pub_hex.clone(), token_hex: "",
+        tx_queue: [], pending_wire: [], close_after_tx: false, dead: false, crypto, desk: .None,
+    })
+}
+
+priv fn set_conn_dev(mut map: Vec<(p2p_core.ConnId, str)>, cid: p2p_core.ConnId, dev_hex: str) {
+    for i in 0u64..map.len() {
+        if map[i].0 == cid { map[i].1 = dev_hex.clone(); return }
+    }
+    map.push((cid, dev_hex.clone()))
+}
+
+priv fn lookup_conn_dev(map: Vec<(p2p_core.ConnId, str)>, cid: p2p_core.ConnId) -> str {
+    for i in 0u64..map.len() {
+        if map[i].0 == cid { return map[i].1.clone() }
+    }
+    ""
+}
+
+priv fn remove_conn_dev(mut map: Vec<(p2p_core.ConnId, str)>, cid: p2p_core.ConnId) {
+    for i in 0u64..map.len() {
+        if map[i].0 == cid { let _ = map.try_remove(i); return }
+    }
+}
+
+priv fn format_active_devices(channels: Vec<Channel>) -> str {
+    let keys: Vec<str> = []
+    let counts: Vec<u64> = []
+    for ch in channels {
+        if ch.dead || ch.device_pub_hex.is_empty() { continue }
+        let found = for i in 0u64..keys.len() {
+            if keys[i] == ch.device_pub_hex { counts[i] += 1u64; break true }
+        } else { false }
+        if !found { keys.push(ch.device_pub_hex.clone()); counts.push(1u64) }
+    }
+    let b = std.text.Builder.new()
+    b.push_str("OK\n")
+    for i in 0u64..keys.len() { b.push_str("${keys[i]}\t${counts[i]}\n") }
+    b.finish()
+}
+
+priv fn kick_revoked_channels(
+    mut channels: Vec<Channel>, mut pre_auth: Vec<PreAuth>,
+    mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoint.Endpoint,
+    target_hex: str, now_ms: u64,
+) -> u64 needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Dns } {
+    let all = target_hex == "all"
+    let kicked: u64 = 0u64
+    for i in 0u64..channels.len() {
+        if channels[i].dead { continue }
+        if !all && channels[i].device_pub_hex != target_hex { continue }
+        channels[i].tx_queue.clear()
+        if channels[i].kind == 0u8 {
+            queue_frame_tx(mut channels[i].tx_queue, Frame.Error { code: 1u8, message: "device revoked" })
+        } else {
+            channels[i].tx_queue.push(encode_desktop_status(1u8, "device revoked"))
+        }
+        if channels[i].ep_kind == 0u8 {
+            flush_channel_tx(mut channels[i], mut ep_main)
+            let _ = p2p_endpoint.me_step(mut ep_main, 20u64)
+            p2p_endpoint.me_close_conn(mut ep_main, channels[i].conn_id)
+        } else {
+            flush_channel_tx(mut channels[i], mut ep_raw)
+            pre_auth.push(PreAuth { conn_id: channels[i].conn_id, mode: 2u8, deadline_ms: now_ms + 300u64 })
+        }
+        channels[i].dead = true
+        kicked += 1u64
+    }
+    kicked
 }
 
 priv fn queue_frame_tx(mut txq: Vec<Vec<u8>>, f: Frame) {
@@ -108,11 +178,11 @@ priv fn find_live_viewer(channels: Vec<Channel>, vid: u64) -> Option<u64> {
     .None
 }
 
-priv fn ensure_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, sid: u16, mut gate: Gate) {
+priv fn ensure_channel(mut channels: Vec<Channel>, ep_kind: u8, conn_id: p2p_core.ConnId, sid: u16, device_pub_hex: str, mut gate: Gate) {
     for i in 0u64..channels.len() {
         if !channels[i].dead && channels[i].ep_kind == ep_kind && channels[i].conn_id == conn_id && channels[i].stream_id == sid { return }
     }
-    push_channel(mut channels, ep_kind, conn_id, sid, 0u8, mut gate, SessionCrypto { key: [0u8; 32], tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0u8 })
+    push_channel(mut channels, ep_kind, conn_id, sid, 0u8, device_pub_hex, mut gate, SessionCrypto { key: [0u8; 32], tx_ctr: 0u64, rx_ctr: 0u64, dir_send: 0u8 })
 }
 
 priv fn bump_fail(mut gate: Gate, now_ms: u64) needs { std.sys.Stdio } {
@@ -126,13 +196,15 @@ priv fn bump_fail(mut gate: Gate, now_ms: u64) needs { std.sys.Stdio } {
 // --- Pairing tokens & pre-auth handshakes on `ep_raw` ---
 
 priv fn handle_pair_frame(mut table: p2p_pair.TokenTable, cfg: HostCfg, frame_bytes: [u8]) -> Option<Vec<u8>>
-    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let .Ok((pid, req)) = try p2p_pair.mp_token_table_claim_and_verify(mut table, frame_bytes, now) else { return .None }
-    let dev_hex = std.enc.hex_str(req.ed25519_pub)
-    if (try authorize_device(cfg.devs_path, req.name, dev_hex)) is .Err(_) { return .None }
+    let dev_hex = std.text.ascii_lower_str(std.enc.hex_str(req.ed25519_pub))
+    let .Ok(rec) = try authorize_device(cfg.devs_path, DeviceEnroll { name: req.name.clone(), pub_hex: dev_hex.clone(), platform: req.platform.clone() }) else { return .None }
+    let plat_label = if rec.platform.is_empty() { "client" } else { rec.platform.clone() }
+    std.sys.Stdio.eprintln("[zuko] paired device '${rec.name}' (${dev_hex[0u64..8u64]}, $plat_label) — saved long-lived")
     let resp = p2p_pair.EnrollResp {
-        server_pub: cfg.host_pub, device_id: dev_hex, assigned_name: sanitize_name(req.name, "client"),
+        server_pub: cfg.host_pub, device_id: dev_hex, assigned_name: rec.name.clone(),
         relay_urls: if cfg.relay.is_empty() { [] } else { [cfg.relay.clone()] }, server_name: cfg.label.clone(), ext: std.slice.to_vec(cfg.raw_pub),
     }
     let .Ok(r64) = try pu_rand64() else { return .None }
@@ -146,7 +218,7 @@ priv fn fail_raw_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pa: PreAuth, reason
     bump_fail(mut gate, now_ms)
 }
 
-priv fn drain_pre_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pre_auth: Vec<PreAuth>, mut channels: Vec<Channel>, mut table: p2p_pair.TokenTable, cfg: HostCfg, mut gate: Gate, now_ms: u64)
+priv fn drain_pre_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pre_auth: Vec<PreAuth>, mut channels: Vec<Channel>, mut table: p2p_pair.TokenTable, cfg: HostCfg, mut gate: Gate, now_ms: u64, now_s: u64)
     needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Dns } {
     let i: u64 = 0u64
     while i < pre_auth.len() {
@@ -173,8 +245,9 @@ priv fn drain_pre_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pre_auth: Vec<PreA
                         fail_raw_auth(mut ep_raw, mut pre_auth[i], "invalid handshake", mut gate, now_ms); i += 1u64; continue
                     }
                     let pk = parsed.channel_kind
+                    let dev_hex = std.text.ascii_lower_str(std.enc.hex_str(parsed.device_pub))
                     let allowed = if pk == AUTH_KIND_DESKTOP { !cfg.opts.no_desktop } else { pk == AUTH_KIND_TERM }
-                    if !allowed || !is_device_authorized(cfg.devs_path, std.enc.hex_str(parsed.device_pub)) {
+                    if !allowed || !is_device_authorized(cfg.devs_path, dev_hex) {
                         fail_raw_auth(mut ep_raw, mut pre_auth[i], "device not authorized", mut gate, now_ms); i += 1u64; continue
                     }
                     let built = try {
@@ -184,7 +257,8 @@ priv fn drain_pre_auth(mut ep_raw: p2p_endpoint.Endpoint, mut pre_auth: Vec<PreA
                     match built {
                         .Ok((sbytes, sc)) => {
                             if p2p_endpoint.me_send(mut ep_raw, cid, 0u16, sbytes.view_of(), 5_000u64) is .Ok(_) {
-                                push_channel(mut channels, 1u8, cid, 0u16, pk, mut gate, sc); gate.fails = 0u64
+                                push_channel(mut channels, 1u8, cid, 0u16, pk, dev_hex, mut gate, sc); gate.fails = 0u64
+                                touch_device_seen(cfg.devs_path, dev_hex, now_s)
                             }
                             let _ = pre_auth.try_remove(i)
                         },
@@ -549,13 +623,15 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
     let table = p2p_pair.mp_token_table_new(8u64)
     let channels: Vec<Channel> = []; let pre_auth: Vec<PreAuth> = []; let sessions: Vec<PtySession> = []
     let ctrl_conns: Vec<TcpClient> = []; let http_conns: Vec<TcpClient> = []; let pending_pub: Vec<PendingPub> = []
+    let main_conn_devs: Vec<(p2p_core.ConnId, str)> = []
     let gate = Gate { lockout_until_ms: 0u64, fails: 0u64, next_viewer_id: 1u64, pair_seq: 1000u64 }
 
     if !cfg.relay.is_empty() { let _ = p2p_endpoint.me_wait_ready(mut ep_raw, 10_000u64) }
     let first_pair = try mint_queued_pair(mut table, mut pending_pub, "", mut gate)
     retry_pending_pub(mut ep_raw, mut pending_pub)
+    let paired_n = match try load_devices(cfg.devs_path) { .Ok(v) => v.len(), .Err(_) => 0u64 }
 
-    std.sys.Stdio.eprintln("zuko host online (protocol: blood-p2p zuko/1):\n  host key:     $host_pub_hex\n  relay:        ${if cfg.relay.is_empty() { "LAN-only (no relay)" } else { cfg.relay.clone() }}\n${if lan_port != 0u16 { "  LAN HTTP:     listening on 0.0.0.0:$lan_port (PWA static files)" } else { "  LAN HTTP:     disabled (P2P only)" }}")
+    std.sys.Stdio.eprintln("zuko host online (protocol: blood-p2p zuko/1):\n  host key:     $host_pub_hex\n  relay:        ${if cfg.relay.is_empty() { "LAN-only (no relay)" } else { cfg.relay.clone() }}\n  paired:       $paired_n device${if paired_n == 1u64 { "" } else { "s" }} (long-lived; manage with `zuko pairs`)\n${if lan_port != 0u16 { "  LAN HTTP:     listening on 0.0.0.0:$lan_port (PWA static files)" } else { "  LAN HTTP:     disabled (P2P only)" }}")
     match first_pair {
         .Ok((tok, url)) => {
             std.sys.Stdio.eprintln("  pairing code: $tok\n  pair link:    $url\n  CLI connect:  zuko $tok\nRun `zuko share` for more codes, or scan:")
@@ -576,11 +652,23 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
         while p2p_endpoint.me_poll_event(mut ep_main) is .Some(ev) {
             match ev {
                 .IncomingOffer { token: otok, peer_key, protocol } => {
-                    let ok = protocol == ZUKO_PROTO_TERM && now_ms >= gate.lockout_until_ms && is_device_authorized(cfg.devs_path, std.enc.hex_str(peer_key))
-                    let _ = p2p_endpoint.me_authorize_offer(mut ep_main, otok, if ok { .None } else { .Some(p2p_conn.CloseReason.PolicyDenied) })
+                    let dev_hex = std.text.ascii_lower_str(std.enc.hex_str(peer_key))
+                    let ok = protocol == ZUKO_PROTO_TERM && now_ms >= gate.lockout_until_ms && is_device_authorized(cfg.devs_path, dev_hex)
+                    if ok {
+                        if p2p_endpoint.me_authorize_offer(mut ep_main, otok, .None) is .Ok(.Some(c)) {
+                            set_conn_dev(mut main_conn_devs, c.id, dev_hex)
+                            touch_device_seen(cfg.devs_path, dev_hex, now_s)
+                        }
+                    } else {
+                        let _ = p2p_endpoint.me_authorize_offer(mut ep_main, otok, .Some(p2p_conn.CloseReason.PolicyDenied))
+                    }
                 },
-                .StreamOpened { stream } | .FrameReady { stream } => ensure_channel(mut channels, 0u8, stream.conn, stream.id, mut gate),
-                .Closed { conn, .. } => mark_conn_dead(mut channels, 0u8, conn),
+                .StreamOpened { stream } | .FrameReady { stream } =>
+                    ensure_channel(mut channels, 0u8, stream.conn, stream.id, lookup_conn_dev(main_conn_devs, stream.conn), mut gate),
+                .Closed { conn, .. } => {
+                    mark_conn_dead(mut channels, 0u8, conn)
+                    remove_conn_dev(mut main_conn_devs, conn)
+                },
                 _ => (),
             }
         }
@@ -606,7 +694,7 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
             }
         }
 
-        drain_pre_auth(mut ep_raw, mut pre_auth, mut channels, mut table, cfg, mut gate, now_ms)
+        drain_pre_auth(mut ep_raw, mut pre_auth, mut channels, mut table, cfg, mut gate, now_ms, now_s)
         pump_pty_sessions(mut sessions, mut channels, now_s, mut scratch)
 
         let demote: Vec<u64> = []
@@ -644,6 +732,12 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
                             .Ok((tok, url)) => "OK\n${tok}\n${url}\n", .Err(_) => "ERR mint failed\n",
                         }
                     } else if cmd == "status" { "zuko ${ZUKO_VERSION} host=${cfg.host_id} sessions=${sessions.len()} channels=${channels.len()}\n" }
+                    else if cmd == "active" { format_active_devices(channels) }
+                    else if cmd.starts_with("revoke ") {
+                        let target = std.text.ascii_lower_str(cmd[7u64..cmd.len()].trim())
+                        if target.is_empty() { "ERR missing target\n" }
+                        else { "OK\t${kick_revoked_channels(mut channels, mut pre_auth, mut ep_main, mut ep_raw, target, now_ms)}\n" }
+                    }
                     else { "ERR unknown command\n" }
                 }
                 ctrl_conns[tci].tx.push_str(reply); ctrl_conns[tci].rx.clear(); ctrl_conns[tci].close_after_tx = true
@@ -671,11 +765,18 @@ priv fn host_loop_run(mut ep_main: p2p_endpoint.Endpoint, mut ep_raw: p2p_endpoi
         if now_ms - last_maint_ms >= 2_000u64 {
             last_maint_ms = now_ms
             let _ = p2p_pair.mp_token_table_prune(mut table, std.sys.Clock.now())
+            let devs_now = (try load_devices(cfg.devs_path)).ok()
             for mci in 0u64..channels.len() {
                 if channels[mci].dead { continue }
                 let alive = if channels[mci].ep_kind == 0u8 { p2p_endpoint.me_conn_info(ep_main, channels[mci].conn_id) is .Some(_) }
                     else { p2p_endpoint.me_conn_info(ep_raw, channels[mci].conn_id) is .Some(_) }
-                if !alive { channels[mci].dead = true }
+                if !alive { channels[mci].dead = true; continue }
+                if !channels[mci].device_pub_hex.is_empty() && devs_now is .Some(ref_devs) {
+                    let still_ok = for d in ref_devs { if d.pub_hex == channels[mci].device_pub_hex { break true } } else { false }
+                    if !still_ok {
+                        let _ = kick_revoked_channels(mut channels, mut pre_auth, mut ep_main, mut ep_raw, channels[mci].device_pub_hex.clone(), now_ms)
+                    }
+                }
             }
         }
         std.sys.Clock.sleep(std.time.millis(if any_desktop { 1 } else { 2 }))

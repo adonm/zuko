@@ -50,10 +50,11 @@
           <h2 id="saved-hosts-heading">Saved hosts</h2>
           <div id="hosts-list" class="hosts-list"></div>
           <p id="hosts-empty" class="landing-note">No paired hosts yet. Pair with a code below.</p>
+          <p id="device-identity" class="landing-device-id" hidden></p>
         </section>
 
-        <section class="landing-section" aria-labelledby="pair-host-heading">
-          <h2 id="pair-host-heading">Pair a new host</h2>
+        <details id="pair-disclosure" class="landing-pair-details" open>
+          <summary id="pair-host-heading">Pair a new host</summary>
           <form id="pair-inline-form" class="pair-inline-form">
             <div class="field">
               <label for="pair-input">Pairing code or link</label>
@@ -63,11 +64,15 @@
               <label for="pair-name">Host name <span class="optional">(optional)</span></label>
               <input id="pair-name" name="name" type="text" placeholder="e.g. bazzite" autocomplete="off" spellcheck="false">
             </div>
+            <div class="field">
+              <label for="pair-device-name">This device name <span class="optional">(optional)</span></label>
+              <input id="pair-device-name" name="deviceName" type="text" placeholder="auto-detected" autocomplete="off" spellcheck="false">
+            </div>
             <p id="pair-error" class="pair-error" role="alert" hidden></p>
             <button type="submit" id="btn-pair-submit" class="btn btn-accent btn-wide">Pair &amp; Connect</button>
           </form>
-          <p class="landing-help">On the host, run <code>zuko share</code> and scan the QR code or paste the 22-char code.</p>
-        </section>
+          <p class="landing-help">On the host, run <code>zuko share</code> and scan the QR or paste the code. Pairing is long-lived and saved to this browser (revoke anytime on the host with <code>zuko pairs rm</code>).</p>
+        </details>
 
         <details class="landing-advanced">
           <summary>Advanced · TURN relay</summary>

@@ -508,6 +508,22 @@ p, li { text-wrap: pretty; }
 .pair-error { margin: 0; color: var(--err); font-size: 0.85rem; font-weight: 500; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 0.5rem; flex-wrap: wrap; }
 .small-note { color: var(--text-muted); margin: 0.5rem 0; }
+.landing-device-id {
+  margin: 0.15rem 0 0; color: var(--text-muted); font-size: 0.76rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.landing-pair-details {
+  border-block-start: 1px solid var(--border-subtle); padding-block-start: 0.75rem;
+  display: grid; gap: 0.65rem;
+}
+.landing-pair-details > summary {
+  cursor: pointer; list-style: none; font-size: 0.8rem; font-weight: 700;
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.landing-pair-details > summary::-webkit-details-marker { display: none; }
+.landing-pair-details > summary::after { content: '+'; font-size: 1rem; font-weight: 600; }
+.landing-pair-details[open] > summary::after { content: '−'; }
 .landing-advanced { border-block-start: 1px solid var(--border-subtle); padding-block-start: 0.7rem; display: grid; gap: 0.55rem; font-size: 0.85rem; }
 .landing-advanced summary { cursor: pointer; color: var(--text-muted); font-weight: 600; }
 .landing-advanced[open] summary, .landing-advanced .field { margin-block-end: 0.55rem; }

@@ -13,7 +13,7 @@ priv fn eff_relay(r: str) -> str needs { std.sys.Env } {
 }
 
 priv fn client_ep_cfg(seed: [u8; 32], relay: str) -> p2p_endpoint.EndpointConfig { pu_build_ep_cfg(seed, false, relay, relay.is_empty(), false, "", "", "") }
-priv fn adhoc_host(pub_hex: str) -> SavedHost needs { std.sys.Env } { SavedHost { name: "adhoc", host_pub_hex: pub_hex.clone(), relay_url: eff_relay(""), last_used_secs: 0u64 } }
+priv fn adhoc_host(pub_hex: str) -> SavedHost needs { std.sys.Env } { SavedHost { name: "adhoc", host_pub_hex: pub_hex.clone(), relay_url: eff_relay(""), last_used_secs: 0u64, paired_secs: 0u64 } }
 
 priv fn dial_opts(proto: str, timeout_ms: u64, raw_dc: Option<bool>) -> p2p_endpoint.DialOptions {
     let opts = p2p_endpoint.me_dial_options()
@@ -28,13 +28,26 @@ priv fn send_frame_p2p(mut ep: p2p_endpoint.Endpoint, conn_id: p2p_core.ConnId, 
     enc.is_empty() || p2p_endpoint.me_send(mut ep, conn_id, sid, enc.view_of(), 5_000u64) is .Ok(_)
 }
 
+pub struct PairOpts {
+    pub input: str,
+    pub as_name: str,
+    pub device_name: str,
+    pub relay_url: str,
+    pub no_connect: bool,
+}
+
+@derive(Copy, Eq)
+pub enum PairScope { All, Hosts, Devices }
+
 // --- Pairing ---
 
-pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool) -> ()
+pub fn pair_and_connect(opts: PairOpts) -> ()
     needs { std.os.Libc, pty.PtySys, crypto.Crypto, std.sys.Tty, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns } fails { ZukoError } {
-    let tok_str = pu_canonical_pair_token(input)?
-    let relay = eff_relay(relay_url)
+    let tok_str = pu_canonical_pair_token(opts.input)?
+    let relay = eff_relay(opts.relay_url)
     let device_seed = load_or_create_key(identity_path())?
+    let dev_pub = std.crypto.ed25519_public(device_seed)
+    let dev_pub_hex = std.enc.hex_str(dev_pub)
     let ep = p2p_endpoint.me_bind(client_ep_cfg(device_seed, relay)) catch { err => fail ZukoError.Io { msg: "failed to bind p2p endpoint: $err" } }
     defer p2p_endpoint.me_close(move ep, .None, 200u64)
 
@@ -51,9 +64,10 @@ pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool)
         p2p_endpoint.me_dial(mut ep, rec.peer_key, dial_opts(ZUKO_PROTO_PAIR, 15_000u64, .Some(false))) catch { e2 => fail ZukoError.Io { msg: "pair dial failed: $e2" } }
     }
     let st = pu_me(p2p_endpoint.me_open_stream(mut ep, conn.id))?
+    let client_label = if !opts.device_name.trim().is_empty() { opts.device_name.trim().clone() } else { pu_default_client_name() }
     let req = p2p_pair.EnrollReq {
-        ed25519_pub: std.crypto.ed25519_public(device_seed), role: "client",
-        name: sanitize_name(if name.is_empty() { pu_default_client_name() } else { name }, "client"),
+        ed25519_pub: dev_pub, role: "client",
+        name: sanitize_name(client_label, "client"),
         platform: if std.os.macos() { "macos" } else { "linux" },
     }
     let r64 = pu_rand64()?
@@ -63,12 +77,13 @@ pub fn pair_and_connect(input: str, name: str, relay_url: str, no_connect: bool)
     let resp = p2p_pair.mp_token_joiner_finish(mut j, rb.view_of()) catch { e => fail ZukoError.Auth { msg: "pairing verification failed: $e" } }
     p2p_endpoint.me_close_stream(mut ep, conn.id, st.id)
 
-    let host_pub_hex = std.enc.hex_str(resp.server_pub)
-    let raw_name = if !name.trim().is_empty() { name.clone() } else if !resp.server_name.is_empty() { resp.server_name.clone() } else if !resp.assigned_name.is_empty() { resp.assigned_name.clone() } else { host_pub_hex[0u64..8u64].clone() }
-    let h = SavedHost { name: sanitize_name(raw_name, "host"), host_pub_hex, relay_url: relay.clone(), last_used_secs: store_now_secs() }
+    let host_pub_hex = std.text.ascii_lower_str(std.enc.hex_str(resp.server_pub))
+    let raw_name = if !opts.as_name.trim().is_empty() { opts.as_name.clone() } else if !resp.server_name.is_empty() { resp.server_name.clone() } else if !resp.assigned_name.is_empty() { resp.assigned_name.clone() } else { host_pub_hex[0u64..8u64].clone() }
+    let now_s = store_now_secs()
+    let h = SavedHost { name: sanitize_name(raw_name, "host"), host_pub_hex, relay_url: relay.clone(), last_used_secs: now_s, paired_secs: now_s }
     save_host(hosts_path(), h)?
-    std.sys.Stdio.eprintln("[zuko] paired '${h.name}' (host key ${h.host_pub_hex[0u64..8u64].clone()}) — saved to hosts")
-    if !no_connect { connect_saved(h)? }
+    std.sys.Stdio.eprintln("[zuko] paired '${h.name}' (host ${h.host_pub_hex[0u64..8u64]}, device ${dev_pub_hex[0u64..8u64]}) — saved long-lived; reconnect anytime with `zuko ${h.name}`")
+    if !opts.no_connect { connect_saved(h)? }
 }
 
 // --- Stream RPC (`capture`, `send`) ---
@@ -229,14 +244,17 @@ pub fn connect_by_name(name: str) -> ()
     match try lookup_host(hosts_path(), name) {
         .Ok(h) => connect_saved(h)?,
         .Err(e) => {
-            if (try p2p_pair.mp_parse_token(name)) is .Ok(_) { pair_and_connect(name, "", "", false)?; return }
+            if (try p2p_pair.mp_parse_token(name)) is .Ok(_) {
+                pair_and_connect(PairOpts { input: name.clone(), as_name: "", device_name: "", relay_url: "", no_connect: false })?
+                return
+            }
             if name.len() == 64u64 { connect_saved(adhoc_host(name))?; return }
             fail e
         },
     }
 }
 
-// --- Local host control (`share`), listing, revocation, reset ---
+// --- Local host control (`share`), long-lived pair management, revocation, reset ---
 
 pub fn run_share(web_url: str, count: u64) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
     let n = if count == 0u64 { 1u64 } else if count > 8u64 { 8u64 } else { count }
@@ -248,36 +266,159 @@ pub fn run_share(web_url: str, count: u64) -> () needs { std.sys.Stdio, std.sys.
         if lines.len() < 3u64 || lines[0u64].trim() != "OK" { fail ZukoError.Io { msg: "host refused share: ${reply.trim()}" } }
         let token = lines[1u64].trim(); let url = lines[2u64].trim()
         wout("$url\n")
-        std.sys.Stdio.eprintln("\nPairing code: $token\nBrowser:   open URL above or scan QR\nCLI client: zuko $token\nValid ~5 minutes, single use.")
+        std.sys.Stdio.eprintln("\nPairing code: $token\nBrowser:    open URL above or scan QR\nCLI client: zuko $token\nOne-time enrollment code (~5 min). Once paired, the device stays paired long-lived (manage with `zuko pairs`).")
         if qr.QrMatrix.encode(url) is .Some(m) { std.sys.Stdio.eprintln("\n${m.to_terminal()}") }
     }
 }
 
-pub fn run_ls(saved_only: bool) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
-    let hosts = load_hosts(hosts_path())?
-    if hosts.is_empty() { wout("No saved hosts yet. Pair with: zuko <pair-code-or-url>\n") } else {
-        wout("Saved hosts:\n")
-        for h in hosts { wout("  ${h.name}  ${h.host_pub_hex[0u64..8u64].clone()}...  ${h.relay_url}\n") }
-    }
-    if !saved_only {
-        let devs = load_devices(devices_path())?
-        if !devs.is_empty() {
-            wout("\nAuthorized devices on this host:\n")
-            for d in devs { wout("  ${d.name}  ${d.pub_hex[0u64..8u64].clone()}...\n") }
+priv fn fetch_active_devices() -> Vec<(str, u64)> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let out: Vec<(str, u64)> = []
+    let .Ok(txt) = try pu_control_request("active") else { return out }
+    let lines = txt.lines()
+    if lines.is_empty() || lines[0u64].trim() != "OK" { return out }
+    for i in 1u64..lines.len() {
+        let f = std.text.split_whitespace(lines[i])
+        if f.len() >= 2u64 && f[0u64].len() == 64u64 {
+            out.push((std.text.ascii_lower_str(f[0u64]), parse_u64_or(f[1u64], 1u64)))
         }
-        if (try pu_control_request("status")) is .Ok(txt) && !txt.trim().is_empty() { wout("\nLocal host: ${txt.trim()}\n") }
+    }
+    out
+}
+
+priv fn active_channels_for(active: Vec<(str, u64)>, pub_hex: str) -> u64 {
+    for a in active { if a.0 == pub_hex { return a.1 } }
+    0u64
+}
+
+priv fn notify_host_revoke(target: str) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Ok(txt) = try pu_control_request("revoke $target") else { return 0u64 }
+    let f = std.text.split_whitespace(txt)
+    if f.len() >= 2u64 && f[0u64] == "OK" { parse_u64_or(f[1u64], 0u64) } else { 0u64 }
+}
+
+pub fn run_pairs_ls(scope: PairScope, json: bool) -> ()
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
+    let show_hosts = !(scope is .Devices)
+    let show_devs = !(scope is .Hosts)
+    let hosts: Vec<SavedHost> = if show_hosts { load_hosts(hosts_path())? } else { [] }
+    let devs: Vec<DeviceRecord> = if show_devs { load_devices(devices_path())? } else { [] }
+    let active = if show_devs { fetch_active_devices() } else { [] }
+    let host_status = (try pu_control_request("status")).ok() ?? ""
+    let now_s = store_now_secs()
+
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("host_running", !host_status.trim().is_empty())
+        if !host_status.trim().is_empty() { w.field_str("host_status", host_status.trim()) }
+        if show_hosts {
+            w.key("hosts"); w.begin_array()
+            for h in hosts {
+                w.begin_object()
+                w.field_str("name", h.name)
+                w.field_str("pub_hex", h.host_pub_hex)
+                w.field_str("relay_url", h.relay_url)
+                w.field_u64("paired_secs", h.paired_secs)
+                w.field_u64("last_used_secs", h.last_used_secs)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        if show_devs {
+            w.key("devices"); w.begin_array()
+            for d in devs {
+                let chs = active_channels_for(active, d.pub_hex)
+                w.begin_object()
+                w.field_str("name", d.name)
+                w.field_str("pub_hex", d.pub_hex)
+                w.field_str("platform", d.platform)
+                w.field_u64("added_secs", d.added_secs)
+                w.field_u64("last_seen_secs", d.last_seen_secs)
+                w.field_bool("online", chs > 0u64)
+                w.field_u64("channels", chs)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+        wout("${w.finish()}\n")
+        return
+    }
+
+    let printed_any = false
+    if show_hosts {
+        if hosts.is_empty() {
+            wout("Saved hosts (CLI pairs): none  (pair with: zuko <code-or-link>)\n")
+        } else {
+            wout("Saved hosts (CLI pairs):\n")
+            for h in hosts {
+                let p_age = format_relative_age(h.paired_secs, now_s)
+                let u_age = if h.last_used_secs == 0u64 { "never" } else { format_relative_age(h.last_used_secs, now_s) }
+                wout("  ${h.name}  ${h.host_pub_hex[0u64..8u64]}  ${h.relay_url}  paired $p_age · used $u_age\n")
+            }
+        }
+        printed_any = true
+    }
+    if show_devs {
+        if printed_any { wout("\n") }
+        if devs.is_empty() {
+            wout("Authorized devices on this host: none  (pair with: zuko share)\n")
+        } else {
+            wout("Authorized devices on this host:\n")
+            for d in devs {
+                let plat = if d.platform.is_empty() { "-" } else { d.platform.clone() }
+                let p_age = format_relative_age(d.added_secs, now_s)
+                let s_age = if d.last_seen_secs == 0u64 { "never" } else { format_relative_age(d.last_seen_secs, now_s) }
+                let chs = active_channels_for(active, d.pub_hex)
+                let live = if chs > 0u64 { "  [online]" } else { "" }
+                wout("  ${d.name}  ${d.pub_hex[0u64..8u64]}  $plat  paired $p_age · seen $s_age$live\n")
+            }
+        }
+    }
+    if !host_status.trim().is_empty() { wout("\nLocal host: ${host_status.trim()}\n") }
+    if !hosts.is_empty() || !devs.is_empty() { wout("\nRemove a pair: zuko pairs rm <name-or-key>\n") }
+}
+
+pub fn run_pairs_rm(target: str, scope: PairScope) -> ()
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
+    let q = target.trim()
+    if q.is_empty() { fail ZukoError.InvalidArg { msg: "pairs rm requires a name or key prefix (run `zuko pairs` to list)" } }
+    let rem_hosts = if !(scope is .Devices) { remove_host(hosts_path(), q)? } else { [] }
+    let rem_devs = if !(scope is .Hosts) { remove_device(devices_path(), q)? } else { [] }
+    if rem_hosts.is_empty() && rem_devs.is_empty() {
+        fail ZukoError.Store { msg: "no saved host or authorized device matching '$q' (run `zuko pairs`)" }
+    }
+    for h in rem_hosts {
+        wout("Removed saved host '${h.name}' (${h.host_pub_hex[0u64..8u64]})\n")
+    }
+    for d in rem_devs {
+        let kicked = notify_host_revoke(d.pub_hex)
+        let suffix = if kicked > 0u64 { " — disconnected $kicked live session${if kicked == 1u64 { "" } else { "s" }}" } else { "" }
+        wout("Revoked authorized device '${d.name}' (${d.pub_hex[0u64..8u64]})$suffix\n")
     }
 }
 
-pub fn run_rm(name: str) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { ZukoError } {
-    let rh = remove_host(hosts_path(), name)?; let rd = remove_device(devices_path(), name)?
-    if !rh && !rd { fail ZukoError.Store { msg: "no saved host or device named '$name'" } }
-    wout("Removed '$name'\n")
+pub fn run_pairs_clear(scope: PairScope, yes: bool) -> ()
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
+    if !yes { fail ZukoError.InvalidArg { msg: "pass --yes to clear long-lived pairs" } }
+    if !(scope is .Devices) {
+        let n = (load_hosts(hosts_path())?).len()
+        save_hosts_all(hosts_path(), [])?
+        wout("Cleared $n saved host${if n == 1u64 { "" } else { "s" }}\n")
+    }
+    if !(scope is .Hosts) {
+        let n = (load_devices(devices_path())?).len()
+        save_devices_all(devices_path(), [])?
+        let kicked = notify_host_revoke("all")
+        let suffix = if kicked > 0u64 { " — disconnected $kicked live session${if kicked == 1u64 { "" } else { "s" }}" } else { "" }
+        wout("Revoked $n authorized device${if n == 1u64 { "" } else { "s" }}$suffix\n")
+    }
 }
 
-pub fn run_reset() -> () needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Env } fails { ZukoError } {
+pub fn run_reset() -> () needs { std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
     write_text(identity_path(), std.enc.hex_str(pu_rand32()?))?
     save_hosts_all(hosts_path(), [])?
     save_devices_all(devices_path(), [])?
+    let _ = notify_host_revoke("all")
     std.sys.Stdio.eprintln("[zuko] rotated identity key and cleared saved hosts & devices. Restart `zuko host` if running.")
 }

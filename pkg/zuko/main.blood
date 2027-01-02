@@ -6,17 +6,18 @@ namespace zuko
     name: "zuko",
     about: "Private remote terminals and on-demand desktop sharing over Blood P2P",
     version: "zuko 0.13.1",
-    after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko share --count 1",
+    after_help: "Examples:\n  zuko home\n  zuko host --local\n  zuko pair <code-or-url> --as home\n  zuko pairs\n  zuko pairs rm <name-or-key>\n  zuko share --count 1",
 )
 pub enum Cli {
     @cli.Command(root: true, help: "Pick a saved host interactively, or list saved hosts")
     Home,
     @cli.Command(help: "Connect to a saved host by name")
     Connect { @cli.Command(positional: true, help: "Saved host name") name: str },
-    @cli.Command(alias: "claim", help: "Pair with a host using a pairing code or URL")
+    @cli.Command(alias: "claim", help: "Pair with a host using a pairing code or URL (saved long-lived by default)")
     Pair {
         @cli.Command(positional: true, help: "Pairing code or URL") input: str,
         @cli.Command(short: "a", long: "as", alias: "label", help: "Save the host under NAME") as_name: str = "",
+        @cli.Command(long: "device-name", help: "Name this client device on the host (default: hostname)") device_name: str = "",
         @cli.Command(long: "url", help: "Relay URL override") url: str = "",
         @cli.Command(long: "no-connect", help: "Save the host without connecting") no_connect: bool = false,
     },
@@ -55,10 +56,28 @@ pub enum Cli {
         @cli.Command(long: "raw", help: "Send text without sanitizing") raw: bool = false,
         @cli.Command(positional: true, help: "Text to send") texts: Vec<str>,
     },
+    @cli.Command(help: "Manage long-lived paired hosts and authorized devices (ls, rm, clear)")
+    Pairs {
+        @cli.Command(positional: true, help: "Action: ls (default), rm, or clear") action: str = "ls",
+        @cli.Command(positional: true, help: "Host/device name or key prefix (for rm)") target: str = "",
+        @cli.Command(long: "hosts", help: "Only operate on saved hosts (CLI pairs)") hosts_only: bool = false,
+        @cli.Command(long: "devices", help: "Only operate on authorized devices on this host") devices_only: bool = false,
+        @cli.Command(long: "json", help: "Print one JSON object (for ls)") json: bool = false,
+        @cli.Command(short: "y", long: "yes", help: "Confirm destructive clear") yes: bool = false,
+    },
     @cli.Command(help: "List saved hosts and authorized devices")
-    Ls { @cli.Command(long: "saved-only", help: "Only list saved host names") saved_only: bool = false },
-    @cli.Command(help: "Remove a saved host and/or authorized device")
-    Rm { @cli.Command(positional: true, help: "Host or device name") name: str },
+    Ls {
+        @cli.Command(long: "saved-only", help: "Only list saved hosts") saved_only: bool = false,
+        @cli.Command(long: "hosts", help: "Only list saved hosts") hosts_only: bool = false,
+        @cli.Command(long: "devices", help: "Only list authorized devices on this host") devices_only: bool = false,
+        @cli.Command(long: "json", help: "Print one JSON object") json: bool = false,
+    },
+    @cli.Command(help: "Remove a saved host and/or authorized device by name or key prefix")
+    Rm {
+        @cli.Command(positional: true, help: "Host or device name or key prefix") name: str,
+        @cli.Command(long: "hosts", help: "Only remove from saved hosts") hosts_only: bool = false,
+        @cli.Command(long: "devices", help: "Only revoke from authorized devices on this host") devices_only: bool = false,
+    },
     @cli.Command(help: "Rotate host identity and clear saved hosts/devices")
     Reset { @cli.Command(short: "y", long: "yes", help: "Confirm destructive reset") yes: bool = false },
     @cli.Command(help: "Check configuration, identity and desktop tool availability")
@@ -72,7 +91,7 @@ pub enum Cli {
 pub fn mc_is_pair_input(s: str) -> bool { s.contains("://") || s.contains("#") || s.len() == 22u64 }
 
 pub fn mc_is_subcommand(name: str) -> bool {
-    match name { "connect" | "pair" | "claim" | "host" | "share" | "capture" | "send" | "ls" | "rm" | "reset" | "doctor" | "service" | "completions" | "help" => true, _ => false }
+    match name { "connect" | "pair" | "claim" | "pairs" | "host" | "share" | "capture" | "send" | "ls" | "rm" | "reset" | "doctor" | "service" | "completions" | "help" => true, _ => false }
 }
 
 pub fn mc_short_key(s: str) -> str { if s.len() <= 12u64 { s.clone() } else { s[0u64..12u64].clone() } }
@@ -133,7 +152,28 @@ priv fn mc_home() -> ()
         for h in hosts { mc_out("${h.name}\t${mc_short_key(h.host_pub_hex)}\t${h.relay_url}\n")? }
         return
     }
+    if hosts.len() == 1u64 {
+        std.sys.Stdio.eprintln("[zuko] connecting to saved host '${hosts[0u64].name}'...")
+        connect_saved(hosts[0u64])?
+        return
+    }
     if mc_pick_host(hosts) is .Some(name) { connect_by_name(name)? }
+}
+
+priv fn mc_pair_scope(hosts_only: bool, devices_only: bool) -> PairScope {
+    if hosts_only && !devices_only { .Hosts }
+    else if devices_only && !hosts_only { .Devices }
+    else { .All }
+}
+
+priv fn mc_dispatch_pairs(action: str, target: str, scope: PairScope, json: bool, yes: bool) -> ()
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ZukoError } {
+    match action {
+        "ls" | "list" | "" => run_pairs_ls(scope, json)?,
+        "rm" | "remove" | "revoke" | "del" => run_pairs_rm(target, scope)?,
+        "clear" => run_pairs_clear(scope, yes)?,
+        _ => fail ZukoError.InvalidArg { msg: "unknown pairs action '$action' (expected ls, rm or clear)" },
+    }
 }
 
 priv fn mc_dispatch(move c: Cli) -> ()
@@ -141,7 +181,10 @@ priv fn mc_dispatch(move c: Cli) -> ()
     match c {
         Cli.Home => mc_home()?,
         Cli.Connect { name } => connect_by_name(name)?,
-        Cli.Pair { input, as_name, url, no_connect } => pair_and_connect(input, as_name, url, no_connect)?,
+        Cli.Pair { input, as_name, device_name, url, no_connect } =>
+            pair_and_connect(PairOpts { input, as_name, device_name, relay_url: url, no_connect })?,
+        Cli.Pairs { action, target, hosts_only, devices_only, json, yes } =>
+            mc_dispatch_pairs(action, target, mc_pair_scope(hosts_only, devices_only), json, yes)?,
         Cli.Host { local, port, relay, shell, shell_args, cwd, label, desktop_backend, desktop_fps, web_dir, turn_url, turn_user, turn_pass, view_only, no_desktop } =>
             run_host(HostLaunchOptions {
                 local_only: local, port, relay_url: if relay.is_empty() { DEFAULT_RELAY_URL.clone() } else { relay },
@@ -153,8 +196,10 @@ priv fn mc_dispatch(move c: Cli) -> ()
             if texts.is_empty() { fail ZukoError.InvalidArg { msg: "send requires text to send (usage: zuko send <host> [--enter] [--raw] <text...>)" } }
             run_send(name, std.text.join(texts, " "), enter, raw)?
         },
-        Cli.Ls { saved_only } => run_ls(saved_only)?,
-        Cli.Rm { name } => run_rm(name)?,
+        Cli.Ls { saved_only, hosts_only, devices_only, json } =>
+            run_pairs_ls(mc_pair_scope(saved_only || hosts_only, devices_only), json)?,
+        Cli.Rm { name, hosts_only, devices_only } =>
+            run_pairs_rm(name, mc_pair_scope(hosts_only, devices_only))?,
         Cli.Reset { yes } => {
             if !yes { fail ZukoError.InvalidArg { msg: "pass --yes to rotate identity and clear saved hosts/devices" } }
             run_reset()?

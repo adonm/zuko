@@ -14,6 +14,9 @@ export const PROTOCOL_PAIR = 'zuko-pair/1', PROTOCOL_WEB = 'zuko-web/1';
 export { toHex as bytesToHex, fromHex as hexToBytes, textEnc, textDec };
 
 const K_SEED = 'zuko.device_seed.v1', K_HOSTS = 'zuko.hosts.v1', K_LAST = 'zuko.last_host.v1', K_TURN = 'zuko.turn.v1';
+const K_AUTO = 'zuko.auto_connect.v1', K_MODE = 'zuko.last_mode.v1', K_DEV_NAME = 'zuko.device_name.v1';
+const PERSIST_KEYS = [K_SEED, K_HOSTS, K_LAST, K_AUTO, K_MODE, K_DEV_NAME, K_TURN];
+const IDB_NAME = 'zuko-persist-v1', IDB_STORE = 'kv';
 const ZERO_16 = new Uint8Array(16), HEX64 = /^[0-9a-f]{64}$/i;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v | 0));
 const errMsg = (e) => (e && e.message) || String(e);
@@ -23,8 +26,73 @@ const pack = (size, fill) => { const b = new Uint8Array(size); fill(b, new DataV
 
 export const randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n));
 
+let idbPromise = null;
+function openPersistDb() {
+  if (idbPromise) return idbPromise;
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  idbPromise = new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const t = setTimeout(() => done(null), 2000);
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => { clearTimeout(t); done(req.result); };
+      req.onerror = () => { clearTimeout(t); done(null); };
+      req.onblocked = () => { clearTimeout(t); done(null); };
+    } catch { clearTimeout(t); done(null); }
+  });
+  return idbPromise;
+}
+
+function idbWrite(k, v) {
+  openPersistDb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const st = tx.objectStore(IDB_STORE);
+      if (v == null) st.delete(k); else st.put(String(v), k);
+    } catch {}
+  }).catch(() => {});
+}
+
+export async function initPersistentStorage() {
+  try { navigator?.storage?.persist?.().catch(() => {}); } catch {}
+  const db = await openPersistDb();
+  if (!db) return false;
+  const fromIdb = await new Promise((resolve) => {
+    const out = new Map();
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const st = tx.objectStore(IDB_STORE);
+      let left = PERSIST_KEYS.length;
+      for (const k of PERSIST_KEYS) {
+        const r = st.get(k);
+        r.onsuccess = () => { if (r.result != null) out.set(k, String(r.result)); if (--left === 0) resolve(out); };
+        r.onerror = () => { if (--left === 0) resolve(out); };
+      }
+    } catch { resolve(out); }
+  });
+  for (const k of PERSIST_KEYS) {
+    const lsVal = lsGet(k);
+    const idbVal = fromIdb.has(k) ? fromIdb.get(k) : null;
+    if (lsVal == null && idbVal != null) {
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem(k, idbVal); } catch {}
+    } else if (lsVal != null && idbVal !== lsVal) {
+      idbWrite(k, lsVal);
+    }
+  }
+  return true;
+}
+
 const lsGet = (k) => { try { return typeof localStorage !== 'undefined' ? localStorage.getItem(k) : null; } catch { return null; } };
-const lsSet = (k, v) => { try { if (typeof localStorage !== 'undefined') v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+const lsSet = (k, v) => {
+  try { if (typeof localStorage !== 'undefined') v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {}
+  if (PERSIST_KEYS.includes(k)) idbWrite(k, v);
+};
 const readJson = (k, fb) => { try { const r = lsGet(k); const v = r ? JSON.parse(r) : null; return v == null ? fb : v; } catch { return fb; } };
 const writeJson = (k, v) => lsSet(k, JSON.stringify(v));
 const queryParam = (n) => { try { return typeof location !== 'undefined' ? new URLSearchParams(location.search).get(n) || '' : ''; } catch { return ''; } };
@@ -39,10 +107,33 @@ export function getOrCreateDeviceSeed() {
   return seed;
 }
 
-export function defaultDeviceLabel() {
-  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-  return /iPhone|iPad|iPod/i.test(ua) ? 'ios-pwa' : /Android/i.test(ua) ? 'android-pwa' : 'web-pwa';
+export async function getDevicePubHex() {
+  const id = await identityFromSeed(getOrCreateDeviceSeed());
+  return toHex(id.publicKey).toLowerCase();
 }
+
+export function defaultDeviceLabel(uaInput) {
+  const ua = typeof uaInput === 'string' ? uaInput : ((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+  const os = /iPhone|iPad|iPod/i.test(ua) ? 'ios'
+    : /Android/i.test(ua) ? 'android'
+    : /Mac OS X|Macintosh/i.test(ua) ? 'macos'
+    : /Windows/i.test(ua) ? 'windows'
+    : /Linux|CrOS/i.test(ua) ? 'linux' : '';
+  const br = /Edg\//i.test(ua) ? 'edge'
+    : /Firefox\//i.test(ua) ? 'firefox'
+    : /Chrome\/|CriOS\//i.test(ua) ? 'chrome'
+    : /Safari\//i.test(ua) ? 'safari' : '';
+  if (br && os) return `${br}-${os}`;
+  if (os) return `${os}-pwa`;
+  return 'web-pwa';
+}
+
+export const getDeviceName = () => sanitizeLabel(lsGet(K_DEV_NAME), 48) || defaultDeviceLabel();
+export const setDeviceName = (name) => lsSet(K_DEV_NAME, sanitizeLabel(name, 48) || null);
+export const getAutoConnect = () => lsGet(K_AUTO) !== '0';
+export const setAutoConnect = (on) => lsSet(K_AUTO, on ? '1' : '0');
+export const getLastMode = () => (lsGet(K_MODE) === 'desktop' ? 'desktop' : 'term');
+export const setLastMode = (mode) => lsSet(K_MODE, mode === 'desktop' ? 'desktop' : 'term');
 
 export const sanitizeLabel = (v, maxLen = 64) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
 export const sanitizeHostName = (v) => sanitizeLabel(v, 48);
@@ -87,6 +178,7 @@ const normalizeHost = (h) => ({
   relayUrl: typeof h.relayUrl === 'string' && h.relayUrl ? h.relayUrl : DEFAULT_RELAY_URL,
   resumeTokenHex: /^[0-9a-f]{32}$/i.test(String(h.resumeTokenHex || '')) ? String(h.resumeTokenHex).toLowerCase() : toHex(randomBytes(16)),
   lastUsed: Number(h.lastUsed) || 0,
+  pairedAt: Number(h.pairedAt) || Number(h.lastUsed) || 0,
 });
 
 function editHosts(fn) {
@@ -115,8 +207,21 @@ export function saveHost(input) {
   return editHosts((hosts) => {
     let name = sanitizeHostName(input.name) || hostPubHex.slice(0, 8);
     if (isValidHost(hosts[name]) && String(hosts[name].hostPubHex).toLowerCase() !== hostPubHex) name = `${name.slice(0, 40)}-${hostPubHex.slice(0, 4)}`;
-    for (const [k, v] of Object.entries(hosts)) if (k !== name && v && String(v.hostPubHex || '').toLowerCase() === hostPubHex) delete hosts[k];
-    return (hosts[name] = normalizeHost({ name, hostPubHex, rawPeerKeyHex, relayUrl: input.relayUrl || getRelayUrl(), resumeTokenHex: input.resumeTokenHex, lastUsed: input.lastUsed || Date.now() }));
+    let prevPairedAt = 0;
+    for (const [k, v] of Object.entries(hosts)) {
+      if (v && String(v.hostPubHex || '').toLowerCase() === hostPubHex) {
+        prevPairedAt = prevPairedAt || Number(v.pairedAt) || Number(v.lastUsed) || 0;
+        if (k !== name) delete hosts[k];
+      }
+    }
+    const now = Date.now();
+    return (hosts[name] = normalizeHost({
+      name, hostPubHex, rawPeerKeyHex,
+      relayUrl: input.relayUrl || getRelayUrl(),
+      resumeTokenHex: input.resumeTokenHex,
+      lastUsed: input.lastUsed || now,
+      pairedAt: Number(input.pairedAt) || prevPairedAt || now,
+    }));
   });
 }
 
@@ -124,6 +229,7 @@ export const touchHost = (name) => editHosts((hosts) => (hosts[name] ? ((hosts[n
 export function removeHost(name) {
   editHosts((hosts) => { delete hosts[name]; });
   if (getLastHostName() === name) setLastHostName('');
+  if (listSavedHosts().length === 0) setAutoConnect(false);
 }
 
 // ---- Terminal & desktop codecs ----
@@ -255,7 +361,7 @@ export async function pairWithInput(input, opts = {}) {
     const rawPeerKeyHex = String(found.peerKeyHex || toHex(found.peerKey)).toLowerCase();
     report('Connecting to host…');
     pairConn = await pairEp.connect(found.peerKey || rawPeerKeyHex, { protocol: PROTOCOL_PAIR, timeoutMs: 15000 });
-    const req = { ed25519Pub: identity.publicKey, role: 'client', name: sanitizeLabel(opts.deviceLabel) || defaultDeviceLabel(), platform: 'web' };
+    const req = { ed25519Pub: identity.publicKey, role: 'client', name: sanitizeLabel(opts.deviceLabel) || getDeviceName(), platform: 'web' };
     const { joiner, request } = await TokenPairJoiner.start({ token: keys, joinerKey: deviceSeed, req });
     report('Pairing with host…');
     await pairConn.send(request);
@@ -269,8 +375,10 @@ export async function pairWithInput(input, opts = {}) {
       hostPubHex, rawPeerKeyHex, relayUrl,
       resumeTokenHex: existing ? existing.resumeTokenHex : toHex(randomBytes(16)),
       lastUsed: Date.now(),
+      pairedAt: existing?.pairedAt || Date.now(),
     });
     setLastHostName(host.name);
+    setAutoConnect(true);
     report('Paired.');
     return host;
   } finally {

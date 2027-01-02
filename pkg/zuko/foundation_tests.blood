@@ -27,17 +27,17 @@ test "store keys, hosts, devices and control round-trip" {
 
         let hp = std.path.join(base, "hosts")
         let hx = std.enc.hex_str(k1)
-        save_host(hp, SavedHost { name: "home", host_pub_hex: hx.clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64 })?
+        save_host(hp, SavedHost { name: "home", host_pub_hex: hx.clone(), relay_url: DEFAULT_RELAY_URL.clone(), last_used_secs: 0u64, paired_secs: 0u64 })?
         let got = lookup_host(hp, "home")?
         assert got.host_pub_hex == hx
         touch_host(hp, "home")?
-        assert remove_host(hp, "home")?
+        assert !(remove_host(hp, "home")?).is_empty()
         assert (load_hosts(hp)?).len() == 0u64
 
         let dp = std.path.join(base, "devices")
-        authorize_device(dp, "laptop", hx)?
+        let _ = authorize_device(dp, DeviceEnroll { name: "laptop", pub_hex: hx.clone(), platform: "linux" })?
         assert is_device_authorized(dp, hx)
-        assert remove_device(dp, "laptop")?
+        assert !(remove_device(dp, "laptop")?).is_empty()
         assert !is_device_authorized(dp, hx)
 
         let cp = std.path.join(base, "control")
@@ -46,5 +46,63 @@ test "store keys, hosts, devices and control round-trip" {
         assert ci is .Some(ControlInfo { port: 12345u16, .. })
         remove_control(cp)
         assert read_control(cp) is .None
+    }
+}
+
+test "long-lived pairs store: legacy format, unique names, prefix removal and ambiguity" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let dp = std.path.join(base, "devices")
+        let hp = std.path.join(base, "hosts")
+
+        // Legacy 3-column devices file loads cleanly
+        let k1 = "1111111122222222333333334444444455555555666666667777777788888888"
+        let k2 = "11111111aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff00000000"
+        let k3 = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+        write_text(dp, "${k1}\tweb-pwa\t1700000000\n")?
+        let loaded = load_devices(dp)?
+        assert loaded.len() == 1u64 && loaded[0u64].name == "web-pwa" && loaded[0u64].added_secs == 1700000000u64 && loaded[0u64].platform == ""
+
+        // Re-pairing same key preserves original added_secs and updates platform
+        let r1 = authorize_device(dp, DeviceEnroll { name: "chrome-linux", pub_hex: k1.clone(), platform: "web" })?
+        assert r1.added_secs == 1700000000u64 && r1.platform == "web" && r1.name == "chrome-linux"
+
+        // Second device with same requested name gets disambiguated suffix instead of colliding
+        let r2 = authorize_device(dp, DeviceEnroll { name: "chrome-linux", pub_hex: k2.clone(), platform: "web" })?
+        assert r2.name == "chrome-linux-1111"
+
+        // Third device with unique prefix
+        let r3 = authorize_device(dp, DeviceEnroll { name: "thinkpad", pub_hex: k3.clone(), platform: "linux" })?
+        assert r3.name == "thinkpad" && r3.platform == "linux"
+        touch_device_seen(dp, k3, r3.last_seen_secs + 120u64)
+        let after_touch = load_devices(dp)?
+        let found_seen = for d in after_touch { if d.pub_hex == k3 && d.last_seen_secs >= r3.last_seen_secs + 120u64 { break true } } else { false }
+        assert found_seen
+
+        // Ambiguous prefix (matches both k1 and k2) must fail instead of silently deleting both
+        assert (try remove_device(dp, "11111111")) is .Err(_)
+        assert (load_devices(dp)?).len() == 3u64
+
+        // Unambiguous 8-char prefix removes exactly one device
+        let rem = remove_device(dp, "deadbeef")?
+        assert rem.len() == 1u64 && rem[0u64].pub_hex == k3
+        assert !is_device_authorized(dp, k3) && is_device_authorized(dp, k1) && is_device_authorized(dp, k2)
+
+        // Legacy 4-column hosts file loads cleanly and supports prefix removal
+        write_text(hp, "home\t${k3}\twss://p2p.anoma.ly/ws\t1700000100\n")?
+        let hs = load_hosts(hp)?
+        assert hs.len() == 1u64 && hs[0u64].paired_secs == 1700000100u64
+        let rem_h = remove_host(hp, "deadbeef")?
+        assert rem_h.len() == 1u64 && rem_h[0u64].name == "home"
+        assert (load_hosts(hp)?).is_empty()
+
+        assert is_hex_prefix("deadbeef") && !is_hex_prefix("abc") && !is_hex_prefix("not-hex!!")
+        assert format_relative_age(0u64, 1000u64) == "unknown"
+        assert format_relative_age(970u64, 1000u64) == "just now"
+        assert format_relative_age(700u64, 1000u64) == "5m ago"
+        assert format_relative_age(1000u64, 1000u64 + 7200u64) == "2h ago"
+        assert format_relative_age(1000u64, 1000u64 + 172800u64) == "2d ago"
     }
 }
