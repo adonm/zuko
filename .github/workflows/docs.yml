@@ -125,6 +125,7 @@ jobs:
           chmod -R a+rX target/book
           test -s target/book/app/index.html
           test -s target/book/app/app.js
+          test -s target/book/app/desktop_input.js
           test -s target/book/app/p2p_client.js
           test -s target/book/app/session_crypto.js
           test -s target/book/app/tiles.js

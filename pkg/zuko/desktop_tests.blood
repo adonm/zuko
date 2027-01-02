@@ -196,3 +196,30 @@ test "desktop test backend session emits info, tiles, inputs and closes cleanly"
         assert f3 == 1u8 && a3 == 15u64
     }
 }
+
+test "desktop geometry parser, coord scaling, and keysym mapping" {
+    let (w, h, x, y) = dt_parse_geom_tok("3840x2160+100+40")
+    assert w == 3840u64 && h == 2160u64 && x == 100u64 && y == 40u64
+    let (w2, h2, x2, y2) = dt_parse_geom_tok("1280x720+0+0")
+    assert w2 == 1280u64 && h2 == 720u64 && x2 == 0u64 && y2 == 0u64
+    assert dt_scale_coord(0u16, 3840u64) == 0u64
+    assert dt_scale_coord(65535u16, 3840u64) == 3839u64
+    assert dt_clamp_scroll(12i16) == 5i16 && dt_clamp_scroll(-9i16) == -5i16 && dt_clamp_scroll(2i16) == 2i16
+
+    let (c_a, s_a, n_a) = dt_key_info(0x0061u32)
+    assert c_a == 30u16 && !s_a && n_a == "a"
+    let (c_A, s_A, n_A) = dt_key_info(0x0041u32)
+    assert c_A == 30u16 && s_A && n_A == "A"
+    let (c_ex, s_ex, n_ex) = dt_key_info(0x0021u32)
+    assert c_ex == 2u16 && s_ex && n_ex == "exclam"
+    let (c_mi, s_mi, n_mi) = dt_key_info(0x002du32)
+    assert c_mi == 12u16 && !s_mi && n_mi == "minus"
+    let (c_sl, s_sl, n_sl) = dt_key_info(0x002fu32)
+    assert c_sl == 53u16 && !s_sl && n_sl == "slash"
+    let (c_qu, s_qu, n_qu) = dt_key_info(0x003fu32)
+    assert c_qu == 53u16 && s_qu && n_qu == "question"
+    let (c_pr, s_pr, n_pr) = dt_key_info(0xff61u32)
+    assert c_pr == 99u16 && !s_pr && n_pr == "Print"
+    let (c_f5, s_f5, n_f5) = dt_key_info(0xffc2u32)
+    assert c_f5 == 63u16 && !s_f5 && n_f5 == "F5"
+}

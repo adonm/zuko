@@ -420,7 +420,7 @@ priv fn poll_tcp_list(mut list: Vec<TcpClient>, is_ctrl: bool) needs { std.sys.N
 priv fn asset_ctype(f: str) -> Option<str> {
     match f {
         "index.html" => .Some("text/html; charset=utf-8"),
-        "app.js" | "sw.js" | "vendor/p2p.js" | "p2p_client.js" | "session_crypto.js" | "tiles.js" | "vt_wasm.js" => .Some("text/javascript; charset=utf-8"),
+        "app.js" | "desktop_input.js" | "sw.js" | "vendor/p2p.js" | "p2p_client.js" | "session_crypto.js" | "tiles.js" | "vt_wasm.js" => .Some("text/javascript; charset=utf-8"),
         "app.css" => .Some("text/css; charset=utf-8"),
         "manifest.json" => .Some("application/manifest+json"),
         "icon.svg" => .Some("image/svg+xml"),

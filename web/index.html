@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <div id="app" class="app-shell" data-view="landing" data-role="none">
+  <div id="app" class="app-shell" data-view="landing" data-role="none" data-zen="false">
     <header class="topbar" role="banner">
       <div class="brand-group">
         <img src="./icon.svg" alt="" class="brand-logo" width="22" height="22" aria-hidden="true">
@@ -61,16 +61,17 @@
             </div>
             <div class="field">
               <label for="pair-name">Host name <span class="optional">(optional)</span></label>
-              <input id="pair-name" name="name" type="text" placeholder="my-desktop" maxlength="48" autocomplete="off" autocapitalize="none" spellcheck="false">
+              <input id="pair-name" name="name" type="text" placeholder="e.g. bazzite" autocomplete="off" spellcheck="false">
             </div>
             <p id="pair-error" class="pair-error" role="alert" hidden></p>
             <button type="submit" id="btn-pair-submit" class="btn btn-accent btn-wide">Pair &amp; Connect</button>
           </form>
-          <p class="landing-help">On your computer run <code>zuko share</code> or <code>zuko host</code>, then paste the link or 22-character code here.</p>
+          <p class="landing-help">On the host, run <code>zuko share</code> and scan the QR code or paste the 22-char code.</p>
         </section>
 
         <details class="landing-advanced">
-          <summary>Advanced: TURN relay</summary>
+          <summary>Advanced · TURN relay</summary>
+          <p class="landing-help">Optional custom TURN server for strict NATs. Saved locally on this device.</p>
           <div class="field"><label for="turn-url">TURN URL</label><input id="turn-url" type="text" placeholder="turn:turn.example.com:3478" autocomplete="off" spellcheck="false"></div>
           <div class="field"><label for="turn-user">Username</label><input id="turn-user" type="text" autocomplete="off" spellcheck="false"></div>
           <div class="field"><label for="turn-pass">Password</label><input id="turn-pass" type="password" autocomplete="off"></div>
@@ -84,22 +85,27 @@
 
     <main id="terminal-stage" class="terminal-stage" aria-label="Remote session">
       <canvas id="term-canvas" class="term-canvas" tabindex="0" aria-label="Terminal screen"></canvas>
-      <div id="desktop-view" class="desktop-view" data-dmode="pad">
+
+      <div id="desktop-view" class="desktop-view" data-dmode="trackpad" data-touch="false" data-gamescope="false" data-gamepad="false">
         <div id="desktop-video-wrap" class="desktop-video-wrap">
           <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="Remote desktop screen"></canvas>
-          <div id="desk-cursor" class="desk-cursor" hidden></div>
-          <div id="desktop-hud" class="desktop-hud"></div>
-        </div>
-        <div id="desktop-controls" class="desktop-controls">
-          <div id="trackpad-panel" class="trackpad-panel">
-            <div id="trackpad-surface" class="trackpad-surface" aria-label="Touch trackpad">
-              <span class="trackpad-hint">Slide to move · Tap left-click · 2-finger tap right-click · 2-finger scroll</span>
-            </div>
-            <div class="trackpad-buttons">
-              <button type="button" id="btn-pad-left" class="pad-click-btn">Left Click</button>
-              <button type="button" id="btn-pad-right" class="pad-click-btn">Right Click</button>
-            </div>
+
+          <div id="desk-cursor" class="desk-cursor" data-dragging="false" hidden aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" focusable="false">
+              <path d="M4.5 2.5L19.5 12.2L12.3 13.8L9.2 20.5L4.5 2.5Z" stroke-width="2" stroke-linejoin="round"/>
+            </svg>
           </div>
+          <div id="desk-ripple" class="desk-ripple" hidden aria-hidden="true"></div>
+
+          <div id="desk-status-chips" class="desk-status-chips">
+            <button type="button" id="btn-zoom-reset" class="desk-chip" hidden aria-label="Reset zoom to fit">1.0× ✕</button>
+            <button type="button" id="btn-drag-chip" class="desk-chip desk-chip-accent" hidden aria-label="Release drag lock">Dragging · tap to drop</button>
+            <button type="button" id="btn-rclick-chip" class="desk-chip desk-chip-accent" hidden aria-label="Cancel right-click mode">Next tap: Right-click ✕</button>
+          </div>
+
+          <div id="desk-hint" class="desk-hint" hidden aria-live="polite"></div>
+          <div id="desktop-hud" class="desktop-hud"></div>
+
           <div id="gamepad-panel" class="gamepad-panel" hidden>
             <div class="dpad-grid" aria-label="Directional pad">
               <button type="button" class="gp-btn gp-dpad gp-up" data-gp-key="ArrowUp" aria-label="Up">&#x25B2;</button>
@@ -111,6 +117,7 @@
               <button type="button" class="gp-pill" data-gp-combo="steam">STEAM</button>
               <button type="button" class="gp-pill" data-gp-combo="qam">&bull;&bull;&bull;</button>
               <button type="button" class="gp-pill" data-gp-key="Tab">TAB</button>
+              <button type="button" class="gp-pill gp-close" data-dact="gamepad-close" aria-label="Hide gamepad">Hide</button>
             </div>
             <div class="abxy-grid" aria-label="Action buttons">
               <button type="button" class="gp-btn gp-y" data-gp-key="Tab" aria-label="Y Search">Y</button>
@@ -119,8 +126,28 @@
               <button type="button" class="gp-btn gp-a" data-gp-key="Enter" aria-label="A Select">A</button>
             </div>
           </div>
+
+          <button type="button" id="btn-desk-restore" class="desk-restore-pill" hidden aria-label="Show desktop controls" title="Show controls">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
+            <span>Controls</span>
+          </button>
+        </div>
+
+        <div id="desk-kbd-strip" class="desk-kbd-strip" role="toolbar" aria-label="Desktop quick keys" hidden>
+          <button type="button" class="kbd-chip" data-dkey="Escape">Esc</button>
+          <button type="button" class="kbd-chip" data-dkey="Tab">Tab</button>
+          <button type="button" class="kbd-chip" data-dmod="ctrl" aria-pressed="false">Ctrl</button>
+          <button type="button" class="kbd-chip" data-dmod="alt" aria-pressed="false">Alt</button>
+          <button type="button" class="kbd-chip" data-dmod="shift" aria-pressed="false">Shift</button>
+          <button type="button" class="kbd-chip" data-dmod="super" aria-pressed="false">Super</button>
+          <button type="button" class="kbd-chip" data-dkey="ArrowLeft" aria-label="Left">&#x2190;</button>
+          <button type="button" class="kbd-chip" data-dkey="ArrowUp" aria-label="Up">&#x2191;</button>
+          <button type="button" class="kbd-chip" data-dkey="ArrowDown" aria-label="Down">&#x2193;</button>
+          <button type="button" class="kbd-chip" data-dkey="ArrowRight" aria-label="Right">&#x2192;</button>
+          <button type="button" class="kbd-chip" data-dact="paste">Paste</button>
         </div>
       </div>
+
       <textarea id="mobile-input" class="mobile-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="Keyboard input"></textarea>
       <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite">
         <span>Read-only viewer — another client owns resize &amp; input.</span>
@@ -149,15 +176,122 @@
       <button type="button" class="key-btn" data-action="kbd">KBD</button>
     </nav>
 
-    <nav class="extra-keys" id="desktop-keys" aria-label="Desktop shortcut controls">
-      <button type="button" class="key-btn" data-dmode="pad" aria-pressed="true">PAD</button>
-      <button type="button" class="key-btn" data-dmode="steam" aria-pressed="false">STEAM</button>
-      <button type="button" class="key-btn" data-dmode="touch" aria-pressed="false">TOUCH</button>
-      <button type="button" class="key-btn" data-desk="esc">ESC</button>
-      <button type="button" class="key-btn" data-desk="super">SUPER</button>
-      <button type="button" class="key-btn" data-desk="refresh">REFRESH</button>
-      <button type="button" class="key-btn" data-action="kbd">KBD</button>
+    <nav class="desk-bar" id="desktop-keys" aria-label="Desktop controls">
+      <button type="button" id="btn-desk-mode" class="desk-btn desk-touch-only" data-dact="toggle-mode" title="Switch between Trackpad and Touch mode" aria-label="Pointer mode: Trackpad">
+        <svg id="icon-mode-trackpad" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 9-6.5 1.5L9.5 20 5 3z"/></svg>
+        <svg id="icon-mode-touch" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true"><path d="M12 11V5a2 2 0 1 0-4 0v9l-1.8-1.8a1.7 1.7 0 0 0-2.4 2.4L8 19a4 4 0 0 0 3 1.5h4a4 4 0 0 0 4-4v-4.5a2 2 0 0 0-4 0"/></svg>
+        <span id="label-desk-mode">Trackpad</span>
+      </button>
+
+      <button type="button" id="btn-desk-rclick" class="desk-btn desk-touch-only" data-dact="rclick" aria-pressed="false" title="Right click" aria-label="Right click">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7"/><path d="M12 10h6"/></svg>
+        <span>R-Click</span>
+      </button>
+
+      <button type="button" id="btn-desk-kbd" class="desk-btn desk-touch-only" data-dact="kbd" aria-pressed="false" title="Toggle on-screen keyboard" aria-label="Keyboard">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>
+        <span>Keyboard</span>
+      </button>
+
+      <button type="button" id="btn-desk-keys" class="desk-btn" popovertarget="desk-keys-pop" aria-haspopup="true" aria-expanded="false" data-has-mods="false" title="Modifier keys and shortcuts" aria-label="Keys and shortcuts">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3z"/></svg>
+        <span>Keys</span>
+      </button>
+
+      <button type="button" id="btn-desk-paste" class="desk-btn desk-fine-only" data-dact="paste" title="Paste clipboard text to remote desktop" aria-label="Paste">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+        <span>Paste</span>
+      </button>
+
+      <div class="desk-zoom-group desk-fine-only" role="group" aria-label="Zoom">
+        <button type="button" class="desk-btn desk-btn-compact" data-dact="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>
+        <button type="button" id="btn-desk-zoom-label" class="desk-btn desk-btn-compact" data-dact="zoom-reset" title="Reset zoom to fit" aria-label="Reset zoom to fit">Fit</button>
+        <button type="button" class="desk-btn desk-btn-compact" data-dact="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+      </div>
+
+      <button type="button" id="btn-desk-gamepad" class="desk-btn desk-gamescope-only" data-dact="gamepad" aria-pressed="false" title="Toggle Steam gamepad overlay" aria-label="Gamepad">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
+        <span>Pad</span>
+      </button>
+
+      <button type="button" id="btn-desk-refresh" class="desk-btn desk-fine-only" data-dact="refresh" title="Force full frame refresh" aria-label="Refresh">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>Refresh</span>
+      </button>
+
+      <button type="button" id="btn-desk-full" class="desk-btn desk-fine-only" data-dact="fullscreen" aria-pressed="false" title="Toggle fullscreen" aria-label="Fullscreen">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        <span>Full</span>
+      </button>
+
+      <button type="button" id="btn-desk-more" class="desk-btn" popovertarget="desk-more-pop" aria-haspopup="true" aria-expanded="false" title="More desktop controls" aria-label="More controls">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+        <span>More</span>
+      </button>
     </nav>
+
+    <div id="desk-keys-pop" class="desk-popover" popover="auto" role="dialog" aria-label="Keys and shortcuts">
+      <div class="pop-section">
+        <div class="pop-title">Sticky modifiers <span class="pop-sub">holds for next key</span></div>
+        <div class="pop-grid pop-grid-4">
+          <button type="button" class="pop-btn" data-dmod="ctrl" aria-pressed="false">Ctrl</button>
+          <button type="button" class="pop-btn" data-dmod="alt" aria-pressed="false">Alt</button>
+          <button type="button" class="pop-btn" data-dmod="shift" aria-pressed="false">Shift</button>
+          <button type="button" class="pop-btn" data-dmod="super" aria-pressed="false">Super</button>
+        </div>
+      </div>
+      <div class="pop-section">
+        <div class="pop-title">Shortcuts</div>
+        <div class="pop-grid pop-grid-3">
+          <button type="button" class="pop-btn" data-dcombo="esc">Esc</button>
+          <button type="button" class="pop-btn" data-dcombo="tab">Tab</button>
+          <button type="button" class="pop-btn" data-dcombo="super">Super</button>
+          <button type="button" class="pop-btn" data-dcombo="alt-tab">Alt+Tab</button>
+          <button type="button" class="pop-btn" data-dcombo="ctrl-c">Ctrl+C</button>
+          <button type="button" class="pop-btn" data-dcombo="ctrl-v">Ctrl+V</button>
+          <button type="button" class="pop-btn" data-dcombo="ctrl-z">Ctrl+Z</button>
+          <button type="button" class="pop-btn" data-dcombo="ctrl-alt-t">Terminal</button>
+          <button type="button" class="pop-btn" data-dcombo="ctrl-alt-del">Ctrl+Alt+Del</button>
+          <button type="button" class="pop-btn" data-dcombo="print">Print</button>
+          <button type="button" class="pop-btn" data-dact="paste">Paste</button>
+          <button type="button" class="pop-btn" data-dact="kbd-open">Keyboard</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="desk-more-pop" class="desk-popover" popover="auto" role="dialog" aria-label="More desktop controls">
+      <div class="pop-section">
+        <div class="pop-title">Mouse &amp; pointer</div>
+        <div class="pop-grid pop-grid-2">
+          <button type="button" id="btn-pop-mode" class="pop-btn" data-dact="toggle-mode">Mode: Trackpad</button>
+          <button type="button" id="btn-pop-drag" class="pop-btn" data-dact="drag-lock" aria-pressed="false">Drag Lock</button>
+          <button type="button" class="pop-btn" data-dact="rclick-now">Right Click</button>
+          <button type="button" class="pop-btn" data-dact="mclick-now">Middle Click</button>
+        </div>
+      </div>
+      <div class="pop-section">
+        <div class="pop-title">View</div>
+        <div class="pop-grid pop-grid-3">
+          <button type="button" class="pop-btn" data-dact="zoom-out">Zoom &minus;</button>
+          <button type="button" id="btn-pop-zoom" class="pop-btn" data-dact="zoom-reset">Fit (100%)</button>
+          <button type="button" class="pop-btn" data-dact="zoom-in">Zoom +</button>
+        </div>
+        <div class="pop-grid pop-grid-2">
+          <button type="button" id="btn-pop-gamepad" class="pop-btn" data-dact="gamepad" aria-pressed="false">Gamepad</button>
+          <button type="button" class="pop-btn" data-dact="refresh">Refresh Frame</button>
+          <button type="button" id="btn-pop-full" class="pop-btn" data-dact="fullscreen" aria-pressed="false">Fullscreen</button>
+          <button type="button" class="pop-btn" data-dact="zen">Hide Bars</button>
+        </div>
+      </div>
+      <details class="pop-help">
+        <summary>Touch gestures</summary>
+        <ul>
+          <li><strong>Trackpad:</strong> Slide to move · Tap left-click · Double-tap &amp; drag · 2-finger tap right-click · 2-finger drag scroll (or pan when zoomed)</li>
+          <li><strong>Touch:</strong> Tap to click · Hold to right-click · Drag (or pan when zoomed)</li>
+          <li><strong>Both:</strong> Pinch to zoom 1&times;&ndash;4&times;</li>
+        </ul>
+      </details>
+    </div>
   </div>
   <script type="module" src="./app.js"></script>
 </body>

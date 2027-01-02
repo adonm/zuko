@@ -187,4 +187,138 @@ await test('decodeTilePayloadToOps rejects truncated/unknown payloads', async ()
   await assert.rejects(decodeTilePayloadToOps(b2), /deflate|invalid|unexpected|Decode/i);
 });
 
-console.log(`\nPASS: ${passed} tests (golden crypto vectors + vendor smoke + tiles)`);
+console.log('== desktop input (viewport, zoom/pan, acceleration, gestures) ==');
+import {
+  computeDesktopViewport, screenToNorm, normToScreen, zoomAroundPoint,
+  autoPanForCursor, accelerateTrackpadDelta, WheelAccumulator, TouchGestureController,
+} from '../web/desktop_input.js';
+
+await test('computeDesktopViewport aspect-fits, zooms, and clamps pan cleanly', async () => {
+  const fit = computeDesktopViewport(400, 800, 1280, 720, 1, 0, 0);
+  assert.equal(fit.zoom, 1);
+  assert.equal(fit.w, 400);
+  assert.equal(fit.h, 225);
+  assert.equal(fit.x, 0);
+  assert.equal(Math.round(fit.y), 288);
+
+  // Snaps tiny zoom below 1.04 back to 1
+  const snapped = computeDesktopViewport(400, 800, 1280, 720, 1.02, 50, 50);
+  assert.equal(snapped.zoom, 1);
+  assert.equal(snapped.panX, 0);
+  assert.equal(snapped.panY, 0);
+
+  // Zoomed 2x clamps pan within image bounds
+  const z2 = computeDesktopViewport(400, 800, 1280, 720, 2, 9999, 9999);
+  assert.equal(z2.w, 800);
+  assert.equal(z2.h, 450);
+  assert.equal(z2.panX, 200); // (800 - 400) / 2
+  assert.equal(z2.panY, 0);   // 450 <= 800 so vertical stays centered
+});
+
+await test('zoomAroundPoint keeps anchor remote pixel stationary and screenToNorm/normToScreen invert', async () => {
+  const vp1 = computeDesktopViewport(800, 600, 1280, 720, 1, 0, 0);
+  const anchorX = 520, anchorY = 340;
+  const before = screenToNorm(anchorX, anchorY, vp1);
+  const vp2 = zoomAroundPoint(vp1, 800, 600, 1280, 720, 2.5, anchorX, anchorY);
+  const after = normToScreen(before.nx, before.ny, vp2);
+  assert.ok(Math.abs(after.x - anchorX) < 1.5, `x drift: ${after.x} vs ${anchorX}`);
+  assert.ok(Math.abs(after.y - anchorY) < 1.5, `y drift: ${after.y} vs ${anchorY}`);
+});
+
+await test('autoPanForCursor keeps virtual cursor inside zoomed stage', async () => {
+  const vp = computeDesktopViewport(400, 300, 1280, 720, 3, 0, 0);
+  const moved = autoPanForCursor(vp, 400, 300, 1280, 720, 65000, 32768, 36);
+  assert.ok(moved.panX < vp.panX, 'expected viewport to pan left to follow right-edge cursor');
+  const scr = normToScreen(65000, 32768, moved);
+  assert.ok(scr.x <= 400, `cursor should be visible inside stage, got ${scr.x}`);
+});
+
+await test('accelerateTrackpadDelta scales smoothly with velocity', async () => {
+  const vp = computeDesktopViewport(400, 300, 1280, 720, 1, 0, 0);
+  const slow = accelerateTrackpadDelta(2, 0, 20, vp);
+  const fast = accelerateTrackpadDelta(40, 0, 16, vp);
+  assert.ok(fast.dnx / 40 > (slow.dnx / 2) * 1.8, 'fast swipe should have higher gain than slow move');
+});
+
+await test('WheelAccumulator normalizes pixels, lines, and direction reversals', async () => {
+  const acc = new WheelAccumulator(40);
+  assert.deepEqual(acc.push(0, 15, 0, 100), { sx: 0, sy: 0 });
+  assert.deepEqual(acc.push(0, 30, 0, 120), { sx: 0, sy: 1 });
+  assert.deepEqual(acc.push(0, -1, 1, 140), { sx: 0, sy: -1 });
+  assert.deepEqual(acc.push(3, 0, 1, 160), { sx: 3, sy: 0 });
+});
+
+await test('TouchGestureController handles trackpad tap, double-tap-drag, 2-finger right-click, scroll, pinch, and touch mode', async () => {
+  const evs = [];
+  let mode = 'trackpad';
+  let vp = computeDesktopViewport(400, 700, 1280, 720, 1, 0, 0);
+  const ctrl = new TouchGestureController({
+    getMode: () => mode,
+    getViewport: () => vp,
+    isDragLocked: () => false,
+    onCursorMoveDelta: (dnx, dny) => evs.push(['move', Math.round(dnx), Math.round(dny)]),
+    onDirectMove: (x, y) => evs.push(['dmove', x, y]),
+    onMouseDown: (pt, b) => evs.push(['down', b, pt]),
+    onMouseUp: (b) => evs.push(['up', b]),
+    onPrimaryTap: (pt) => evs.push(['tap', pt]),
+    onRightClick: (pt) => evs.push(['rclick', pt]),
+    onScroll: (sx, sy) => evs.push(['scroll', sx, sy]),
+    onPan: (dx, dy) => evs.push(['pan', dx, dy]),
+    onPinchZoom: (z, mx, my) => evs.push(['pinch', Number(z.toFixed(2)), mx, my]),
+  });
+
+  // 1-finger tap -> left click
+  ctrl.pointerDown(1, 100, 100, 1000);
+  ctrl.pointerUp(1, 102, 101, 1080);
+  assert.deepEqual(evs.pop(), ['tap', null]);
+
+  // Immediate 2nd tap + drag -> double-tap-and-drag (left down -> move -> left up)
+  ctrl.pointerDown(2, 101, 101, 1200);
+  ctrl.pointerMove(2, 125, 105, 1220);
+  ctrl.pointerUp(2, 125, 105, 1300);
+  assert.deepEqual(evs.map((e) => e[0]), ['down', 'move', 'up']);
+  evs.length = 0;
+
+  // 2-finger tap -> right click (even with 20ms stagger between lifting finger 2 and finger 1)
+  ctrl.pointerDown(3, 100, 200, 2000);
+  ctrl.pointerDown(4, 180, 200, 2010);
+  ctrl.pointerUp(4, 180, 200, 2080);
+  ctrl.pointerMove(3, 112, 200, 2090); // minor wobble while lifting 2nd finger
+  ctrl.pointerUp(3, 112, 200, 2100);
+  assert.deepEqual(evs, [['rclick', null]]);
+  evs.length = 0;
+
+  // 2-finger parallel drag at 1x -> scroll
+  ctrl.pointerDown(5, 100, 300, 3000);
+  ctrl.pointerDown(6, 180, 300, 3005);
+  ctrl.pointerMove(5, 100, 270, 3030);
+  ctrl.pointerMove(6, 180, 270, 3035);
+  ctrl.pointerUp(5, 100, 270, 3060);
+  ctrl.pointerUp(6, 180, 270, 3065);
+  assert.ok(evs.some((e) => e[0] === 'scroll' && e[2] > 0), `expected scroll down, got ${JSON.stringify(evs)}`);
+  evs.length = 0;
+
+  // 2-finger pinch -> zoom
+  ctrl.pointerDown(7, 150, 300, 4000);
+  ctrl.pointerDown(8, 250, 300, 4005);
+  ctrl.pointerMove(7, 100, 300, 4030);
+  ctrl.pointerMove(8, 300, 300, 4035);
+  ctrl.pointerUp(7, 100, 300, 4060);
+  ctrl.pointerUp(8, 300, 300, 4065);
+  assert.ok(evs.some((e) => e[0] === 'pinch' && e[1] > 1.5), `expected pinch zoom, got ${JSON.stringify(evs)}`);
+  evs.length = 0;
+
+  // Touch mode: tap passes exact coordinates; when zoomed, 1-finger drag pans
+  mode = 'touch';
+  ctrl.pointerDown(9, 200, 350, 5000);
+  ctrl.pointerUp(9, 201, 350, 5060);
+  assert.deepEqual(evs.pop(), ['tap', { x: 201, y: 350 }]);
+
+  vp = computeDesktopViewport(400, 700, 1280, 720, 2.5, 0, 0);
+  ctrl.pointerDown(10, 200, 350, 6000);
+  ctrl.pointerMove(10, 230, 355, 6020);
+  ctrl.pointerUp(10, 230, 355, 6050);
+  assert.deepEqual(evs, [['pan', 30, 5]]);
+});
+
+console.log(`\nPASS: ${passed} tests (golden crypto vectors + vendor smoke + tiles + desktop input)`);

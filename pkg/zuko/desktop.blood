@@ -70,6 +70,8 @@ priv enum DtBackend { Test, Gamescope, Portal, X11 }
 /// Linear desktop capture session; consume with `close_desktop_session`.
 pub linear struct DesktopSession {
     backend: DtBackend, backend_name: str, dpy: str, width: u16, height: u16,
+    input_x: u64, input_y: u64, input_w: u64, input_h: u64,
+    use_ydotool: bool, shift_held: bool,
     fps: u8, in_container: bool, encoder: TileEncoder,
     frame: Vec<u8>, rx_buf: std.bytes.Bytes, tile_out: std.bytes.Bytes,
     child: Option<std.sys.IoChild>, has_frame: bool, last_frame_ms: u64,
@@ -85,50 +87,63 @@ priv fn dt_backend_label(b: DtBackend) -> str {
     match b { .Test => "test-pattern", .Gamescope => "gamescope", .Portal => "portal", .X11 => "x11" }
 }
 
+priv fn dt_pick_pref(pref: str, in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Env } {
+    if pref == "gamescope" || pref == "steam" { return .Gamescope }
+    if pref == "portal" { return .Portal }
+    if pref == "x11" { return .X11 }
+    if pref == "test" { return .Test }
+    dt_choose_auto_backend(in_ctr)
+}
+
+priv fn dt_resolve_capture(chosen: DtBackend, in_ctr: bool, w: u16, h: u16) -> (str, str, u16, u16, u64, u64, u64, u64)
+    needs { std.sys.Process, std.sys.Env } {
+    match chosen {
+        .Gamescope => {
+            let (gdpy, gwid, gww, gwh, gwx, gwy) = dt_gamescope_window(in_ctr)
+            if gwid.is_empty() { return (gdpy, gwid, w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
+            let (cw, ch) = dt_fit_wh(gww, gwh, w, h)
+            (gdpy, gwid, cw, ch, gww, gwh, gwx, gwy)
+        },
+        .X11 => {
+            let dpy = dt_pick_x11_display(in_ctr)
+            if dpy.is_empty() { return ("", "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
+            let (xw, xh) = dt_x11_root_wh(dpy, in_ctr)
+            if xw == 0u64 || xh == 0u64 { return (dpy, "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64) }
+            let (cw, ch) = dt_fit_wh(xw, xh, w, h)
+            (dpy, "0", cw, ch, xw, xh, 0u64, 0u64)
+        },
+        .Portal => {
+            let dpy = dt_pick_x11_display(in_ctr)
+            let (xw, xh) = if dpy.is_empty() { (0u64, 0u64) } else { dt_x11_root_wh(dpy, in_ctr) }
+            let rw = if xw > 0u64 { xw } else { w.to_u64() }
+            let rh = if xh > 0u64 { xh } else { h.to_u64() }
+            (dpy, "0", w, h, rw, rh, 0u64, 0u64)
+        },
+        .Test => ("", "0", w, h, w.to_u64(), h.to_u64(), 0u64, 0u64),
+    }
+}
+
 pub fn start_desktop_session(backend_pref: str, max_w: u16, max_h: u16, fps: u8) -> DesktopSession
     needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let in_ctr = fs_exists("/run/.containerenv")
-    let w = dt_clamp_dim(max_w, 640u16)
-    let h = dt_clamp_dim(max_h, 360u16)
-    let rw = w.to_u64()
-    let rh = h.to_u64()
-    let wid = "0"
-    let dpy = ""
     let f = if fps == 0u8 { 20u8 } else if fps > 60u8 { 60u8 } else { fps }
     let pref = backend_pref.trim()
-    let chosen: DtBackend = if pref == "gamescope" || pref == "steam" { .Gamescope }
-        else if pref == "portal" { .Portal }
-        else if pref == "x11" { .X11 }
-        else if pref == "test" { .Test }
-        else { dt_choose_auto_backend(in_ctr) }
+    let chosen = dt_pick_pref(pref, in_ctr)
+    let (dpy, wid, w, h, rw, rh, rx, ry) = dt_resolve_capture(chosen, in_ctr, dt_clamp_dim(max_w, 640u16), dt_clamp_dim(max_h, 360u16))
 
-    if chosen is .Gamescope {
-        let (gdpy, gwid, gww, gwh) = dt_gamescope_window(in_ctr)
-        dpy = gdpy; wid = gwid
-        if !gwid.is_empty() { rw = gww; rh = gwh; let (cw, ch) = dt_fit_wh(rw, rh, w, h); w = cw; h = ch }
-    } else if chosen is .X11 {
-        dpy = dt_pick_x11_display(in_ctr)
-        if !dpy.is_empty() {
-            let (xw, xh) = dt_x11_root_wh(dpy, in_ctr)
-            if xw > 0u64 && xh > 0u64 { rw = xw; rh = xh; let (cw, ch) = dt_fit_wh(rw, rh, w, h); w = cw; h = ch }
-        }
+    let can_spawn = !(chosen is .Test || (chosen is .Gamescope && wid.is_empty()) || (chosen is .X11 && dpy.is_empty()))
+    let spawned: Option<std.sys.IoChild> = if can_spawn { dt_spawn_backend(chosen, in_ctr, w, h, rw, rh, dpy, wid, f) } else { .None }
+    let is_fallback = !can_spawn && pref != "test" && pref != "auto" && !pref.is_empty()
+    let (backend, backend_name, child): (DtBackend, str, Option<std.sys.IoChild>) = match move spawned {
+        .Some(ch) => (chosen, dt_backend_label(chosen), .Some(move ch)),
+        .None => (.Test, if can_spawn || is_fallback { "test-pattern (fallback)" } else { "test-pattern" }, .None),
     }
-
-    let backend: DtBackend = .Test
-    let backend_name = "test-pattern"
-    let child: Option<std.sys.IoChild> = if chosen is .Test || (chosen is .Gamescope && wid.is_empty()) || (chosen is .X11 && dpy.is_empty()) {
-        if pref != "test" && pref != "auto" && !pref.is_empty() { backend_name = "test-pattern (fallback)" }
-        .None
-    } else {
-        match dt_spawn_backend(chosen, in_ctr, w, h, rw, rh, dpy, wid, f) {
-            .Some(ch) => { backend = chosen; backend_name = dt_backend_label(chosen); .Some(move ch) },
-            .None => { backend_name = "test-pattern (fallback)"; .None },
-        }
-    }
+    let use_ydotool = (backend is .Gamescope || backend is .Portal) && dt_exec("ydotool", ["click", "0x00"], "", in_ctr, 500_000_000u64, false).0
     let frame_bytes = w.to_u64() * h.to_u64() * 4u64
-    let encoder = TileEncoder.new(w.to_u32(), h.to_u32())
     DesktopSession {
-        backend, backend_name, dpy, width: w, height: h, fps: f, in_container: in_ctr, encoder,
+        backend, backend_name, dpy, width: w, height: h,
+        input_x: rx, input_y: ry, input_w: if rw > 0u64 { rw } else { w.to_u64() }, input_h: if rh > 0u64 { rh } else { h.to_u64() },
+        use_ydotool, shift_held: false, fps: f, in_container: in_ctr, encoder: TileEncoder.new(w.to_u32(), h.to_u32()),
         frame: Vec.filled<u8>(frame_bytes, 0u8), rx_buf: std.bytes.Bytes.with_capacity(frame_bytes * 2u64),
         tile_out: std.bytes.Bytes.with_capacity(frame_bytes + 1024u64), child: move child,
         has_frame: false, last_frame_ms: 0u64, frame_index: 0u64, force_keyframe: true,
@@ -156,8 +171,8 @@ pub fn desktop_handle_input(mut ds: DesktopSession, msg: DesktopClientMsg) needs
         .Keyframe => { ds.force_keyframe = true },
         .PointerMove { nx, ny } => { ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = true; dt_flush_pending_move(mut ds, now_ms) },
         .PointerButton { nx, ny, button, pressed } => { ds.cursor_nx = nx; ds.cursor_ny = ny; ds.pending_move = false; dt_inject_move(ds, nx, ny); dt_inject_button(ds, button, pressed) },
-        .PointerScroll { dy, .. } => dt_inject_scroll(ds, dy),
-        .Key { keysym, pressed } => dt_inject_key(ds, keysym, pressed),
+        .PointerScroll { dx, dy } => dt_inject_scroll(ds, dx, dy),
+        .Key { keysym, pressed } => dt_inject_key(mut ds, keysym, pressed),
     }
 }
 
@@ -232,19 +247,26 @@ priv fn dt_fit_wh(rw: u64, rh: u64, max_w: u16, max_h: u16) -> (u16, u16) {
     ((if cw < 16u64 { 16u64 } else { cw }).to_u16(), (if ch < 16u64 { 16u64 } else { ch }).to_u16())
 }
 
-priv fn dt_parse_geom_tok(tok: str) -> (u64, u64) {
-    let .Some(xi) = (try tok.find("x")).ok() else { return (0u64, 0u64) }
-    if xi == 0u64 { return (0u64, 0u64) }
+priv fn dt_parse_geom_tok(tok: str) -> (u64, u64, u64, u64) {
+    let .Some(xi) = (try tok.find("x")).ok() else { return (0u64, 0u64, 0u64, 0u64) }
+    if xi == 0u64 { return (0u64, 0u64, 0u64, 0u64) }
     let rest = tok[(xi + 1u64)..tok.len()]
-    let .Some(pi) = (try rest.find("+")).ok() else { return (0u64, 0u64) }
-    (parse_u64_or(tok[0u64..xi], 0u64), parse_u64_or(rest[0u64..pi], 0u64))
+    let .Some(p1) = (try rest.find("+")).ok() else { return (0u64, 0u64, 0u64, 0u64) }
+    let w = parse_u64_or(tok[0u64..xi], 0u64)
+    let h = parse_u64_or(rest[0u64..p1], 0u64)
+    let offs = rest[(p1 + 1u64)..rest.len()]
+    let (ox, oy): (u64, u64) = match (try offs.find("+")).ok() {
+        .Some(p2) => (parse_u64_or(offs[0u64..p2], 0u64), parse_u64_or(offs[(p2 + 1u64)..offs.len()], 0u64)),
+        .None => (0u64, 0u64),
+    }
+    (w, h, ox, oy)
 }
 
 /// Finds the largest top-level X window on a Gamescope XWayland display (never Gamescope PipeWire).
-priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64) needs { std.sys.Process } {
+priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64, u64, u64) needs { std.sys.Process } {
     if !dt_exec("pgrep", ["-x", "gamescope-wl"], "", in_ctr, 1_000_000_000u64, false).0
         && !dt_exec("pgrep", ["-x", "gamescope"], "", in_ctr, 1_000_000_000u64, false).0 {
-        return ("", "", 0u64, 0u64)
+        return ("", "", 0u64, 0u64, 0u64, 0u64)
     }
     for dpy in [":0", ":1", ":2"] {
         let (ok, txt) = dt_exec("xwininfo", ["-root", "-tree"], dpy, in_ctr, 2_000_000_000u64, true)
@@ -252,6 +274,8 @@ priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64) needs { std.sy
         let best_id = ""
         let best_w: u64 = 0u64
         let best_h: u64 = 0u64
+        let best_x: u64 = 0u64
+        let best_y: u64 = 0u64
         let best_area: u64 = 0u64
         for raw in txt.split("\n") {
             let indent: u64 = 0u64
@@ -262,16 +286,16 @@ priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64) needs { std.sy
             let parts = std.text.split_whitespace(line)
             if parts.is_empty() || parts[0u64].len() < 3u64 { continue }
             for tok in parts {
-                let (w, h) = dt_parse_geom_tok(tok)
+                let (w, h, ox, oy) = dt_parse_geom_tok(tok)
                 if w >= 640u64 && h >= 360u64 {
-                    if w * h > best_area { best_area = w * h; best_id = parts[0u64].clone(); best_w = w; best_h = h }
+                    if w * h > best_area { best_area = w * h; best_id = parts[0u64].clone(); best_w = w; best_h = h; best_x = ox; best_y = oy }
                     break
                 }
             }
         }
-        if best_area > 0u64 { return (dpy.clone(), best_id, best_w, best_h) }
+        if best_area > 0u64 { return (dpy.clone(), best_id, best_w, best_h, best_x, best_y) }
     }
-    ("", "", 0u64, 0u64)
+    ("", "", 0u64, 0u64, 0u64, 0u64)
 }
 
 priv fn dt_choose_auto_backend(in_ctr: bool) -> DtBackend needs { std.sys.Process, std.sys.Env } {
@@ -460,6 +484,10 @@ priv fn dt_scale_coord(nx: u16, dim: u64) -> u64 {
     if dim <= 1u64 { 0u64 } else { (nx.to_u64() * (dim - 1u64)) / 65535u64 }
 }
 
+priv fn dt_clamp_scroll(v: i16) -> i16 {
+    if v < -5i16 { -5i16 } else if v > 5i16 { 5i16 } else { v }
+}
+
 priv fn dt_input_exec(ds: DesktopSession, prog: str, args: Vec<str>, use_dpy: bool) needs { std.sys.Process } {
     let _ = dt_exec(prog, args, if use_dpy { ds.dpy } else { "" }, ds.in_container, 350_000_000u64, false)
 }
@@ -472,62 +500,103 @@ priv fn dt_flush_pending_move(mut ds: DesktopSession, now_ms: u64) needs { std.s
 
 priv fn dt_inject_move(ds: DesktopSession, nx: u16, ny: u16) needs { std.sys.Process } {
     if ds.backend is .Test { return }
-    let px = dt_scale_coord(nx, ds.width.to_u64()); let py = dt_scale_coord(ny, ds.height.to_u64())
-    if ds.backend is .X11 { dt_input_exec(ds, "xdotool", ["mousemove", "${px}", "${py}"], true) }
-    else { dt_input_exec(ds, "ydotool", ["mousemove", "--absolute", "${px}", "${py}"], false) }
+    let px = ds.input_x + dt_scale_coord(nx, ds.input_w)
+    let py = ds.input_y + dt_scale_coord(ny, ds.input_h)
+    if ds.use_ydotool {
+        dt_input_exec(ds, "ydotool", ["mousemove", "--absolute", "-x", "${px}", "-y", "${py}"], false)
+    } else if !ds.dpy.is_empty() {
+        dt_input_exec(ds, "xdotool", ["mousemove", "--", "${px}", "${py}"], true)
+    }
 }
 
 priv fn dt_inject_button(ds: DesktopSession, button: u8, pressed: bool) needs { std.sys.Process } {
     if ds.backend is .Test { return }
-    if ds.backend is .X11 {
-        dt_input_exec(ds, "xdotool", [if pressed { "mousedown" } else { "mouseup" }, if button == 1u8 { "2" } else if button == 2u8 { "3" } else { "1" }], true)
-    } else {
+    if ds.use_ydotool {
         let code = match button { 0u8 => if pressed { "0x40" } else { "0x80" }, 1u8 => if pressed { "0x42" } else { "0x82" }, 2u8 => if pressed { "0x41" } else { "0x81" }, _ => return }
         dt_input_exec(ds, "ydotool", ["click", code], false)
+    } else if !ds.dpy.is_empty() {
+        dt_input_exec(ds, "xdotool", [if pressed { "mousedown" } else { "mouseup" }, if button == 1u8 { "2" } else if button == 2u8 { "3" } else { "1" }], true)
     }
 }
 
-priv fn dt_inject_scroll(ds: DesktopSession, dy: i16) needs { std.sys.Process } {
-    if ds.backend is .Test || dy == 0i16 { return }
-    let mag = if dy < 0i16 { -dy } else { dy }
-    let count = if mag > 5i16 { 5i16 } else { mag }
-    dt_input_exec(ds, "xdotool", ["click", "--repeat", "${count}", if dy > 0i16 { "5" } else { "4" }], true)
+priv fn dt_inject_scroll(ds: DesktopSession, dx: i16, dy: i16) needs { std.sys.Process } {
+    if ds.backend is .Test { return }
+    let sx = dt_clamp_scroll(dx)
+    let sy = dt_clamp_scroll(dy)
+    if sx == 0i16 && sy == 0i16 { return }
+    if ds.use_ydotool {
+        dt_input_exec(ds, "ydotool", ["mousemove", "-w", "--", "${sx}", "${-sy}"], false)
+    } else if !ds.dpy.is_empty() {
+        if sy != 0i16 {
+            let cy = if sy < 0i16 { -sy } else { sy }
+            dt_input_exec(ds, "xdotool", ["click", "--repeat", "${cy}", if sy > 0i16 { "5" } else { "4" }], true)
+        }
+        if sx != 0i16 {
+            let cx = if sx < 0i16 { -sx } else { sx }
+            dt_input_exec(ds, "xdotool", ["click", "--repeat", "${cx}", if sx > 0i16 { "7" } else { "6" }], true)
+        }
+    }
 }
 
 priv const DT_ALPHA_CODES: [u16; 26] = [30u16, 48u16, 46u16, 32u16, 18u16, 33u16, 34u16, 35u16, 23u16, 36u16, 37u16, 38u16, 50u16, 49u16, 24u16, 25u16, 16u16, 19u16, 31u16, 20u16, 22u16, 47u16, 17u16, 45u16, 21u16, 44u16]
-priv const DT_ASCII_NAMES: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+priv const DT_ALNUM_NAMES: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
-priv fn dt_key_info(sym: u32) -> (u16, str) {
+/// Maps an X11 keysym to `(evdev_keycode, needs_shift, xdotool_keysym_name)`.
+priv fn dt_key_info(sym: u32) -> (u16, bool, str) {
     match sym {
-        0xff1bu32 => return (1u16, "Escape"), 0xff08u32 => return (14u16, "BackSpace"), 0xff09u32 => return (15u16, "Tab"),
-        0xff0du32 => return (28u16, "Return"), 0x0020u32 => return (57u16, "space"), 0xff50u32 => return (102u16, "Home"),
-        0xff52u32 => return (103u16, "Up"), 0xff55u32 => return (104u16, "Page_Up"), 0xff51u32 => return (105u16, "Left"),
-        0xff53u32 => return (106u16, "Right"), 0xff57u32 => return (107u16, "End"), 0xff54u32 => return (108u16, "Down"),
-        0xff56u32 => return (109u16, "Page_Down"), 0xff63u32 => return (110u16, "Insert"), 0xffffu32 => return (111u16, "Delete"),
-        0xffe1u32 => return (42u16, "Shift_L"), 0xffe2u32 => return (54u16, "Shift_R"), 0xffe3u32 => return (29u16, "Control_L"),
-        0xffe4u32 => return (97u16, "Control_R"), 0xffe9u32 => return (56u16, "Alt_L"), 0xffeau32 => return (100u16, "Alt_R"),
-        0xffebu32 => return (125u16, "Super_L"), 0xffc8u32 => return (87u16, "F11"), 0xffc9u32 => return (88u16, "F12"),
+        0xff1bu32 => return (1u16, false, "Escape"), 0xff08u32 => return (14u16, false, "BackSpace"), 0xff09u32 => return (15u16, false, "Tab"),
+        0xff0du32 => return (28u16, false, "Return"), 0x0020u32 => return (57u16, false, "space"), 0xff50u32 => return (102u16, false, "Home"),
+        0xff52u32 => return (103u16, false, "Up"), 0xff55u32 => return (104u16, false, "Page_Up"), 0xff51u32 => return (105u16, false, "Left"),
+        0xff53u32 => return (106u16, false, "Right"), 0xff57u32 => return (107u16, false, "End"), 0xff54u32 => return (108u16, false, "Down"),
+        0xff56u32 => return (109u16, false, "Page_Down"), 0xff63u32 => return (110u16, false, "Insert"), 0xffffu32 => return (111u16, false, "Delete"),
+        0xff61u32 => return (99u16, false, "Print"), 0xffe5u32 => return (58u16, false, "Caps_Lock"),
+        0xffe1u32 => return (42u16, false, "Shift_L"), 0xffe2u32 => return (54u16, false, "Shift_R"), 0xffe3u32 => return (29u16, false, "Control_L"),
+        0xffe4u32 => return (97u16, false, "Control_R"), 0xffe9u32 => return (56u16, false, "Alt_L"), 0xffeau32 => return (100u16, false, "Alt_R"),
+        0xffebu32 => return (125u16, false, "Super_L"), 0xffecu32 => return (126u16, false, "Super_R"),
+        0xffc8u32 => return (87u16, false, "F11"), 0xffc9u32 => return (88u16, false, "F12"),
+        0x0021u32 => return (2u16, true, "exclam"), 0x0022u32 => return (40u16, true, "quotedbl"), 0x0023u32 => return (4u16, true, "numbersign"),
+        0x0024u32 => return (5u16, true, "dollar"), 0x0025u32 => return (6u16, true, "percent"), 0x0026u32 => return (8u16, true, "ampersand"),
+        0x0027u32 => return (40u16, false, "apostrophe"), 0x0028u32 => return (10u16, true, "parenleft"), 0x0029u32 => return (11u16, true, "parenright"),
+        0x002au32 => return (9u16, true, "asterisk"), 0x002bu32 => return (13u16, true, "plus"), 0x002cu32 => return (51u16, false, "comma"),
+        0x002du32 => return (12u16, false, "minus"), 0x002eu32 => return (52u16, false, "period"), 0x002fu32 => return (53u16, false, "slash"),
+        0x003au32 => return (39u16, true, "colon"), 0x003bu32 => return (39u16, false, "semicolon"), 0x003cu32 => return (51u16, true, "less"),
+        0x003du32 => return (13u16, false, "equal"), 0x003eu32 => return (52u16, true, "greater"), 0x003fu32 => return (53u16, true, "question"),
+        0x0040u32 => return (3u16, true, "at"), 0x005bu32 => return (26u16, false, "bracketleft"), 0x005cu32 => return (43u16, false, "backslash"),
+        0x005du32 => return (27u16, false, "bracketright"), 0x005eu32 => return (7u16, true, "asciicircum"), 0x005fu32 => return (12u16, true, "underscore"),
+        0x0060u32 => return (41u16, false, "grave"), 0x007bu32 => return (26u16, true, "braceleft"), 0x007cu32 => return (43u16, true, "bar"),
+        0x007du32 => return (27u16, true, "braceright"), 0x007eu32 => return (41u16, true, "asciitilde"),
         _ => (),
     }
-    if sym >= 0xffbeu32 && sym <= 0xffc7u32 { return (59u16 + (sym - 0xffbeu32).to_u16(), "F${sym - 0xffbdu32}") }
-    let name = if sym >= 0x0020u32 && sym <= 0x007eu32 { let i = (sym - 0x0020u32).to_u64(); DT_ASCII_NAMES[i..i + 1u64].clone() } else { "" }
-    let code: u16 = match sym {
-        0x002du32 => 12u16, 0x003du32 => 13u16, 0x005bu32 => 26u16, 0x005du32 => 27u16, 0x003bu32 => 39u16,
-        0x0027u32 => 40u16, 0x0060u32 => 41u16, 0x005cu32 => 43u16, 0x002cu32 => 51u16, 0x002eu32 => 52u16,
-        0x002fu32 => 53u16, 0x0030u32 => 11u16,
-        _ => {
-            let k = if sym >= 0x0041u32 && sym <= 0x005Au32 { sym + 32u32 } else { sym }
-            if sym >= 0x0031u32 && sym <= 0x0039u32 { 2u16 + (sym - 0x0031u32).to_u16() }
-            else if k >= 0x0061u32 && k <= 0x007Au32 { DT_ALPHA_CODES[(k - 0x0061u32).to_u64()] }
-            else { 0u16 }
-        },
+    if sym >= 0xffbeu32 && sym <= 0xffc7u32 { return (59u16 + (sym - 0xffbeu32).to_u16(), false, "F${sym - 0xffbdu32}") }
+    if sym >= 0x0030u32 && sym <= 0x0039u32 {
+        let i = (sym - 0x0030u32).to_u64()
+        let code = if sym == 0x0030u32 { 11u16 } else { 2u16 + (sym - 0x0031u32).to_u16() }
+        return (code, false, DT_ALNUM_NAMES[i..i + 1u64].clone())
     }
-    (code, name)
+    if sym >= 0x0041u32 && sym <= 0x005au32 {
+        let i = (sym - 0x0041u32).to_u64()
+        return (DT_ALPHA_CODES[i], true, DT_ALNUM_NAMES[(10u64 + i)..(11u64 + i)].clone())
+    }
+    if sym >= 0x0061u32 && sym <= 0x007au32 {
+        let i = (sym - 0x0061u32).to_u64()
+        return (DT_ALPHA_CODES[i], false, DT_ALNUM_NAMES[(36u64 + i)..(37u64 + i)].clone())
+    }
+    (0u16, false, "")
 }
 
-priv fn dt_inject_key(ds: DesktopSession, keysym: u32, pressed: bool) needs { std.sys.Process } {
+priv fn dt_inject_key(mut ds: DesktopSession, keysym: u32, pressed: bool) needs { std.sys.Process } {
+    if keysym == 0xffe1u32 || keysym == 0xffe2u32 { ds.shift_held = pressed }
     if ds.backend is .Test { return }
-    let (code, name) = dt_key_info(keysym)
-    if ds.backend is .X11 { if !name.is_empty() { dt_input_exec(ds, "xdotool", [if pressed { "keydown" } else { "keyup" }, name], true) } }
-    else if code != 0u16 { dt_input_exec(ds, "ydotool", ["key", if pressed { "${code}:1" } else { "${code}:0" }], false) }
+    let (code, needs_shift, name) = dt_key_info(keysym)
+    if ds.use_ydotool {
+        if code == 0u16 { return }
+        if needs_shift && !ds.shift_held {
+            if pressed { dt_input_exec(ds, "ydotool", ["key", "42:1", "${code}:1"], false) }
+            else { dt_input_exec(ds, "ydotool", ["key", "${code}:0", "42:0"], false) }
+        } else {
+            dt_input_exec(ds, "ydotool", ["key", if pressed { "${code}:1" } else { "${code}:0" }], false)
+        }
+    } else if !ds.dpy.is_empty() && !name.is_empty() {
+        dt_input_exec(ds, "xdotool", [if pressed { "keydown" } else { "keyup" }, "--", name], true)
+    }
 }
