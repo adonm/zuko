@@ -430,3 +430,35 @@ test "parse_helper_packets and desktop_queue_push low-latency bounds" {
     assert acnt == 4u64
     assert desktop_queue_push(mut txq, encode_desktop_status(0u8, "audio:opus"))
 }
+
+test "Gamescope X11 window parsers prioritize focused viewable windows and skip unmapped overlays" {
+    // Decimal GAMESCOPE_FOCUSED_WINDOW + hex _NET_ACTIVE_WINDOW
+    assert dt_format_hex_wid(31457333u64) == "0x1e00035"
+    assert dt_format_hex_wid(0u64) == ""
+
+    let xprop_out = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x1e00035\nGAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 31457333\n"
+    let wids = dt_parse_xprop_active_wids(xprop_out)
+    assert wids.len() == 1u64 && wids[0u64] == "0x1e00035"
+
+    let xprop_both = "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2a00001\nGAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 31457333, 769\n"
+    let wids2 = dt_parse_xprop_active_wids(xprop_both)
+    assert wids2.len() == 2u64 && wids2[0u64] == "0x1e00035" && wids2[1u64] == "0x2a00001"
+
+    // Unmapped mangoapp overlay (3840x2160) rejected even when larger than 1920x1080 Steam window
+    let mango_info = "xwininfo: Window id: 0x400007 \"mangoapp overlay window\"\n  Absolute upper-left X:  0\n  Absolute upper-left Y:  0\n  Width: 3840\n  Height: 2160\n  Map State: IsUnMapped\n"
+    let (mv, mw, mh, _mx, _my) = dt_parse_xwininfo_detail(mango_info)
+    assert !mv && mw == 0u64 && mh == 0u64
+    assert dt_is_ignored_window_line("     0x400007 \"mangoapp overlay window\": (\"mangoapp overlay window\") 3840x2160+0+0")
+
+    // Viewable Steam window accepted
+    let steam_info = "xwininfo: Window id: 0x1e00035 \"Steam Big Picture Mode\"\n  Absolute upper-left X:  0\n  Absolute upper-left Y:  0\n  Width: 1920\n  Height: 1080\n  Map State: IsViewable\n"
+    let (sv, sw, sh, sx, sy) = dt_parse_xwininfo_detail(steam_info)
+    assert sv && sw == 1920u64 && sh == 1080u64 && sx == 0u64 && sy == 0u64
+    assert !dt_is_ignored_window_line("     0x1e00035 \"Steam Big Picture Mode\": (\"steamwebhelper\" \"steam\") 1920x1080+0+0")
+
+    // Window larger than root gets clamped cleanly so x11grab never hits BadMatch
+    let (cw, ch) = dt_clamp_win_to_root(3840u64, 2160u64, 0u64, 0u64, 1920u64, 1080u64)
+    assert cw == 1920u64 && ch == 1080u64
+    let (cw2, ch2) = dt_clamp_win_to_root(1280u64, 720u64, 100u64, 50u64, 1920u64, 1080u64)
+    assert cw2 == 1280u64 && ch2 == 720u64
+}

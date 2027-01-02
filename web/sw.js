@@ -1,4 +1,4 @@
-const CACHE_NAME = 'zuko-pwa-p2p-v6';
+const CACHE_NAME = 'zuko-pwa-p2p-v7';
 const SHELL_ASSETS = [
   './', './index.html', './app.css', './app.js', './desktop_input.js', './media_player.js', './p2p_client.js', './session_crypto.js', './tiles.js',
   './vendor/p2p.js', './vt_wasm.js', './zuko_vt.wasm', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png',

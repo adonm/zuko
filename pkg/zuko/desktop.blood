@@ -54,6 +54,11 @@ pub linear struct DesktopSession {
     use_ydotool: bool,
     portal_input_ok: bool,
     shift_held: bool,
+    req_max_w: u16,
+    req_max_h: u16,
+    req_bitrate_kbps: u16,
+    reprobe_count: u8,
+    last_geom_check_ms: u64,
     fps: u8,
     bitrate_kbps: u16,
     want_h264: bool,
@@ -221,6 +226,8 @@ pub fn start_desktop_session(backend_pref: str, opts: DesktopAttachOpts) -> Desk
         input_w: if rw > 0u64 { rw } else { w.to_u64() },
         input_h: if rh > 0u64 { rh } else { h.to_u64() },
         use_ydotool, portal_input_ok: false, shift_held: false,
+        req_max_w: cw, req_max_h: ch_dim, req_bitrate_kbps: opts.bitrate_kbps,
+        reprobe_count: 0u8, last_geom_check_ms: now_ms,
         fps: f, bitrate_kbps: kbps,
         want_h264: opts.want_h264, want_audio: opts.want_audio, want_webrtc: opts.want_webrtc,
         turn: DesktopTurnCfg { url: opts.turn.url.clone(), user: opts.turn.user.clone(), pass: opts.turn.pass.clone() },
@@ -267,6 +274,7 @@ pub fn desktop_poll_messages(mut ds: DesktopSession, now_ms: u64) -> Vec<Vec<u8>
         }
     }
     dt_flush_pending_move(mut ds, now_ms)
+    dt_maybe_refresh_gamescope_geom(mut ds, now_ms, mut msgs)
     if ds.backend is .Test {
         dt_poll_test(mut ds, now_ms, mut msgs)
     } else {
@@ -492,14 +500,148 @@ priv fn dt_parse_geom_tok(tok: str) -> (u64, u64, u64, u64) {
     (w, h, ox, oy)
 }
 
-/// Finds the largest top-level X window on a Gamescope XWayland display (never Gamescope PipeWire).
+priv fn dt_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        out.push_byte(if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dt_format_hex_wid(id: u64) -> str {
+    if id == 0u64 { return "" }
+    let hex = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let v = id
+    while v > 0u64 {
+        rev.push_byte(hex.byte(v & 0xFu64))
+        v = v >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + rev.len())
+    out.push_bytes([0x30u8, 0x78u8])
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dt_is_ignored_window_line(line: str) -> bool {
+    let low = dt_ascii_lower(line)
+    low.contains("mangoapp") || low.contains("overlay window") || low.contains("steamcompmgr") || low.contains("chromium clipboard")
+}
+
+priv fn dt_push_unique_wid(mut dst: Vec<str>, wid: str) {
+    if wid.len() < 3u64 || wid == "0x0" { return }
+    for existing in dst { if existing == wid { return } }
+    dst.push(wid.clone())
+}
+
+priv fn dt_parse_xprop_active_wids(txt: str) -> Vec<str> {
+    let focused: Vec<str> = []
+    let active: Vec<str> = []
+    for raw in txt.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("GAMESCOPE_FOCUSED_WINDOW") {
+            if (try line.find("=")).ok() is .Some(eq) {
+                let rhs = line[(eq + 1u64)..line.len()].trim()
+                let tok = match (try rhs.find(",")).ok() {
+                    .Some(ci) => rhs[0u64..ci].trim(),
+                    .None => rhs,
+                }
+                let n = parse_u64_or(tok, 0u64)
+                if n > 0u64 { dt_push_unique_wid(mut focused, dt_format_hex_wid(n)) }
+            }
+        } else if line.starts_with("_NET_ACTIVE_WINDOW") {
+            if (try line.find("0x")).ok() is .Some(xi) {
+                let rest = line[xi..line.len()].trim()
+                let parts = std.text.split_whitespace(rest)
+                if !parts.is_empty() {
+                    let tok = parts[0u64]
+                    let clean = match (try tok.find(",")).ok() {
+                        .Some(ci) => tok[0u64..ci].clone(),
+                        .None => tok.clone(),
+                    }
+                    dt_push_unique_wid(mut active, clean)
+                }
+            }
+        }
+    }
+    for a in active { dt_push_unique_wid(mut focused, a) }
+    focused
+}
+
+priv fn dt_parse_xwininfo_detail(txt: str) -> (bool, u64, u64, u64, u64) {
+    let viewable = false
+    let w: u64 = 0u64; let h: u64 = 0u64
+    let ax: u64 = 0u64; let ay: u64 = 0u64
+    for raw in txt.split("\n") {
+        let line = raw.trim()
+        if line.contains("Window id:") && dt_is_ignored_window_line(line) {
+            return (false, 0u64, 0u64, 0u64, 0u64)
+        }
+        if line == "Map State: IsViewable" { viewable = true }
+        else if line.starts_with("Width:") { w = parse_u64_or(line[6u64..line.len()].trim(), 0u64) }
+        else if line.starts_with("Height:") { h = parse_u64_or(line[7u64..line.len()].trim(), 0u64) }
+        else if line.starts_with("Absolute upper-left X:") { ax = parse_u64_or(line[22u64..line.len()].trim(), 0u64) }
+        else if line.starts_with("Absolute upper-left Y:") { ay = parse_u64_or(line[22u64..line.len()].trim(), 0u64) }
+    }
+    (viewable, w, h, ax, ay)
+}
+
+priv fn dt_clamp_win_to_root(w: u64, h: u64, rx: u64, ry: u64, root_w: u64, root_h: u64) -> (u64, u64) {
+    if root_w == 0u64 || root_h == 0u64 { return (w, h) }
+    let max_w = if rx < root_w { root_w - rx } else { 0u64 }
+    let max_h = if ry < root_h { root_h - ry } else { 0u64 }
+    (if w > max_w { max_w } else { w }, if h > max_h { max_h } else { h })
+}
+
+priv fn dt_probe_x11_wid(dpy: str, wid: str, root_w: u64, root_h: u64, in_ctr: bool) -> (bool, u64, u64, u64, u64) needs { std.sys.Process } {
+    let (ok, txt) = dt_exec("xwininfo", ["-id", wid.clone()], dpy, in_ctr, 1_500_000_000u64, true)
+    if !ok || txt.is_empty() { return (false, 0u64, 0u64, 0u64, 0u64) }
+    let (viewable, w, h, ax, ay) = dt_parse_xwininfo_detail(txt)
+    if !viewable { return (false, 0u64, 0u64, 0u64, 0u64) }
+    let (cw, ch) = dt_clamp_win_to_root(w, h, ax, ay, root_w, root_h)
+    if cw < 320u64 || ch < 240u64 { return (false, 0u64, 0u64, 0u64, 0u64) }
+    (true, cw, ch, ax, ay)
+}
+
+/// Finds the active viewable top-level X window on a Gamescope XWayland display (never Gamescope PipeWire or unmapped overlays).
 priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64, u64, u64) needs { std.sys.Process } {
     if !dt_exec("pgrep", ["-x", "gamescope-wl"], "", in_ctr, 1_000_000_000u64, false).0
         && !dt_exec("pgrep", ["-x", "gamescope"], "", in_ctr, 1_000_000_000u64, false).0 {
         return ("", "", 0u64, 0u64, 0u64, 0u64)
     }
-    for dpy in [":0", ":1", ":2"] {
-        let (ok, txt) = dt_exec("xwininfo", ["-root", "-tree"], dpy, in_ctr, 2_000_000_000u64, true)
+    // Probe live XWayland displays (:1 hosts games, :0 hosts Steam UI on --xwayland-count 2)
+    let dpys: Vec<(str, u64, u64)> = []
+    for cand in [":1", ":0", ":2"] {
+        let (rw, rh) = dt_x11_root_wh(cand, in_ctr)
+        if rw > 0u64 && rh > 0u64 { dpys.push((cand.clone(), rw, rh)) }
+    }
+    if dpys.is_empty() { return ("", "", 0u64, 0u64, 0u64, 0u64) }
+
+    // 1. Fast path: Gamescope global focus / EWMH _NET_ACTIVE_WINDOW
+    let focus_wids: Vec<str> = []
+    for d in dpys {
+        if d.0 == ":0" || d.0 == ":1" {
+            let (pok, ptxt) = dt_exec("xprop", ["-root", "_NET_ACTIVE_WINDOW", "GAMESCOPE_FOCUSED_WINDOW"], d.0, in_ctr, 1_000_000_000u64, true)
+            if pok && !ptxt.is_empty() {
+                for w in dt_parse_xprop_active_wids(ptxt) { dt_push_unique_wid(mut focus_wids, w) }
+            }
+        }
+    }
+    for fw in focus_wids {
+        for d in dpys {
+            let (ok, cw, ch, ax, ay) = dt_probe_x11_wid(d.0, fw, d.1, d.2, in_ctr)
+            if ok { return (d.0.clone(), fw.clone(), cw, ch, ax, ay) }
+        }
+    }
+
+    // 2. Fallback scan: largest viewable non-overlay top-level window, preferring game display (:1) then Steam (:0)
+    for d in dpys {
+        let (ok, txt) = dt_exec("xwininfo", ["-root", "-tree"], d.0, in_ctr, 2_000_000_000u64, true)
         if !ok || txt.is_empty() { continue }
         let best_id = ""
         let best_w: u64 = 0u64; let best_h: u64 = 0u64
@@ -510,18 +652,22 @@ priv fn dt_gamescope_window(in_ctr: bool) -> (str, str, u64, u64, u64, u64) need
             while indent < raw.len && raw.byte(indent) == ' ' { indent += 1u64 }
             if indent == 0u64 || indent >= 8u64 { continue }
             let line = raw.trim()
-            if !line.starts_with("0x") { continue }
+            if !line.starts_with("0x") || dt_is_ignored_window_line(line) { continue }
             let parts = std.text.split_whitespace(line)
             if parts.is_empty() || parts[0u64].len() < 3u64 { continue }
             for tok in parts {
-                let (w, h, ox, oy) = dt_parse_geom_tok(tok)
-                if w >= 640u64 && h >= 360u64 {
-                    if w * h > best_area { best_area = w * h; best_id = parts[0u64].clone(); best_w = w; best_h = h; best_x = ox; best_y = oy }
+                let (w, h, _ox, _oy) = dt_parse_geom_tok(tok)
+                if w >= 320u64 && h >= 240u64 {
+                    let (vok, cw, ch, ax, ay) = dt_probe_x11_wid(d.0, parts[0u64], d.1, d.2, in_ctr)
+                    if vok && cw * ch > best_area {
+                        best_area = cw * ch; best_id = parts[0u64].clone()
+                        best_w = cw; best_h = ch; best_x = ax; best_y = ay
+                    }
                     break
                 }
             }
         }
-        if best_area > 0u64 { return (dpy.clone(), best_id, best_w, best_h, best_x, best_y) }
+        if best_area > 0u64 { return (d.0.clone(), best_id, best_w, best_h, best_x, best_y) }
     }
     ("", "", 0u64, 0u64, 0u64, 0u64)
 }
@@ -834,11 +980,85 @@ priv fn dt_close_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
 
 // --- Polling capture, audio, and fallbacks ---
 
+priv fn dt_apply_resolved_and_restart(
+    mut ds: DesktopSession, dpy: str, wid: str, kms_card: str,
+    w: u16, h: u16, rw: u64, rh: u64, rx: u64, ry: u64,
+    mut msgs: Vec<Vec<u8>>,
+) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let kbps = dt_choose_bitrate_kbps(w, h, ds.fps, ds.req_bitrate_kbps)
+    let sts: Vec<(u8, str)> = []
+    let (nb, nmode, nname, nch) = dt_start_capture(
+        ds.backend, ds.in_container, w, h, rw, rh, dpy, wid, kms_card, ds.fps, kbps,
+        ds.want_h264, ds.want_audio, ds.want_webrtc, ds.turn, mut sts,
+    )
+    if nb is .Test || nch is .None {
+        if move nch is .Some(old) { dt_close_child(move old) }
+        return false
+    }
+    ds.dpy = dpy.clone(); ds.wid = wid.clone(); ds.kms_card = kms_card.clone()
+    ds.width = w; ds.height = h; ds.raw_w = rw; ds.raw_h = rh
+    ds.input_x = rx; ds.input_y = ry
+    ds.input_w = if rw > 0u64 { rw } else { w.to_u64() }
+    ds.input_h = if rh > 0u64 { rh } else { h.to_u64() }
+    ds.bitrate_kbps = kbps
+    ds.stream_mode = nmode
+    ds.backend_name = nname
+    ds.rx_buf.clear()
+    ds.flv_parser.clear_state()
+    ds.wait_for_idr = false
+    ds.force_keyframe = true
+    ds.encoder = TileEncoder.new(w.to_u32(), h.to_u32())
+    if nmode is .Tiles {
+        ds.frame = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    }
+    for s in move sts { ds.pending_statuses.push(move s) }
+    ds.pending_statuses.push((0u8, "video:reconfigured"))
+    if move std.mem.replace(mut ds.child, move nch) is .Some(old) { dt_close_child(move old) }
+    let info_key = "${ds.width}x${ds.height}@${ds.fps}:${ds.backend_name}"
+    msgs.push(encode_desktop_info(ds.width, ds.height, ds.fps, ds.backend_name))
+    ds.last_info_key = info_key
+    true
+}
+
+priv fn dt_try_reprobe_capture(mut ds: DesktopSession, mut msgs: Vec<Vec<u8>>) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !(ds.backend is .Gamescope || ds.backend is .X11 || ds.backend is .Kms) { return false }
+    if ds.reprobe_count >= 3u8 { return false }
+    let (dpy, wid, kms_card, w, h, rw, rh, rx, ry) = dt_resolve_capture(ds.backend, ds.in_container, ds.req_max_w, ds.req_max_h)
+    let valid = !((ds.backend is .Kms && kms_card.is_empty())
+        || (ds.backend is .Gamescope && wid.is_empty())
+        || (ds.backend is .X11 && dpy.is_empty()))
+    if !valid { return false }
+    let changed = dpy != ds.dpy || wid != ds.wid || kms_card != ds.kms_card || rw != ds.raw_w || rh != ds.raw_h
+    if !changed && ds.reprobe_count >= 1u8 { return false }
+    ds.reprobe_count += 1u8
+    dt_apply_resolved_and_restart(mut ds, dpy, wid, kms_card, w, h, rw, rh, rx, ry, mut msgs)
+}
+
+priv fn dt_maybe_refresh_gamescope_geom(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !(ds.backend is .Gamescope) { return }
+    let check_iv = if ds.in_container { 5_000u64 } else { 2_500u64 }
+    if now_ms < ds.last_geom_check_ms + check_iv { return }
+    ds.last_geom_check_ms = now_ms
+    let (gd, gw, rw, rh, rx, ry) = dt_gamescope_window(ds.in_container)
+    if gw.is_empty() || rw == 0u64 || rh == 0u64 { return }
+    if gd == ds.dpy && gw == ds.wid && rw == ds.raw_w && rh == ds.raw_h { return }
+    let (fw, fh) = dt_fit_wh(rw, rh, ds.req_max_w, ds.req_max_h)
+    if move std.mem.take(mut ds.child) is .Some(old) { dt_close_child(move old) }
+    ds.reprobe_count = 0u8
+    if !dt_apply_resolved_and_restart(mut ds, gd, gw, "", fw, fh, rw, rh, rx, ry, mut msgs) {
+        dt_downgrade_capture(mut ds, now_ms, mut msgs)
+    }
+}
+
 priv fn dt_downgrade_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     ds.rx_buf.clear()
     ds.flv_parser.clear_state()
     ds.portal_input_ok = false
+    // Re-probe geometry/window first so a display resolution change or game switch restarts cleanly in H.264
+    if dt_try_reprobe_capture(mut ds, mut msgs) { return }
     let tried_webrtc = ds.stream_mode is .WebRtc
     let tried_h264 = ds.stream_mode is .FlvH264 || ds.stream_mode is .FramedH264
     if tried_webrtc && ds.want_h264 {
@@ -865,6 +1085,7 @@ priv fn dt_downgrade_capture(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<
         if dt_spawn_tiles_backend(ds.backend, ds.in_container, ds.width, ds.height, ds.raw_w, ds.raw_h, ds.dpy, ds.wid, ds.kms_card, ds.fps) is .Some(ch) {
             let fb_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
             ds.frame = Vec.filled<u8>(fb_bytes, 0u8)
+            ds.encoder = TileEncoder.new(ds.width.to_u32(), ds.height.to_u32())
             ds.stream_mode = .Tiles
             ds.backend_name = dt_backend_base_label(ds.backend)
             ds.encoder.force_keyframe()
@@ -905,7 +1126,7 @@ priv fn dt_poll_capture_flv(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<V
         if fr.keyframe { ds.wait_for_idr = false }
         let seq = ds.video_seq
         ds.video_seq = (seq.to_u32() + 1u32).to_u16()
-        ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64
+        ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64; ds.reprobe_count = 0u8
         encode_desktop_video_chunks(fr.data.view_of(), fr.keyframe, seq, fr.pts_ms, DT_MAX_VIDEO_PAYLOAD, mut msgs)
     }
     if exited {
@@ -987,19 +1208,20 @@ priv fn dt_poll_test(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>
     dt_encode_frame_into_msgs(mut ds, force, mut msgs)
 }
 
-priv fn dt_poll_capture_tiles(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) needs { std.sys.Process } {
+priv fn dt_poll_capture_tiles(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let frame_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
-    let .Some(ch) = std.mem.take(mut ds.child) else { dt_switch_to_test_fallback(mut ds, now_ms, mut msgs); return }
+    let .Some(ch) = std.mem.take(mut ds.child) else { dt_downgrade_capture(mut ds, now_ms, mut msgs); return }
     let exited = dt_drain_stdout(mut ch, mut ds.rx_buf, 256u64, 3_000_000u64, 3_000_000u64, frame_bytes)
     if exited && ds.rx_buf.len() < frame_bytes {
         dt_close_child(move ch)
-        dt_switch_to_test_fallback(mut ds, now_ms, mut msgs)
+        dt_downgrade_capture(mut ds, now_ms, mut msgs)
         return
     }
     if frame_bytes > 0u64 && ds.rx_buf.len() >= frame_bytes {
         dt_load_frame(ds.rx_buf.view_of()[0u64..frame_bytes], mut ds.frame)
         ds.rx_buf.consume(frame_bytes)
-        ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64
+        ds.last_frame_ms = now_ms; ds.has_frame = true; ds.frame_index += 1u64; ds.reprobe_count = 0u8
         let force = ds.force_keyframe
         ds.force_keyframe = false
         dt_encode_frame_into_msgs(mut ds, force, mut msgs)
@@ -1008,12 +1230,14 @@ priv fn dt_poll_capture_tiles(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec
 }
 
 priv fn dt_switch_to_test_fallback(mut ds: DesktopSession, now_ms: u64, mut msgs: Vec<Vec<u8>>) {
+    if ds.fps > 15u8 { ds.fps = 15u8 }
     let fb_bytes = ds.width.to_u64() * ds.height.to_u64() * 4u64
     if ds.frame.len() != fb_bytes { ds.frame = Vec.filled<u8>(fb_bytes, 0u8) }
     ds.backend = .Test
     ds.stream_mode = .Tiles
     ds.backend_name = "test-pattern (fallback)"
     ds.rx_buf.clear()
+    ds.encoder = TileEncoder.new(ds.width.to_u32(), ds.height.to_u32())
     ds.encoder.force_keyframe()
     msgs.push(encode_desktop_status(1u8, "capture backend ended; using test pattern"))
     let info_key = "${ds.width}x${ds.height}@${ds.fps}:${ds.backend_name}"

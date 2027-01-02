@@ -82,6 +82,7 @@ class ZukoWebApp {
       deskGamepadOpen: false, deskDragLock: false, deskNextRight: false, deskZen: false,
       deskPointerLocked: false, deskAudioMuted: true, deskAudioHostOn: false,
       deskRtcActive: false, deskRtcDisabled: false, deskH264Supported: supportsWebCodecsH264(),
+      deskReconnectTimer: null, deskReconnectAttempts: 0, deskFatalErr: false,
       deskInfo: null, deskStats: null, deskRemoteW: 0, deskRemoteH: 0,
       h264Player: null, audioPlayer: null, rtcReceiver: null,
       deskPrefs: { res: 'auto', fps: 'auto', kbps: '0', codec: 'auto' },
@@ -809,7 +810,9 @@ class ZukoWebApp {
     }
   }
 
-  closeDesktop() {
+  closeDesktop(keepReconnectAttempts = false) {
+    if (this.deskReconnectTimer) { clearTimeout(this.deskReconnectTimer); this.deskReconnectTimer = null; }
+    if (!keepReconnectAttempts) this.deskReconnectAttempts = 0;
     if (document.pointerLockElement === this.deskCanvas) document.exitPointerLock?.();
     this.deskPointerLocked = false;
     this.releaseAllDesktopInputs();
@@ -830,8 +833,14 @@ class ZukoWebApp {
   }
 
   reconfigureDesktopStream() {
-    if (!this.desk?.connected) return;
-    this.h264Player?.reset();
+    if (!this.desk?.connected) {
+      if (this.mode === 'desktop' && this.inSession && this.currentHost) this.connectDesktop();
+      return;
+    }
+    const wantTilesOnly = this.deskPrefs.codec === 'tiles';
+    if (!wantTilesOnly) { this.deskH264Disabled = false; this.deskH264Errs = 0; }
+    this.h264Player?.reset(wantTilesOnly);
+    if (!wantTilesOnly) { this.deskFrameCanvas = this.deskFrameCtx = null; }
     if (this.rtcReceiver) {
       this.rtcReceiver.close();
       this.rtcReceiver = null;
@@ -843,11 +852,11 @@ class ZukoWebApp {
     this.syncDesktopControlsUI();
   }
 
-  connectDesktop() {
+  connectDesktop(isRetry = false) {
     if (!this.currentHost) return;
-    this.closeDesktop();
+    this.closeDesktop(isRetry);
     this.deskFrameCanvas = this.deskFrameCtx = null;
-    this.deskRtcDisabled = false; this.deskH264Disabled = false; this.deskH264Errs = 0;
+    this.deskRtcDisabled = false; this.deskH264Disabled = false; this.deskH264Errs = 0; this.deskFatalErr = false;
     this.deskHud.textContent = 'connecting…';
     this.fitDesktopCanvas();
     if (this.mode === 'desktop') this.setStatus('connecting', 'desktop…');
@@ -878,14 +887,16 @@ class ZukoWebApp {
 
     const conn = new DesktopConnection(this.currentHost, guard(() => this.desk === conn, {
       onStatus: (state, label) => { if (this.mode === 'desktop' && state === 'connecting') this.setStatus('connecting', label || 'desktop…'); },
-      onConnected: (path) => { if (this.mode !== 'desktop') return; this.updatePathBadge(path); this.setStatus('connected', 'desktop'); },
+      onConnected: (path) => { this.deskReconnectAttempts = 0; if (this.mode !== 'desktop') return; this.updatePathBadge(path); this.setStatus('connected', 'desktop'); },
       onInfo: (info) => {
         if (!info.w || !info.h) return;
         this.deskInfo = info;
         this.deskRemoteW = info.w; this.deskRemoteH = info.h;
         if (!info.backend?.includes('h264') && !info.backend?.includes('webrtc')) {
-          this.h264Player?.reset();
+          this.h264Player?.reset(true);
           this.ensureDeskFrameCanvas(info.w, info.h);
+        } else {
+          this.deskFrameCanvas = this.deskFrameCtx = null;
         }
         this.updateDeskHud();
         if (this.mode === 'desktop') this.setStatus('connected', 'desktop');
@@ -962,8 +973,29 @@ class ZukoWebApp {
         drawTileOps(this.deskFrameCtx, decoded);
         if (this.mode === 'desktop') this.drawDesktopFrame();
       },
-      onError: (err) => { this.deskHud.textContent = errStr(err, 'desktop error'); if (this.mode === 'desktop') this.setStatus('error', 'desktop err'); },
-      onClosed: () => { this.teardownDesktopMedia(); this.desk = null; if (this.mode === 'desktop') { this.deskHud.textContent = 'disconnected'; this.setStatus('disconnected', 'desktop closed'); } },
+      onError: (err, fatal) => {
+        if (fatal) this.deskFatalErr = true;
+        this.deskHud.textContent = errStr(err, 'desktop error');
+        if (this.mode === 'desktop') this.setStatus('error', 'desktop err');
+      },
+      onClosed: () => {
+        this.teardownDesktopMedia();
+        this.desk = null;
+        if (this.mode !== 'desktop') return;
+        if (this.inSession && this.currentHost && !this.deskFatalErr && this.deskReconnectAttempts < 4) {
+          this.deskReconnectAttempts++;
+          const delay = Math.min(5000, this.deskReconnectAttempts * 1200);
+          this.deskHud.textContent = 'reconnecting…';
+          this.setStatus('connecting', 'desktop…');
+          this.deskReconnectTimer = setTimeout(() => {
+            this.deskReconnectTimer = null;
+            if (this.mode === 'desktop' && this.inSession && this.currentHost && !this.desk) this.connectDesktop(true);
+          }, delay);
+          return;
+        }
+        this.deskHud.textContent = 'disconnected';
+        this.setStatus('disconnected', 'desktop closed');
+      },
     }));
     this.desk = conn;
     conn.connect(this.buildDesktopAttachOpts()).catch(() => {});

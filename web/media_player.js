@@ -250,10 +250,17 @@ export class H264VideoPlayer {
     }
   }
 
-  reset() {
+  reset(clearFrame = false) {
     this.assembler.reset();
     this.waitingForKey = true;
     this._closeDecoder();
+    this.statFrames = 0;
+    this.statBytes = 0;
+    this.statWindowMs = performance.now();
+    if (clearFrame && this.lastFrame) {
+      try { this.lastFrame.close(); } catch {}
+      this.lastFrame = null;
+    }
   }
 
   close() {

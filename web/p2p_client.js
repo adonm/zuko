@@ -432,17 +432,20 @@ export class TerminalConnection extends PeerLink {
 // ---- Desktop connection ("zuko-web/1", kind=3, binary desktop messages over AEAD) ----
 
 export class DesktopConnection extends PeerLink {
-  constructor(host, handlers = {}) { super(host, handlers); this.tileChain = Promise.resolve(); }
+  constructor(host, handlers = {}) { super(host, handlers); this.tileChain = Promise.resolve(); this.tileGen = 0; this.lastInfoKey = ''; }
   send(bytes) { return this._enqueue(bytes, this.seq); }
   requestKeyframe() { return this._enqueue(encodeKeyframeRequest(), this.seq); }
   reconfigure(opts = {}) {
     if (!this.connected) return Promise.resolve();
+    this.tileGen++;
     return this._enqueue(encodeDesktopAttach(ZERO_16, opts.maxW || 1280, opts.maxH || 720, opts.fps || 30, opts), this.seq);
   }
 
   async connect(opts = {}) {
     const seq = this._reset(true);
     this.txChain = this.tileChain = Promise.resolve();
+    this.tileGen++;
+    this.lastInfoKey = '';
     emit(this.handlers.onStatus, 'connecting', 'desktop…');
     try {
       const opened = await this._openAuthed(seq, { kind: AUTH_KIND_DESKTOP, epSeed: randomBytes(32), authTimeoutMsg: 'desktop session_auth timed out', rejectPrefix: 'Host rejected desktop auth: ' });
@@ -456,7 +459,10 @@ export class DesktopConnection extends PeerLink {
         const tag = plain[0];
         if (tag === DTAG_INFO && plain.length >= 6) {
           const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
-          tryCall(this.handlers.onInfo, 'desktop info handler error', { w: dv.getUint16(1), h: dv.getUint16(3), fps: plain[5], backend: textDec.decode(plain.subarray(6)) });
+          const info = { w: dv.getUint16(1), h: dv.getUint16(3), fps: plain[5], backend: textDec.decode(plain.subarray(6)) };
+          const infoKey = `${info.w}x${info.h}:${info.backend}`;
+          if (infoKey !== this.lastInfoKey) { this.lastInfoKey = infoKey; this.tileGen++; }
+          tryCall(this.handlers.onInfo, 'desktop info handler error', info);
         } else if (tag === DTAG_STATUS && plain.length >= 2) {
           tryCall(this.handlers.onStatusMsg, 'desktop status handler error', { code: plain[1], msg: textDec.decode(plain.subarray(2)) });
         } else if (tag === DTAG_VIDEO) {
@@ -470,10 +476,11 @@ export class DesktopConnection extends PeerLink {
           } catch {}
         } else if (tag === DTAG_TILES) {
           const payload = plain.slice(1);
+          const gen = this.tileGen;
           this.tileChain = this.tileChain.then(async () => {
-            if (!this._isLive(seq)) return;
+            if (!this._isLive(seq) || gen !== this.tileGen) return;
             const decoded = await decodeTilePayloadToOps(payload);
-            if (this._isLive(seq)) tryCall(this.handlers.onTiles, 'desktop tile draw error', decoded);
+            if (this._isLive(seq) && gen === this.tileGen) tryCall(this.handlers.onTiles, 'desktop tile draw error', decoded);
           }).catch((err) => { if (this._isLive(seq)) this._drop(err, seq); });
         }
       }).catch(() => {});
